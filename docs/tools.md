@@ -1,0 +1,114 @@
+# Tool reference
+
+Local vaults expose 19 tools. [SFTP vaults](remote-vaults.md) expose the same set except `open_in_obsidian`. [Tool filtering](configuration.md#tool-filtering) can narrow the set.
+
+All paths are relative to the vault root and use `/` separators.
+
+## Navigation
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `vault_list` | `path?`, `recursive?`, `glob?`, `format?`, `max_depth?`, `include_metadata?` | List files (`format: "list"`) or a tree view (`format: "tree"`) |
+| `vault_info` | — | Vault statistics and passive [semantic indexing status](semantic-search.md#indexing-progress) |
+
+`vault_list` returns a JSON string array by default. With `include_metadata: true` in list mode, each indexed Markdown note instead includes `path`, filename-stem `title`, `tags`, `size` and available filesystem timestamps from the index, without loading note bodies. Directories, non-Markdown files and unindexed or excluded notes remain path-only objects. Metadata is not supported in tree mode.
+
+## Notes
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `note_read` | `path`, `expected_revision?`, `range?`, `max_bytes?` | Read a full note, or a revision-checked page of it |
+| `note_read_many` | exactly one of `paths` or `dir`; `recursive?`, `glob?`, `max_files?`, `max_bytes?` | Read a bounded batch with per-path skip reasons |
+| `note_create` | `path`, `content?`, `frontmatter?` | Create a new note |
+| `note_write` | `path`, `content` | Overwrite note content |
+| `note_insert` | `path`, `content`, `position?` | Insert at the end (`"end"`, default) or beginning (`"beginning"`) |
+| `note_patch` | `path`, `operation`, `target_type`, `target`, `content` | Patch a heading section, block reference or frontmatter field |
+| `note_delete` | `path`, `confirm` | Delete a note (requires `confirm: true`) |
+| `note_move` | `from`, `to` | Move or rename a note |
+
+`note_read_many` preserves explicit path order, or uses sorted directory order. Directory reads are non-recursive by default. It inspects 20 files and returns up to 65,536 content bytes by default, with hard caps of 100 files and 262,144 content bytes. `max_bytes` counts only the UTF-8 bytes of returned note content. The response includes `notes`, bounded `skipped` details (at most 100), the total `skipped_count`, and `content_bytes`. Oversized notes are skipped, even when first, and can be read individually with `note_read`. The typed result is emitted as both `structuredContent` and compatibility JSON text.
+
+For `note_patch` heading targets, bare heading text such as `"Log"` is canonical. ATX marker-prefixed targets such as `"## Log"` are also accepted, so headings copied from `note_inspect` with `view: "targets"` work directly.
+
+## Search
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?` | BM25 full-text search with stemming |
+| `search_semantic` | `query`, `top_k?`, `include_content?`, `lexical_prefetch?`, `alpha?` | Search by meaning (see [Semantic search](semantic-search.md)) |
+| `search_regex` | `pattern`, `context_length?`, `max_results?` | Regex pattern search |
+| `search_metadata` | `type`, `tag?`, `include_nested?`, `field?`, `value?`, `operator?` | Find by tag (`type: "tag"`) or frontmatter (`type: "frontmatter"`) |
+
+`search_text` uses an in-memory [Tantivy](https://github.com/quickwit-oss/tantivy) index, built at startup and kept current as files change:
+
+- **Stemming:** "deploy" matches "deployment", "deployed" and "deploying".
+- **Field boosts:** title 5x, tags 4x, headings 3x, frontmatter 2x, body 1x.
+- **Fuzzy matching:** `fuzzy: true` tolerates single-character typos (edit distance 1).
+- **Field filtering:** `fields: ["title", "tags"]` restricts the search.
+- Results are ranked, with context snippets and match offsets.
+
+| Need | Tool |
+|------|------|
+| Known keyword or phrase | `search_text` |
+| Keyword with a possible typo | `search_text` with `fuzzy: true` |
+| Notes about a concept | `search_semantic` |
+| Lexical candidates reranked by meaning | `search_semantic` with `lexical_prefetch: true` |
+| Structural pattern (URLs, IDs) | `search_regex` |
+| Tag or frontmatter value | `search_metadata` |
+
+## Inspection and frontmatter
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `note_inspect` | `path`, `view?`, `fields?`, `expected_revision?`, `heading_offset?`, `max_headings?`, `max_bytes?` | Metadata, patchable targets, or a bounded revision-checked heading list |
+| `frontmatter` | `action`, `path`, `key?`, `value?` | Get (`"get"`), set (`"set"`) or remove (`"remove"`) frontmatter fields |
+
+## Graph and periodic notes
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `wikilinks` | `query`, `path?` | Backlinks, outgoing, broken or orphans (`query: "backlinks"/"outgoing"/"broken"/"orphans"`) |
+| `periodic` | `action`, `period`, `date?`, `content?`, `limit?` | Get, create or list daily, weekly, monthly, quarterly or yearly notes (`action: "get"/"create"/"list"`) |
+
+`periodic` reads Obsidian's daily-notes and Periodic Notes plugin configuration, including date formats, folders and templates.
+
+## Utility
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `open_in_obsidian` | `path`, `new_leaf?` | Open a note in Obsidian through an `obsidian://` URI |
+
+`open_in_obsidian` is unavailable for SFTP sources. A remote folder does not identify a local Obsidian vault, and the server does not guess a matching vault name.
+
+## Expanding search results
+
+Semantic results identify their evidence by byte range within an exact note revision. To read more context:
+
+1. Call `note_read` with `expected_revision` set to the hit's `source_revision` and `range` set to its `evidence.section_range` (or `evidence.range`). A range is `{ "start_byte": 100, "end_byte": 500 }` and requires the expected revision.
+2. The result contains `content`, `source_revision`, `source_bytes`, `requested_range`, `returned_range` and, if unfinished, `next_range`. Continue with the same revision and `next_range`.
+3. For other sections, call `note_inspect` with `fields: ["headings"]` and the revision. It returns heading and parent ordinals, display text, raw heading and section ranges, the revision, and `next_heading_offset`.
+
+A revision mismatch is an explicit source-changed error, never an offset adjustment. Whole-section or full-note reading is still needed when an answer depends on surrounding rules or distant exceptions.
+
+Ranged reads return 65,536 content bytes by default and at most 262,144. `max_bytes` alone starts a bounded full-note read and establishes its revision; `expected_revision` alone performs a complete checked read. Revision-checked reads support raw notes up to 16 MiB. A plain `{path}` read returns the complete raw Markdown.
+
+Heading lists return 100 headings and 65,536 serialized bytes by default, capped at 1,000 headings and 262,144 bytes. The first page can establish the revision; later offsets require it. A very long heading has a truncated display preview but complete source locators.
+
+Budgets count content bytes, not the total MCP response size.
+
+## Output format
+
+Every tool advertises an object-shaped `outputSchema` and returns matching `structuredContent`, while keeping its text output: Markdown for full note reads, JSON arrays for searches and listings, and confirmation messages for writes. Revision and range reads also emit their typed page as JSON text, so text-only clients see revision and continuation metadata.
+
+Structured results use `content` for text, `results` for collections and `message` for confirmations. `vault_info`, `note_inspect` and `note_read_many` keep their domain-specific fields; `periodic` includes an `action` discriminator.
+
+`frontmatter` returns `{ "action": "get", "frontmatter": ... }`, with `null` when frontmatter is absent, or `{ "action": "set" | "remove", "message": ... }`. Clients that consumed the earlier bare structured frontmatter object must read `structuredContent.frontmatter`; the JSON text response is unchanged.
+
+Tools advertise read-only, destructive, idempotent and open-world annotations. Mixed-action tools use conservative annotations covering every action: `frontmatter` is destructive and `periodic` can create notes. `search_semantic` is open-world because it may call an external embedding API. Annotations describe behavior; tool filtering and path validation enforce access. After upgrading, refresh the connected app in ChatGPT to reload tool schemas and annotations.
+
+## Behavior details
+
+- Listings and indexes expose paths that MCP clients can address. On Unix, discovery skips a filename containing a literal backslash and logs its path. A real note at the corresponding directory path keeps its own identity.
+- `note_move` checks that the source is a regular file before creating destination directories, and refuses to overwrite an existing destination. On macOS and Linux the check and the atomic rename are separate kernel operations: if an external editor replaces the file with a directory in between, the move can rename that directory within the vault.
+- Moving a note symlink moves the link itself. A relative link can be renamed within its directory; moving it to another directory would change where its target resolves, so that returns an error. Absolute links to notes inside the vault can move across directories.
+- `note_delete` can remove a symlink whose target is missing. Links to existing targets outside the vault return a path error.
