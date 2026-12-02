@@ -51,7 +51,7 @@ Semantic daemon archives are published per target as `obsidian-semanticd-<versio
 The fork publishes a Linux x86_64 image to `ghcr.io/kquinsland01/obsidian-mcp` with both embedding backends and the `obsidian-semanticd` binary. Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
 
 ```sh
-IMAGE=ghcr.io/kquinsland01/obsidian-mcp:<release-tag>
+IMAGE=ghcr.io/kquinsland01/obsidian-mcp:vX.Y.Z
 docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMAGE" /vault
 ```
 
