@@ -46,6 +46,21 @@ Semantic daemon archives are published per target as `obsidian-semanticd-<versio
 
 `obsidian-mcp upgrade` does not update release-archive installations. Replace the binaries manually.
 
+## Container image
+
+The fork publishes a Linux x86_64 image to `ghcr.io/kquinsland01/obsidian-mcp` with both embedding backends and the `obsidian-semanticd` binary. Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
+
+```sh
+IMAGE=ghcr.io/kquinsland01/obsidian-mcp:<release-tag>
+docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMAGE" /vault
+```
+
+The image runs as UID and GID 10001 by default. Give that user the required vault permissions, or use `--user "$(id -u):$(id -g)" --env HOME=/tmp` to run with your host user's IDs.
+
+For HTTP, use `--http --host 0.0.0.0 /vault` as the container arguments and add `-p 127.0.0.1:37842:37842` to the Docker options.
+
+To publish on demand, go to **Actions → Publish Container → Run workflow** and select a branch or tag. A manual branch build publishes a `branch-<name>` tag and a `sha-<commit>` tag.
+
 ## From source
 
 With the repository cloned, install the latest `main`:

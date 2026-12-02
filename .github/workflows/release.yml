@@ -171,6 +171,15 @@ jobs:
         with:
           files: release/*
 
+  container:
+    name: Publish container
+    needs: release
+    permissions:
+      contents: read
+      packages: write
+    # A release created with GITHUB_TOKEN does not trigger a release event workflow.
+    uses: $/.github/workflows/container.yml
+
   publish:
     name: Publish to crates.io
     if: startsWith(github.ref, 'refs/tags/v')
