@@ -48,25 +48,45 @@ Semantic daemon archives are published per target as `obsidian-semanticd-<versio
 
 ## Container image
 
-The fork publishes two Linux x86_64 images. Both include `obsidian-semanticd` and support local and SFTP vaults.
+The [`.github/workflows/container.yml`](../.github/workflows/container.yml) workflow publishes two Linux x86_64 images under the repository owner's GitHub Container Registry namespace.
+Both include `obsidian-semanticd` and support local and SFTP vaults.
 
 | Image | Embedding backends |
 |-------|--------------------|
-| `ghcr.io/kquinsland01/obsidian-mcp` | Local ONNX Runtime and external embeddings API |
-| `ghcr.io/kquinsland01/obsidian-mcp-lite` | External embeddings API only |
+| `obsidian-mcp` | Local ONNX Runtime and external embeddings API |
+| `obsidian-mcp-lite` | External embeddings API only |
 
-Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision. To enable semantic search with the lite image, configure your existing OpenAI-compatible endpoint as described in [Semantic search](semantic-search.md#api-endpoint).
+Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
+To enable semantic search with the lite image, configure your existing OpenAI-compatible endpoint as described in [Semantic search](semantic-search.md#api-endpoint).
 
 ```sh
-IMAGE=ghcr.io/kquinsland01/obsidian-mcp:vX.Y.Z
+IMAGE=ghcr.io/lstpsche/obsidian-mcp:vX.Y.Z
 docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMAGE" /vault
 ```
 
-The image runs as UID and GID 10001 by default. Give that user the required vault permissions, or use `--user "$(id -u):$(id -g)" --env HOME=/tmp` to run with your host user's IDs.
+The image runs as UID and GID 10001 by default.
+Give that user the required vault permissions, or use `--user "$(id -u):$(id -g)" --env HOME=/tmp` to run with your host user's IDs.
 
-For HTTP, use `--http --host 0.0.0.0 /vault` as the container arguments and add `-p 127.0.0.1:37842:37842` to the Docker options.
+For HTTP over IPv4, publish the port on the host's IPv4 loopback address.
 
-To publish both images on demand, go to **Actions → Publish Container → Run workflow** and select a branch or tag. A manual branch build publishes a `branch-<name>` tag and a `sha-<commit>` tag for each image.
+```sh
+docker run --rm -p 127.0.0.1:37842:37842 \
+  --mount "type=bind,source=/path/to/vault,target=/vault" \
+  "$IMAGE" --http --host 0.0.0.0 /vault
+```
+
+Connect to `http://127.0.0.1:37842/mcp`.
+
+For HTTP over IPv6, use an IPv6-enabled Docker network and publish the port on the host's IPv6 loopback address.
+
+```sh
+docker network create --ipv6 obsidian-ipv6
+docker run --rm --network obsidian-ipv6 -p '[::1]:37842:37842' \
+  --mount "type=bind,source=/path/to/vault,target=/vault" \
+  "$IMAGE" --http --host :: /vault
+```
+
+Connect to `http://[::1]:37842/mcp`.
 
 ## From source
 
