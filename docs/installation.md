@@ -48,7 +48,14 @@ Semantic daemon archives are published per target as `obsidian-semanticd-<versio
 
 ## Container image
 
-The fork publishes a Linux x86_64 image to `ghcr.io/kquinsland01/obsidian-mcp` with both embedding backends and the `obsidian-semanticd` binary. Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
+The fork publishes two Linux x86_64 images. Both include `obsidian-semanticd` and support local and SFTP vaults.
+
+| Image | Embedding backends |
+|-------|--------------------|
+| `ghcr.io/kquinsland01/obsidian-mcp` | Local ONNX Runtime and external embeddings API |
+| `ghcr.io/kquinsland01/obsidian-mcp-lite` | External embeddings API only |
+
+Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision. To enable semantic search with the lite image, configure your existing OpenAI-compatible endpoint as described in [Semantic search](semantic-search.md#api-endpoint).
 
 ```sh
 IMAGE=ghcr.io/kquinsland01/obsidian-mcp:vX.Y.Z
@@ -59,7 +66,7 @@ The image runs as UID and GID 10001 by default. Give that user the required vaul
 
 For HTTP, use `--http --host 0.0.0.0 /vault` as the container arguments and add `-p 127.0.0.1:37842:37842` to the Docker options.
 
-To publish on demand, go to **Actions → Publish Container → Run workflow** and select a branch or tag. A manual branch build publishes a `branch-<name>` tag and a `sha-<commit>` tag.
+To publish both images on demand, go to **Actions → Publish Container → Run workflow** and select a branch or tag. A manual branch build publishes a `branch-<name>` tag and a `sha-<commit>` tag for each image.
 
 ## From source
 

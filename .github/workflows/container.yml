@@ -10,8 +10,19 @@ permissions: {}
 
 jobs:
   publish:
+    name: Publish ${{ matrix.variant }} image
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: full
+            image_suffix: ""
+            features: embeddings,embeddings-api
+          - variant: lite
+            image_suffix: -lite
+            features: embeddings-api
     permissions:
       contents: read
       packages: write
@@ -28,7 +39,7 @@ jobs:
         id: metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
           flavor: latest=false
           tags: |
             type=ref,event=tag
@@ -51,5 +62,6 @@ jobs:
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           annotations: ${{ steps.metadata.outputs.annotations }}
-          cache-from: type=gha,scope=container-linux-amd64
-          cache-to: type=gha,scope=container-linux-amd64,mode=max,ignore-error=true
+          build-args: CARGO_FEATURES=${{ matrix.features }}
+          cache-from: type=gha,scope=container-${{ matrix.variant }}-linux-amd64
+          cache-to: type=gha,scope=container-${{ matrix.variant }}-linux-amd64,mode=max,ignore-error=true
