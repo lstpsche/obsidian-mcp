@@ -77,6 +77,8 @@ OBSIDIAN_TRANSPORT=http OBSIDIAN_HTTP_PORT=9000 obsidian-mcp /path/to/vault
 
 Foreground `--http --port 0` lets the operating system assign a port and reports the bound address in the listening log event.
 
+To listen on IPv6 loopback, run `obsidian-mcp --http --host ::1 /path/to/vault` and use `http://[::1]:37842/mcp`.
+
 Point clients at the endpoint:
 
 ```json
