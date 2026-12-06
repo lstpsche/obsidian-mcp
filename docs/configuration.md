@@ -12,6 +12,7 @@ Settings come from environment variables. The vault, transport and access settin
 | `OBSIDIAN_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `OBSIDIAN_HTTP_PORT` | `37842` | HTTP listen port |
 | `OBSIDIAN_HTTP_HOST` | `127.0.0.1` | HTTP bind address |
+| `OBSIDIAN_HTTP_ALLOWED_HOSTS` | Unset | Comma-separated HTTP `Host` entries added to the loopback allowlist for `/mcp`. Use a hostname or IP address, optionally with a port. An entry without a port matches that host on any port. |
 | `OBSIDIAN_WATCH` | `true` | Native filesystem watching, or SFTP polling, for external index updates |
 | `OBSIDIAN_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
 | `OBSIDIAN_TANTIVY` | `true` | BM25 full-text index |

@@ -97,9 +97,29 @@ To give each client its own credential and folder permissions, see [Authenticate
 
 ### Protocol versions
 
-The endpoint supports `server/discover` and stateless tool requests with protocol `2026-07-28`, plus the legacy `initialize` and session flow used by `2025-11-25` clients. Modern requests carry the protocol version and client metadata on each call. Reverse proxies must preserve MCP headers and forward an allowed loopback `Host` to the local server.
+The endpoint supports `server/discover` and stateless tool requests with protocol `2026-07-28`, plus the legacy `initialize` and session flow used by `2025-11-25` clients.
+Modern requests carry the protocol version and client metadata on each call.
+Reverse proxies must preserve the MCP headers and use a `Host` allowed by the server.
 
-A stdio client may probe `server/discover` and then select the legacy lifecycle with `initialize` on the same connection. Discovery alone does not require later legacy requests to carry modern per-request metadata.
+A stdio client may probe `server/discover` and then select the legacy lifecycle with `initialize` on the same connection.
+Discovery alone does not require later legacy requests to carry modern per-request metadata.
+
+### Allowed HTTP hosts
+
+The MCP endpoint accepts loopback hosts by default.
+To connect by a DNS name, set `OBSIDIAN_HTTP_ALLOWED_HOSTS` on the server with the names clients actually send.
+For example, a containerized instance listening on all IPv6 interfaces can accept its Kubernetes Service hostname:
+
+```sh
+OBSIDIAN_HTTP_ALLOWED_HOSTS=obsidian-mcp.notes.svc.cluster.local:37842 \
+  obsidian-mcp --http --host :: /path/to/vault
+```
+
+List multiple hosts separated by commas.
+Enclose IPv6 addresses in brackets.
+**Include the port to restrict the match to that port.**
+
+The setting adds hosts to the loopback defaults and leaves Origin validation unchanged.
 
 ### Managing a background server
 
