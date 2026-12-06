@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use rmcp::ServiceExt;
+use rmcp::transport::StreamableHttpServerConfig;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
@@ -139,6 +140,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn http_server_config(enforce_origin: bool) -> Result<StreamableHttpServerConfig, String> {
+    use axum::http::uri::Authority;
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = true;
+    config.json_response = true;
+
+    const ALLOWED_HOSTS_ENV: &str = "OBSIDIAN_HTTP_ALLOWED_HOSTS";
+    match std::env::var(ALLOWED_HOSTS_ENV) {
+        Ok(value) if !value.trim().is_empty() => {
+            for entry in value.split(',').map(str::trim) {
+                let valid_authority = entry.parse::<Authority>().is_ok_and(|authority| {
+                    !entry.contains(['@', '*'])
+                        && !authority.host().is_empty()
+                        && (entry == authority.host() || authority.port_u16().is_some())
+                });
+                if !valid_authority {
+                    return Err(format!(
+                        "invalid {ALLOWED_HOSTS_ENV}: expected a host or host:port, got {entry:?}"
+                    ));
+                }
+                config.allowed_hosts.push(entry.to_owned());
+            }
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(error) => return Err(format!("cannot read {ALLOWED_HOSTS_ENV}: {error}")),
+    }
+
+    if enforce_origin {
+        config = config.enforce_origin_validation();
+    }
+    Ok(config)
+}
+
 async fn serve_http(
     vault: Vault,
     hybrid_alpha: f32,
@@ -149,18 +184,11 @@ async fn serve_http(
     memory_authorizer: Option<memory_http::Authorizer>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use axum::{Router, middleware, routing::get};
-    use rmcp::transport::StreamableHttpServerConfig;
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, tower::StreamableHttpService,
     };
 
-    let mut mcp_config = StreamableHttpServerConfig::default();
-    mcp_config.legacy_session_mode = true;
-    mcp_config.json_response = true;
-    if access_store.is_some() {
-        mcp_config = mcp_config.enforce_origin_validation();
-    }
-
+    let mcp_config = http_server_config(access_store.is_some())?;
     let memory_required = memory_authorizer.is_some();
     let health_vault = vault.clone();
     let access_required = access_store.is_some();
@@ -635,6 +663,7 @@ fn print_help() {
              OBSIDIAN_TRANSPORT      Transport: stdio | http        [default: stdio]\n    \
              OBSIDIAN_HTTP_PORT      HTTP listen port               [default: 37842]\n    \
              OBSIDIAN_HTTP_HOST      HTTP bind address              [default: 127.0.0.1]\n    \
+             OBSIDIAN_HTTP_ALLOWED_HOSTS  Comma-separated additional HTTP Host values\n    \
              OBSIDIAN_WATCH          Watch local files or poll SFTP [default: true]\n    \
              OBSIDIAN_LOG_LEVEL      Tracing log level              [default: info]\n    \
              OBSIDIAN_TANTIVY        Enable BM25 full-text index    [default: true]\n    \
