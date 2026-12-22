@@ -59,6 +59,8 @@ Both include `obsidian-semanticd` and support local and SFTP vaults.
 Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
 To enable semantic search with the lite image, configure your existing OpenAI-compatible endpoint as described in [Semantic search](semantic-search.md#api-endpoint).
 
+We recommend running the container over stdio. Your MCP client communicates directly with the server without opening a network port.
+
 ```sh
 IMAGE=ghcr.io/lstpsche/obsidian-mcp:vX.Y.Z
 docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMAGE" /vault
@@ -67,26 +69,11 @@ docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMA
 The image runs as UID and GID 10001 by default.
 Give that user the required vault permissions, or use `--user "$(id -u):$(id -g)" --env HOME=/tmp` to run with your host user's IDs.
 
-For HTTP over IPv4, publish the port on the host's IPv4 loopback address.
+> [!WARNING]
+> Binding HTTP to all interfaces (`0.0.0.0` or `::`) lets other containers on the same Docker bridge network connect directly, even if you publish the port only on the host's loopback address.
+> By default, the server exposes all tools without authentication. Those containers can read notes and, if the server has write access, modify or delete them.
 
-```sh
-docker run --rm -p 127.0.0.1:37842:37842 \
-  --mount "type=bind,source=/path/to/vault,target=/vault" \
-  "$IMAGE" --http --host 0.0.0.0 /vault
-```
-
-Connect to `http://127.0.0.1:37842/mcp`.
-
-For HTTP over IPv6, use an IPv6-enabled Docker network and publish the port on the host's IPv6 loopback address.
-
-```sh
-docker network create --ipv6 obsidian-ipv6
-docker run --rm --network obsidian-ipv6 -p '[::1]:37842:37842' \
-  --mount "type=bind,source=/path/to/vault,target=/vault" \
-  "$IMAGE" --http --host :: /vault
-```
-
-Connect to `http://[::1]:37842/mcp`.
+For authenticated HTTP, keep the backend on loopback and follow the [remote client instructions](access-control.md#remote-clients).
 
 ## From source
 
