@@ -148,9 +148,9 @@ fn http_server_config(enforce_origin: bool) -> Result<StreamableHttpServerConfig
     config.json_response = true;
 
     const ALLOWED_HOSTS_ENV: &str = "OBSIDIAN_HTTP_ALLOWED_HOSTS";
-    match std::env::var(ALLOWED_HOSTS_ENV) {
+    let has_extra_hosts = match std::env::var(ALLOWED_HOSTS_ENV) {
         Ok(value) if !value.trim().is_empty() => {
-            for entry in value.split(',').map(str::trim) {
+            for (index, entry) in value.split(',').map(str::trim).enumerate() {
                 let valid_authority = entry.parse::<Authority>().is_ok_and(|authority| {
                     !entry.contains(['@', '*'])
                         && !authority.host().is_empty()
@@ -158,17 +158,21 @@ fn http_server_config(enforce_origin: bool) -> Result<StreamableHttpServerConfig
                 });
                 if !valid_authority {
                     return Err(format!(
-                        "invalid {ALLOWED_HOSTS_ENV}: expected a host or host:port, got {entry:?}"
+                        "invalid {ALLOWED_HOSTS_ENV} entry {}: expected a host or host:port",
+                        index + 1
                     ));
                 }
                 config.allowed_hosts.push(entry.to_owned());
             }
+            true
         }
-        Ok(_) | Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(format!("cannot read {ALLOWED_HOSTS_ENV}: {error}")),
-    }
+        Ok(_) | Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("invalid {ALLOWED_HOSTS_ENV}: expected Unicode"));
+        }
+    };
 
-    if enforce_origin {
+    if enforce_origin || has_extra_hosts {
         config = config.enforce_origin_validation();
     }
     Ok(config)
@@ -663,7 +667,7 @@ fn print_help() {
              OBSIDIAN_TRANSPORT      Transport: stdio | http        [default: stdio]\n    \
              OBSIDIAN_HTTP_PORT      HTTP listen port               [default: 37842]\n    \
              OBSIDIAN_HTTP_HOST      HTTP bind address              [default: 127.0.0.1]\n    \
-             OBSIDIAN_HTTP_ALLOWED_HOSTS  Comma-separated additional HTTP Host values\n    \
+             OBSIDIAN_HTTP_ALLOWED_HOSTS  Extra Host values, comma-separated (rejects Origin headers)\n    \
              OBSIDIAN_WATCH          Watch local files or poll SFTP [default: true]\n    \
              OBSIDIAN_LOG_LEVEL      Tracing log level              [default: info]\n    \
              OBSIDIAN_TANTIVY        Enable BM25 full-text index    [default: true]\n    \

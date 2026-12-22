@@ -520,14 +520,51 @@ async fn http_accepts_configured_hosts_and_preserves_loopback_defaults() {
 }
 
 #[tokio::test]
+async fn http_enforces_origin_for_all_hosts_when_extra_hosts_are_configured() {
+    let service = "work.notes.svc.cluster.local:37842";
+    let server =
+        HttpServer::start_with_vault("full", "127.0.0.1", temporary_vault(), Some(service)).await;
+    for host in [service, "localhost"] {
+        for origin in ["https://untrusted.example", "null"] {
+            let response = server
+                .request("server/discover", json!({}), MODERN)
+                .header("Host", host)
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host} {origin}");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_preserves_ordinary_origin_behavior_without_extra_hosts() {
+    for hosts in [None, Some("  ")] {
+        let server =
+            HttpServer::start_with_vault("full", "127.0.0.1", temporary_vault(), hosts).await;
+        let response = server
+            .request("server/discover", json!({}), MODERN)
+            .header("Origin", "https://client.example")
+            .send()
+            .await
+            .unwrap();
+        assert!(rpc_response(response).await.get("result").is_some());
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn http_rejects_invalid_allowed_host_settings_at_startup() {
     let vault = temporary_vault();
-    for value in [
-        "*",
-        "https://mcp.example",
-        "user@mcp.example",
-        "mcp.example:65536",
-        "mcp.example,,other.example",
+    for (value, position) in [
+        ("*", 1),
+        ("https://mcp.example", 1),
+        ("user@mcp.example", 1),
+        ("mcp.example:65536", 1),
+        ("mcp.example,,other.example", 2),
+        ("mcp.example, https://user:test-secret@other.example", 2),
     ] {
         let output = timeout(
             Duration::from_secs(10),
@@ -540,12 +577,12 @@ async fn http_rejects_invalid_allowed_host_settings_at_startup() {
         .await
         .expect("invalid configuration must stop startup")
         .unwrap();
-        assert!(!output.status.success(), "{value}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("invalid OBSIDIAN_HTTP_ALLOWED_HOSTS"),
-            "{value}: {:?}",
-            output.stderr
-        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("test-secret"));
+        assert!(stderr.contains(&format!(
+            "invalid OBSIDIAN_HTTP_ALLOWED_HOSTS entry {position}:"
+        )));
     }
 }
 
