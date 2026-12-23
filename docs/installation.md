@@ -46,6 +46,35 @@ Semantic daemon archives are published per target as `obsidian-semanticd-<versio
 
 `obsidian-mcp upgrade` does not update release-archive installations. Replace the binaries manually.
 
+## Container image
+
+The [`.github/workflows/container.yml`](../.github/workflows/container.yml) workflow publishes two Linux x86_64 images under the repository owner's GitHub Container Registry namespace.
+Both include `obsidian-semanticd` and support local and SFTP vaults.
+
+| Image | Embedding backends |
+|-------|--------------------|
+| `obsidian-mcp` | Local ONNX Runtime and external embeddings API |
+| `obsidian-mcp-lite` | External embeddings API only |
+
+Use the Git release tag for a release image or the `sha-<commit>` tag for a specific revision.
+To enable semantic search with the lite image, configure your existing OpenAI-compatible endpoint as described in [Semantic search](semantic-search.md#api-endpoint).
+
+We recommend running the container over stdio. Your MCP client communicates directly with the server without opening a network port.
+
+```sh
+IMAGE=ghcr.io/lstpsche/obsidian-mcp:vX.Y.Z
+docker run --rm -i --mount "type=bind,source=/path/to/vault,target=/vault" "$IMAGE" /vault
+```
+
+The image runs as UID and GID 10001 by default.
+Give that user the required vault permissions, or use `--user "$(id -u):$(id -g)" --env HOME=/tmp` to run with your host user's IDs.
+
+> [!WARNING]
+> Binding HTTP to all interfaces (`0.0.0.0` or `::`) lets other containers on the same Docker bridge network connect directly, even if you publish the port only on the host's loopback address.
+> By default, the server exposes all tools without authentication. Those containers can read notes and, if the server has write access, modify or delete them.
+
+For authenticated HTTP, keep the backend on loopback and follow the [remote client instructions](access-control.md#remote-clients).
+
 ## From source
 
 With the repository cloned, install the latest `main`:
