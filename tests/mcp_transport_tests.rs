@@ -52,11 +52,20 @@ impl HttpServer {
     }
 
     async fn start_on_host(filter: &str, host: &str) -> Self {
-        Self::start_with_vault(filter, host, temporary_vault()).await
+        Self::start_with_vault(filter, host, temporary_vault(), None).await
     }
 
-    async fn start_with_vault(filter: &str, host: &str, vault: TempDir) -> Self {
-        let mut child = server_command(&vault)
+    async fn start_with_vault(
+        filter: &str,
+        host: &str,
+        vault: TempDir,
+        allowed_hosts: Option<&str>,
+    ) -> Self {
+        let mut command = server_command(&vault);
+        if let Some(value) = allowed_hosts {
+            command.env("OBSIDIAN_HTTP_ALLOWED_HOSTS", value);
+        }
+        let mut child = command
             .args(["--http", "--host", host, "--port", "0"])
             .env("OBSIDIAN_TOOLS", filter)
             .env("OBSIDIAN_LOG_LEVEL", "info")
@@ -139,7 +148,7 @@ async fn simultaneous_http_children_serve_their_respective_vaults() {
     async fn check(host: &str, marker: &str) {
         let vault = temporary_vault();
         std::fs::write(vault.path().join("identity.md"), marker).unwrap();
-        let server = HttpServer::start_with_vault("read", host, vault).await;
+        let server = HttpServer::start_with_vault("read", host, vault, None).await;
         let read = rpc_response(
             server
                 .request(
@@ -463,6 +472,118 @@ async fn http_rejects_invalid_routing_headers_and_untrusted_hosts() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn http_accepts_configured_hosts_and_preserves_loopback_defaults() {
+    let server = HttpServer::start_with_vault(
+        "full",
+        "127.0.0.1",
+        temporary_vault(),
+        Some(" work.notes.svc.cluster.local:37842, personal.notes.svc.cluster.local "),
+    )
+    .await;
+
+    for host in [
+        "WORK.notes.svc.cluster.local:37842",
+        "personal.notes.svc.cluster.local:9000",
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+    ] {
+        let response = server
+            .request("server/discover", json!({}), MODERN)
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            rpc_response(response).await.get("result").is_some(),
+            "{host}"
+        );
+    }
+
+    for host in [
+        "work.notes.svc.cluster.local:37843",
+        "work.notes.svc.cluster.local",
+        "unlisted.notes.svc.cluster.local:37842",
+    ] {
+        let response = server
+            .request("server/discover", json!({}), MODERN)
+            .header("Host", host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_enforces_origin_for_all_hosts_when_extra_hosts_are_configured() {
+    let service = "work.notes.svc.cluster.local:37842";
+    let server =
+        HttpServer::start_with_vault("full", "127.0.0.1", temporary_vault(), Some(service)).await;
+    for host in [service, "localhost"] {
+        for origin in ["https://untrusted.example", "null"] {
+            let response = server
+                .request("server/discover", json!({}), MODERN)
+                .header("Host", host)
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host} {origin}");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_preserves_ordinary_origin_behavior_without_extra_hosts() {
+    for hosts in [None, Some("  ")] {
+        let server =
+            HttpServer::start_with_vault("full", "127.0.0.1", temporary_vault(), hosts).await;
+        let response = server
+            .request("server/discover", json!({}), MODERN)
+            .header("Origin", "https://client.example")
+            .send()
+            .await
+            .unwrap();
+        assert!(rpc_response(response).await.get("result").is_some());
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_rejects_invalid_allowed_host_settings_at_startup() {
+    let vault = temporary_vault();
+    for (value, position) in [
+        ("*", 1),
+        ("https://mcp.example", 1),
+        ("user@mcp.example", 1),
+        ("mcp.example:65536", 1),
+        ("mcp.example,,other.example", 2),
+        ("mcp.example, https://user:test-secret@other.example", 2),
+    ] {
+        let output = timeout(
+            Duration::from_secs(10),
+            server_command(&vault)
+                .args(["--http", "--port", "0"])
+                .env("OBSIDIAN_HTTP_ALLOWED_HOSTS", value)
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("invalid configuration must stop startup")
+        .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("test-secret"));
+        assert!(stderr.contains(&format!(
+            "invalid OBSIDIAN_HTTP_ALLOWED_HOSTS entry {position}:"
+        )));
+    }
 }
 
 async fn exchange_stdio_messages(messages: &[Value], pipelined: bool) -> Vec<Value> {
