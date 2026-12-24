@@ -17,7 +17,7 @@ serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 schemars = "1.0"
 pulldown-cmark = "0.13"
-notify = "8"
+notify = "9"
 notify-debouncer-mini = "0.7"
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
