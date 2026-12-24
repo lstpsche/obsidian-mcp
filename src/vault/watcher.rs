@@ -3,7 +3,7 @@
 //! Uses `notify-debouncer-mini` for 500ms debouncing and bridges events into a
 //! spawned tokio task that updates the [`VaultIndex`].
 //!
-//! `notify-debouncer-mini` 0.7 erases event kinds (create/modify/delete/rename all
+//! `notify-debouncer-mini` erases event kinds (create/modify/delete/rename all
 //! become `DebouncedEventKind::Any`). We disambiguate by checking the filesystem at
 //! event time: path exists → reindex, path gone → remove.
 
@@ -12,9 +12,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use notify::event::{AccessKind, AccessMode};
-use notify::{EventHandler, EventKind, RecursiveMode, Watcher};
+use notify::{EventHandler, EventKind, EventKindMask, RecursiveMode, Watcher};
 use notify_debouncer_mini::{
-    DebounceEventHandler, DebounceEventResult, Debouncer, new_debouncer_opt,
+    DebounceEventHandler, DebounceEventResult, DebouncedEvent, DebouncedEventBatch,
+    DebouncedEventKind, Debouncer, new_debouncer_opt,
 };
 use tokio::sync::mpsc;
 
@@ -70,7 +71,13 @@ pub(crate) fn new_change_debouncer(
     event_handler: impl DebounceEventHandler,
 ) -> notify::Result<Debouncer<ChangeWatcher>> {
     new_debouncer_opt(
-        notify_debouncer_mini::Config::default().with_timeout(timeout),
+        notify_debouncer_mini::Config::default()
+            .with_timeout(timeout)
+            // The mini debouncer excludes all access events by default.
+            .with_notify_config(
+                notify::Config::default()
+                    .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
+            ),
         event_handler,
     )
 }
@@ -136,19 +143,21 @@ impl PendingWatcher {
             mut receiver,
             debouncer,
         } = self;
-        let initial = rescan.then(|| {
-            notify_debouncer_mini::DebouncedEvent::new(
-                vault_root.clone(),
-                notify_debouncer_mini::DebouncedEventKind::Any,
-            )
-        });
         let protected = protected_index(&index);
         #[cfg(has_embeddings)]
         let embedding_runtime = embedding_runtime
             .as_ref()
             .map(super::embedding_runtime::EmbeddingRuntime::downgrade);
         let reconcile = move |result: DebounceEventResult| match result {
-            Ok(events) => {
+            Ok(batch) => {
+                let events = match batch {
+                    DebouncedEventBatch::Events(events) => events,
+                    // Rescan and any future non-path notifications invalidate the whole view.
+                    _ => vec![DebouncedEvent::new(
+                        vault_root.clone(),
+                        DebouncedEventKind::Any,
+                    )],
+                };
                 reconcile_events(
                     &vault_root,
                     &index,
@@ -168,8 +177,8 @@ impl PendingWatcher {
                 }
             }
         };
-        if let Some(event) = initial {
-            reconcile(Ok(vec![event]));
+        if rescan {
+            reconcile(Ok(DebouncedEventBatch::Rescan));
         }
         // Drain batches already delivered during the scan before publishing the vault.
         for _ in 0..receiver.len() {
@@ -706,8 +715,6 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Instant;
 
-        use notify_debouncer_mini::DebouncedEventKind;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("test.md");
@@ -715,7 +722,10 @@ mod tests {
         let mut debouncer = new_change_debouncer(
             Duration::from_millis(100),
             move |result: DebounceEventResult| {
-                for event in result.unwrap() {
+                let DebouncedEventBatch::Events(events) = result.unwrap() else {
+                    return;
+                };
+                for event in events {
                     if event.path.file_name().is_some_and(|name| name == "test.md") {
                         let content = std::fs::read_to_string(&event.path).unwrap();
                         let parsed = super::super::frontmatter::parse_frontmatter(&content);
@@ -766,6 +776,13 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout),
             "reading valid frontmatter must not schedule another update",
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Closing a writable descriptor without editing emits CLOSE_WRITE alone.
+            drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+            expect_settled_edit(true);
+        }
     }
 
     #[tokio::test]
@@ -892,6 +909,38 @@ mod tests {
         std::fs::remove_dir_all(root.join("Archive")).unwrap();
         call_process_event(&root, &index, &root.join("Archive"), &exclude);
         assert_eq!(index.read().unwrap().excluded_notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn rescan_reconciles_missed_changes_before_watcher_activation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let exclude = Arc::new(ExcludeSet::build(vec!["Private/**".into()]).unwrap());
+        std::fs::write(root.join("old.md"), "quokka").unwrap();
+        let index = VaultIndex::build(&root, exclude.clone()).await.unwrap();
+        let lexical = Arc::new(TantivyIndex::build(&root, index.notes()).unwrap());
+        let index = Arc::new(RwLock::new(index));
+
+        // Make changes before registration so no path events can repair the index.
+        std::fs::remove_file(root.join("old.md")).unwrap();
+        std::fs::create_dir(root.join("Private")).unwrap();
+        std::fs::write(root.join("Private/hidden.md"), "wombat").unwrap();
+        std::fs::write(root.join("new.md"), "wombat").unwrap();
+        let mut pending = PendingWatcher::register(&root).unwrap();
+        pending.request_rescan();
+        let _active = pending.start(
+            index.clone(),
+            Some(lexical.clone()),
+            #[cfg(has_embeddings)]
+            None,
+            exclude,
+        );
+        let index = index.read().unwrap();
+        assert_eq!(index.notes().len(), 1);
+        assert!(index.get_note(Path::new("new.md")).is_some());
+        assert_eq!(index.excluded_notes(), 1);
+        assert!(lexical.search("quokka", 1).unwrap().is_empty());
+        assert_eq!(lexical.search("wombat", 2).unwrap().len(), 1);
     }
 
     #[tokio::test]
