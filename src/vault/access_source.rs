@@ -335,7 +335,6 @@ impl Vault {
         let client = self.require_access()?;
         let root = self.authenticated_root()?;
         let (requested, actual) = self.resolve_access_path(&root, requested, false)?;
-        self.check_scope_path(&requested)?;
         {
             let permit = client.permit()?;
             permit.check(Action::Read, &requested, &actual)?;
@@ -344,7 +343,6 @@ impl Vault {
             Some(max_bytes) => root.read_exact_bounded(&actual, max_bytes)?,
             None => root.read_observed(&actual)?,
         };
-        self.check_content_scope(&actual, &content)?;
         client.check(Action::Read, &requested, &actual)?;
         Ok(content)
     }

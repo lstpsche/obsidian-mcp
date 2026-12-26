@@ -244,7 +244,7 @@ async fn serve_http(
         .layer(middleware::from_fn(tool_filter_middleware));
     let mcp_router = if let Some(authorizer) = memory_authorizer {
         mcp_router.layer(middleware::from_fn_with_state(
-            authorizer,
+            (authorizer, Arc::clone(&sessions)),
             memory_http::middleware,
         ))
     } else {

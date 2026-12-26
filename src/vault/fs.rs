@@ -78,6 +78,15 @@ fn file_times(
     }
 }
 
+pub(super) fn listing_glob(glob: Option<&str>) -> VaultResult<Option<globset::GlobMatcher>> {
+    glob.map(|pattern| {
+        Glob::new(pattern)
+            .map(|g| g.compile_matcher())
+            .map_err(|e| VaultError::InvalidPath(format!("invalid glob pattern: {e}")))
+    })
+    .transpose()
+}
+
 pub fn stat_from_metadata(metadata: &std::fs::Metadata) -> FileStat {
     file_times(metadata.len(), metadata.created(), metadata.modified())
 }
@@ -430,13 +439,7 @@ impl VaultRoot {
                 error => error,
             })?
             .relative;
-        let matcher = glob
-            .map(|pattern| {
-                Glob::new(pattern)
-                    .map(|g| g.compile_matcher())
-                    .map_err(|e| VaultError::InvalidPath(format!("invalid glob pattern: {e}")))
-            })
-            .transpose()?;
+        let matcher = listing_glob(glob)?;
         let mut results = Vec::new();
         self.visit_entries_with_types(
             &actual,

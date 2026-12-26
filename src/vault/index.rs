@@ -293,55 +293,83 @@ impl VaultIndex {
         Ok((total, attachment_bytes))
     }
 
-    /// Build an isolated metadata and graph projection without changing shared state.
-    pub(crate) fn read_view(&self, contents: HashMap<OsString, String>) -> Self {
-        let mut view = Self::empty();
-        view.filesystem = self.filesystem.clone();
-        view.exclude = Arc::clone(&self.exclude);
-        for (path, metadata) in &self.notes {
-            let Some(content) = contents.get(path) else {
-                continue;
-            };
-            let path = Path::new(path);
-            if !self.exclude.allows_source(path, content) {
-                continue;
+    /// Only admitted observations contribute to this audience's graph and statistics.
+    /// Keep literal links from the source even when their targets cannot be resolved.
+    pub(crate) fn read_view(
+        filesystem: Option<fs::VaultRoot>,
+        exclude: Arc<ExcludeSet>,
+        observations: impl IntoIterator<Item = (OsString, String, FileStat)>,
+    ) -> Self {
+        let mut view = Self::for_source(Arc::clone(&exclude));
+        view.filesystem = filesystem;
+        let mut contents = HashMap::new();
+        view.begin_source_batch();
+        for (key, content, stat) in observations {
+            let path = Path::new(&key);
+            match view.update_observation(path, Some(content), stat, &exclude) {
+                Ok(Some(content)) => {
+                    contents.insert(key, Arc::from(content));
+                }
+                // Omit inadmissible observations even from the excluded count.
+                Ok(None) | Err(_) => view.remove_file(path),
             }
-            let Ok(mut metadata) = parse_note_metadata(path, content, metadata.stat.clone()) else {
-                continue;
-            };
-            metadata.links.retain(|link| {
-                self.link_resolver
-                    .resolve(&link.target)
-                    .is_none_or(|target| contents.contains_key(target.as_os_str()))
-            });
-            for tag in &metadata.tags {
-                view.tags
-                    .entry(tag.to_lowercase())
-                    .or_default()
-                    .insert(path.as_os_str().to_owned());
-            }
-            view.source_revisions.insert(
-                path.as_os_str().to_owned(),
-                super::source::source_revision(content),
-            );
-            view.notes.insert(path.as_os_str().to_owned(), metadata);
         }
-        view.link_resolver = build_link_resolver(
-            &view
-                .notes
-                .values()
-                .map(|note| note.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        view.rebuild_backlinks();
-        view.recompute_stats();
-        view.read_contents = Some(Arc::new(
-            contents
-                .into_iter()
-                .map(|(path, content)| (path, Arc::from(content)))
-                .collect(),
-        ));
+        view.finish_source_batch();
+        view.read_contents = Some(Arc::new(contents));
         view
+    }
+
+    /// Synthesize directories from visible notes. Looking up the requested
+    /// directory on disk would distinguish hidden directories from absent ones.
+    pub(super) fn visible_entries(
+        &self,
+        directory: &Path,
+        recursive: bool,
+        matcher: Option<&globset::GlobMatcher>,
+        regular_only: bool,
+    ) -> VaultResult<Vec<PathBuf>> {
+        let mut entries = std::collections::BTreeSet::new();
+        let mut visible = directory.as_os_str().is_empty();
+        for note in self.notes.keys().map(Path::new) {
+            if note == directory || !note.starts_with(directory) {
+                continue;
+            }
+            visible = true;
+            for path in note.ancestors().take_while(|path| *path != directory) {
+                if regular_only && path != note {
+                    break;
+                }
+                if !recursive && path.parent() != Some(directory) {
+                    continue;
+                }
+                if matcher.is_none_or(|glob| glob.is_match(path)) {
+                    entries.insert(path.to_owned());
+                }
+            }
+        }
+        if !visible {
+            return Err(VaultError::DirectoryNotFound(directory.to_owned()));
+        }
+        Ok(entries.into_iter().collect())
+    }
+
+    /// A path filter alone leaves hidden documents in BM25's corpus statistics.
+    /// Use the same admitted bytes for lexical indexing as for metadata.
+    pub(super) fn audience_lexical_index(&self) -> VaultResult<super::tantivy_index::TantivyIndex> {
+        let contents = self
+            .read_contents
+            .as_ref()
+            .ok_or_else(|| VaultError::Other("audience view is missing note contents".into()))?;
+        let mut builder = super::tantivy_index::TantivyBuilder::for_read_view()?;
+        let mut paths = self.notes.keys().collect::<Vec<_>>();
+        paths.sort_unstable();
+        for path in paths {
+            let content = contents
+                .get(path)
+                .ok_or_else(|| VaultError::Other("audience view is missing note content".into()))?;
+            builder.add(Path::new(path), &self.notes[path], content)?;
+        }
+        builder.finish()
     }
 
     /// Revision of the source inventory, independent of a client's readable corpus.
@@ -1871,11 +1899,21 @@ mod tests {
                 )
                 .unwrap();
         }
-        let contents = HashMap::from([
-            (OsString::from("a:b.md"), "view #lower".to_owned()),
-            (OsString::from("A:b.md"), "view #upper".to_owned()),
-        ]);
-        let view = index.read_view(contents);
+        let observation = |path: &str, content: &str| {
+            (
+                OsString::from(path),
+                content.to_owned(),
+                observed_stat(content.len()),
+            )
+        };
+        let view = VaultIndex::read_view(
+            None,
+            empty_exclude(),
+            [
+                observation("a:b.md", "view #lower"),
+                observation("A:b.md", "view #upper"),
+            ],
+        );
         assert_eq!(view.notes().len(), 2);
         assert_eq!(view.get_note(Path::new("a:b.md")).unwrap().tags, ["lower"]);
         assert_eq!(view.get_note(Path::new("A:b.md")).unwrap().tags, ["upper"]);
@@ -1893,10 +1931,11 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(index.notes().len(), 2);
-        let filtered = index.read_view(HashMap::from([(
-            OsString::from("A:b.md"),
-            "view #upper".to_owned(),
-        )]));
+        let filtered = VaultIndex::read_view(
+            None,
+            empty_exclude(),
+            [observation("A:b.md", "view #upper")],
+        );
         assert!(filtered.get_note(Path::new("a:b.md")).is_none());
         assert!(filtered.get_note(Path::new("A:b.md")).is_some());
         assert_eq!(filtered.stats().total_notes, 1);

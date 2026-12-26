@@ -424,6 +424,13 @@ impl Vault {
             config.mcp_data_dir.as_deref(),
             &config.exclude_patterns,
         )?;
+        // Apply delegated-file admission to indexing, the watcher and inference
+        // as well as direct audience reads.
+        let filesystem = if exclude.private_memory() {
+            filesystem.restricted_content()
+        } else {
+            filesystem
+        };
         let mcp_home = root.join(".obsidian-mcp");
         let mcp_data = data.path();
         let exclude = Arc::new(exclude);
@@ -769,6 +776,13 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_is_file(path).await;
         }
+        if self.read_scope.is_some() {
+            return match self.read_private(path).await {
+                Ok(_) => Ok(true),
+                Err(error) if error.is_not_found() => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         self.storage().await?.is_file(path).await
     }
     fn require_catalog(&self) -> VaultResult<()> {
@@ -802,11 +816,25 @@ impl Vault {
         F: FnOnce(Vault) -> VaultResult<T> + Send + 'static,
     {
         let vault = self.clone();
-        if self.is_authenticated() {
+        if self.is_scoped() {
             source_work(move || work(vault)).await
         } else {
             work(vault)
         }
+    }
+
+    /// Compute one result from a single authorized catalog observation.
+    pub(crate) async fn with_catalog_index<T, F>(&self, work: F) -> VaultResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&VaultIndex) -> VaultResult<T> + Send + 'static,
+    {
+        let vault = self.clone();
+        source_work(move || {
+            vault.require_catalog()?;
+            work(&vault.read_index())
+        })
+        .await
     }
 
     async fn require_catalog_async(&self) -> VaultResult<()> {
@@ -1684,62 +1712,96 @@ impl Vault {
         Ok(())
     }
 
-    #[cfg(has_embeddings)]
-    fn check_scoped_revision_native(&self, path: &Path, revision: &str) -> VaultResult<()> {
-        let raw = self.read_scoped_native(path, Some(source::MAX_SOURCE_BYTES))?;
-        source::SourceSnapshot::new(raw).check_revision(path, Some(revision))?;
-        Ok(())
-    }
-
     fn read_scoped_native(&self, path: &Path, max_bytes: Option<usize>) -> VaultResult<String> {
         if self.is_authenticated() {
             return self.read_access_native(path, max_bytes);
         }
-        self.check_scope_path(path)?;
-        let filesystem = self.inner.filesystem.as_ref().ok_or_else(|| {
+        self.read_private_native(path, max_bytes)
+            .map(|(_, raw, _)| raw)
+    }
+
+    fn private_source(&self) -> VaultResult<(&ReadScope, fs::VaultRoot)> {
+        let scope = self
+            .read_scope
+            .as_deref()
+            .ok_or_else(|| VaultError::Authorization("private memory scope is missing".into()))?;
+        let root = self.inner.filesystem.as_ref().ok_or_else(|| {
             VaultError::Other("private memory scopes require a local vault".into())
         })?;
-        let actual = filesystem.resolve_existing(path)?.relative;
-        self.check_scope_path(&actual)?;
-        let content = match max_bytes {
-            Some(max_bytes) => filesystem.read_exact_bounded(&actual, max_bytes)?,
-            None => filesystem.read_observed(&actual)?,
-        };
-        self.check_content_scope(&actual, &content)?;
-        Ok(content)
+        Ok((scope, root.restricted_content()))
     }
 
-    fn check_scope_path(&self, path: &Path) -> VaultResult<()> {
-        if self
-            .read_scope
-            .as_ref()
-            .is_some_and(|scope| !scope.allows_path(path))
-        {
-            return Err(VaultError::NoteNotFound(path.to_owned()));
+    /// Check the caller spelling, native entry and physical target. Until the
+    /// exact origin is known, conceal alias targets and content diagnostics.
+    fn read_private_native(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<(PathBuf, String, FileStat)> {
+        let (scope, root) = self.private_source()?;
+        let hidden = || VaultError::NoteNotFound(path.to_owned());
+        if !scope.allows_path(path) {
+            return Err(hidden());
         }
-        Ok(())
+        let conceal = |error: VaultError| match error {
+            VaultError::NoteNotFound(_)
+            | VaultError::DirectoryNotFound(_)
+            | VaultError::AccessDenied { .. }
+            | VaultError::SemanticResourceLimit { .. } => hidden(),
+            VaultError::Io(ref io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::IsADirectory
+                        | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                hidden()
+            }
+            other => other,
+        };
+        let (requested, resolved) = root.resolve_access_existing(path).map_err(conceal)?;
+        if !scope.allows_path(&requested) {
+            return Err(hidden());
+        }
+        let actual = resolved.relative;
+        let (content, stat) = self
+            .read_private_observed(&actual, max_bytes)
+            .map_err(conceal)?;
+        Ok((actual, content, stat))
     }
 
-    fn check_content_scope(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let Some(scope) = &self.read_scope else {
-            return Ok(());
+    /// Index keys are already physical. Never re-resolve them after a rename
+    /// or let a replacement alias borrow the former key's eligibility.
+    fn read_private_observed(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<(String, FileStat)> {
+        let (scope, root) = self.private_source()?;
+        let hidden = || VaultError::NoteNotFound(path.to_owned());
+        if !scope.allows_path(path) {
+            return Err(hidden());
+        }
+        let (content, stat) = match max_bytes {
+            Some(limit) => root.read_exact_bounded_with_stat(path, limit)?,
+            None => root.read_observed_with_stat(path)?,
         };
-        let metadata = frontmatter::parse_frontmatter(content)
-            .map_err(|_| VaultError::NoteNotFound(path.to_owned()))?;
+        let metadata = frontmatter::parse_frontmatter(&content).map_err(|_| hidden())?;
         if scope.expires_at <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
-            || !scope.allows_path(path)
             || !scope.allows_frontmatter(metadata.as_ref())
         {
-            return Err(VaultError::NoteNotFound(path.to_owned()));
+            return Err(hidden());
         }
-        Ok(())
+        Ok((content, stat))
     }
 
-    async fn check_read_scope(&self, path: &Path) -> VaultResult<()> {
-        if self.read_scope.is_none() {
-            return Ok(());
-        }
-        self.read_note(path).await.map(|_| ())
+    async fn read_private(&self, path: &Path) -> VaultResult<(PathBuf, String, FileStat)> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        source_work(move || vault.read_private_native(&path, None)).await
     }
 
     /// Vault root path (canonicalized).
@@ -1783,7 +1845,12 @@ impl Vault {
         }
     }
 
+    /// Private queries build their lexical index from the current audience view.
+    /// Never expose the shared source index on these handles.
     pub fn tantivy(&self) -> Option<&TantivyIndex> {
+        if self.read_scope.is_some() {
+            return None;
+        }
         self.selected_tantivy().map(Arc::as_ref)
     }
 
@@ -1795,35 +1862,7 @@ impl Vault {
         recursive: bool,
         glob: Option<&str>,
     ) -> VaultResult<Vec<PathBuf>> {
-        if self.is_authenticated() {
-            return self.access_list_files(dir, recursive, glob, false).await;
-        }
-        let files = self
-            .storage()
-            .await?
-            .list_files(dir, recursive, glob)
-            .await?;
-        self.filter_scoped_listing(files).await
-    }
-
-    async fn filter_scoped_listing(&self, files: Vec<PathBuf>) -> VaultResult<Vec<PathBuf>> {
-        if !self.is_scoped() {
-            return Ok(files);
-        }
-        let vault = self.clone();
-        source_work(move || {
-            let index = vault.read_index();
-            Ok(files
-                .into_iter()
-                .filter(|path| {
-                    index.notes().keys().any(|note| {
-                        let note = Path::new(note);
-                        note == path || note.starts_with(path)
-                    })
-                })
-                .collect())
-        })
-        .await
+        self.list_entries(dir, recursive, glob, false).await
     }
 
     pub(crate) async fn list_regular_files(
@@ -1832,15 +1871,46 @@ impl Vault {
         recursive: bool,
         glob: Option<&str>,
     ) -> VaultResult<Vec<PathBuf>> {
+        self.list_entries(dir, recursive, glob, true).await
+    }
+
+    async fn list_entries(
+        &self,
+        dir: &Path,
+        recursive: bool,
+        glob: Option<&str>,
+        regular_only: bool,
+    ) -> VaultResult<Vec<PathBuf>> {
         if self.is_authenticated() {
-            return self.access_list_files(dir, recursive, glob, true).await;
+            return self
+                .access_list_files(dir, recursive, glob, regular_only)
+                .await;
         }
-        let files = self
-            .storage()
-            .await?
-            .list_regular_files(dir, recursive, glob)
-            .await?;
-        self.filter_scoped_listing(files).await
+        if self.read_scope.is_some() {
+            let dir = path::normalize_relative(dir)?;
+            let matcher = fs::listing_glob(glob)?;
+            return self
+                .with_catalog_index(move |index| {
+                    index.visible_entries(&dir, recursive, matcher.as_ref(), regular_only)
+                })
+                .await;
+        }
+        let source = self.storage().await?;
+        if regular_only {
+            source.list_regular_files(dir, recursive, glob).await
+        } else {
+            source.list_files(dir, recursive, glob).await
+        }
+    }
+
+    /// The caller has already listed this directory. Private paths are logical
+    /// prefixes of visible notes, not additional files to open or authorize.
+    pub(crate) async fn listing_root(&self, dir: &Path) -> VaultResult<PathBuf> {
+        if self.read_scope.is_some() || dir.as_os_str().is_empty() {
+            path::normalize_relative(dir)
+        } else {
+            self.canonical_existing_relative_path(dir).await
+        }
     }
 
     pub async fn read_note(&self, path: &Path) -> VaultResult<String> {
@@ -1882,7 +1952,9 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_file_stat(path).await;
         }
-        self.check_read_scope(path).await?;
+        if self.read_scope.is_some() {
+            return self.read_private(path).await.map(|(_, _, stat)| stat);
+        }
         self.storage().await?.file_stat(path).await
     }
 
@@ -2189,10 +2261,14 @@ impl Vault {
     pub async fn get_note_metadata(&self, path: &Path) -> VaultResult<NoteMetadata> {
         self.require_catalog_async().await?;
         let actual_path = self.canonical_existing_relative_path(path).await?;
-        self.read_index()
-            .get_note(&actual_path)
-            .cloned()
-            .ok_or(VaultError::NoteNotFound(actual_path))
+        self.catalog_work(move |vault| {
+            vault
+                .read_index()
+                .get_note(&actual_path)
+                .cloned()
+                .ok_or(VaultError::NoteNotFound(actual_path))
+        })
+        .await
     }
 
     /// Look up metadata for exact index paths under a single read lock.
@@ -2351,11 +2427,15 @@ impl Vault {
             return Ok(Vec::new());
         }
         let mut paths = self
-            .read_index()
-            .notes()
-            .keys()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
+            .catalog_work(|vault| {
+                Ok(vault
+                    .read_index()
+                    .notes()
+                    .keys()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
         paths.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
         let source = self.storage().await?;
         Ok(self
@@ -2404,18 +2484,11 @@ impl Vault {
         } else {
             snapshot
         };
-        let current_paths = self
-            .read_index()
-            .notes()
-            .keys()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>();
-        let mut entries = snapshot.capture_entries(&current_paths);
-        self.filter_scoped_semantic_entries(&mut entries);
+        let (has_notes, entries, _) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
             snapshot.validate_query(query)?;
             self.require_semantic_catalog()?;
-            if self.is_authenticated() && !current_paths.is_empty() {
+            if self.is_authenticated() && has_notes {
                 let status = runtime.status();
                 if status.last_error.is_some()
                     || status.phase == embedding_runtime::EmbeddingPhase::Degraded
@@ -2576,12 +2649,10 @@ impl Vault {
             snapshot
         };
         snapshot.validate_query(query)?;
-        let current_paths = self.read_index().notes().keys().cloned().collect();
-        let mut entries = snapshot.capture_entries(&current_paths);
-        self.filter_scoped_semantic_entries(&mut entries);
+        let (has_notes, entries, audience) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
             self.require_semantic_catalog()?;
-            if self.is_authenticated() && !current_paths.is_empty() {
+            if self.is_authenticated() && has_notes {
                 let status = runtime.status();
                 if status.last_error.is_some()
                     || status.phase == embedding_runtime::EmbeddingPhase::Degraded
@@ -2608,7 +2679,13 @@ impl Vault {
         }
         let allowed = semantic_results::paths(&entries);
         let prefetch = prefetch_count.max(top_k);
-        let bm25_hits = tv.search_for_paths(query, prefetch, Some(&allowed))?;
+        let bm25_hits = match audience {
+            Some(view) => {
+                view.audience_lexical_index()?
+                    .search_for_paths(query, prefetch, Some(&allowed))?
+            }
+            None => tv.search_for_paths(query, prefetch, Some(&allowed))?,
+        };
         if bm25_hits.is_empty() {
             self.require_semantic_catalog()?;
             return Ok(Vec::new());
@@ -2698,12 +2775,15 @@ impl Vault {
     pub async fn outgoing_links(&self, path: &Path) -> VaultResult<Vec<WikiLink>> {
         self.require_catalog_async().await?;
         let actual_path = self.canonical_existing_relative_path(path).await?;
-        Ok(self
-            .read_index()
-            .outgoing_links(&actual_path)
-            .into_iter()
-            .cloned()
-            .collect())
+        self.catalog_work(move |vault| {
+            Ok(vault
+                .read_index()
+                .outgoing_links(&actual_path)
+                .into_iter()
+                .cloned()
+                .collect())
+        })
+        .await
     }
 
     pub fn broken_links(&self) -> VaultResult<Vec<(PathBuf, WikiLink)>> {
@@ -2737,16 +2817,17 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_canonical_existing(path).await;
         }
-        let actual = self.storage().await?.resolve_existing(path).await?.relative;
-        self.check_read_scope(&actual).await?;
-        Ok(actual)
+        if self.read_scope.is_some() {
+            return self.read_private(path).await.map(|(actual, _, _)| actual);
+        }
+        Ok(self.storage().await?.resolve_existing(path).await?.relative)
     }
 
     /// Validate that a relative path doesn't escape the vault root.
-    /// Authenticated views validate caller syntax here; source operations check
+    /// Scoped views validate caller syntax here; source operations check
     /// authority and physical containment without observing hidden paths first.
     pub async fn validate_path(&self, path: &Path) -> VaultResult<()> {
-        if self.is_authenticated() {
+        if self.is_scoped() {
             let normalized = path::normalize_relative(path)?;
             path::VaultPath::parse(normalized.to_str().ok_or_else(|| {
                 VaultError::InvalidPath("vault-relative paths must be UTF-8".into())
@@ -2854,25 +2935,16 @@ impl Vault {
         let fields = fields.map(<[SearchField]>::to_vec);
         let vault = self.clone();
         let (hits, revisions) = source_work(move || {
-            let index = vault.is_authenticated().then(|| vault.read_index());
-            let allowed = vault.read_scope.as_ref().map(|_| {
-                vault
-                    .read_index()
-                    .notes()
-                    .keys()
-                    .cloned()
-                    .collect::<HashSet<_>>()
-            });
+            let index = vault.is_scoped().then(|| vault.read_index());
+            let audience = match &index {
+                Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index()?),
+                _ => None,
+            };
+            let tv = audience.as_ref().unwrap_or(&tv);
             let hits = if fuzzy || fields.is_some() {
-                tv.search_with_options_for_paths(
-                    &search_query,
-                    max_results,
-                    fuzzy,
-                    fields.as_deref(),
-                    allowed.as_ref(),
-                )
+                tv.search_with_options(&search_query, max_results, fuzzy, fields.as_deref())
             } else {
-                tv.search_for_paths(&search_query, max_results, allowed.as_ref())
+                tv.search(&search_query, max_results)
             }?;
             let revisions = match index {
                 Some(index) => hits
@@ -2898,13 +2970,17 @@ impl Vault {
             return source_work(move || {
                 hits.into_iter()
                     .map(|(path, score)| {
+                        let revision = revisions
+                            .get(path.as_os_str())
+                            .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
                         let content = if vault.is_authenticated() {
-                            let revision = revisions
-                                .get(path.as_os_str())
-                                .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
                             vault.read_access_revision_native(&path, revision)?
                         } else {
-                            vault.read_scoped_native(&path, None)?
+                            let (content, _) = vault.read_private_observed(&path, None)?;
+                            if source::source_revision(&content) != *revision {
+                                return Err(VaultError::NoteNotFound(path));
+                            }
+                            content
                         };
                         let matches = word_re.as_ref().map_or_else(Vec::new, |regex| {
                             match_source_content(&content, regex, context_len)
@@ -2958,7 +3034,9 @@ impl Vault {
                     let content = match if vault.is_authenticated() {
                         vault.read_access_indexed_native(&path)
                     } else {
-                        vault.read_scoped_native(&path, None)
+                        vault
+                            .read_private_observed(&path, None)
+                            .map(|(content, _)| content)
                     } {
                         Ok(content) => content,
                         Err(_) if vault.read_scope.is_some() => {
@@ -3095,30 +3173,59 @@ impl Vault {
         }
         let index = self.inner.index.read().unwrap_or_else(|e| e.into_inner());
         if let Some(scope) = &self.read_scope {
-            let contents = index
+            let paths = index
                 .notes()
                 .iter()
-                .filter(|(_, metadata)| scope.allows_frontmatter(metadata.frontmatter.as_ref()))
-                .filter_map(|(path, _)| {
-                    self.read_scoped_native(Path::new(path), None)
-                        .ok()
-                        .map(|content| (path.clone(), content))
+                .filter(|(path, metadata)| {
+                    scope.allows_path(Path::new(path))
+                        && scope.allows_frontmatter(metadata.frontmatter.as_ref())
                 })
-                .collect();
-            IndexRead::Scoped(Box::new(index.read_view(contents)))
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            drop(index);
+            // Membership requires positive origin checks on current bytes.
+            // Unreadable sources have no authority to enter this audience.
+            let observations = paths.into_iter().filter_map(|path| {
+                let (content, stat) = self.read_private_observed(Path::new(&path), None).ok()?;
+                Some((path, content, stat))
+            });
+            IndexRead::Scoped(Box::new(VaultIndex::read_view(
+                self.inner.filesystem.clone(),
+                Arc::clone(&self.inner.initial_exclude),
+                observations,
+            )))
         } else {
             IndexRead::Shared(index)
         }
     }
 
     #[cfg(has_embeddings)]
-    fn filter_scoped_semantic_entries(&self, entries: &mut semantic_results::CapturedEntries) {
-        if self.read_scope.is_some() {
+    fn capture_semantic_entries(
+        &self,
+        snapshot: &embedding_runtime::EmbeddingQuerySnapshot,
+    ) -> (
+        bool,
+        semantic_results::CapturedEntries,
+        Option<Box<VaultIndex>>,
+    ) {
+        let index = self.read_index();
+        let paths = index.notes().keys().cloned().collect();
+        // Release shared metadata before accessing the semantic store. Only a
+        // private view owns freshly checked bytes for hybrid lexical ranking.
+        let audience = match index {
+            IndexRead::Scoped(view) => Some(view),
+            IndexRead::Shared(guard) => {
+                drop(guard);
+                None
+            }
+        };
+        let mut entries = snapshot.capture_entries(&paths);
+        if let Some(view) = &audience {
             entries.retain(|path, entry| {
-                self.check_scoped_revision_native(Path::new(path), &entry.source_revision)
-                    .is_ok()
+                view.source_revision(Path::new(path)) == Some(entry.source_revision.as_str())
             });
         }
+        (!paths.is_empty(), entries, audience)
     }
 
     fn write_index(&self) -> std::sync::RwLockWriteGuard<'_, VaultIndex> {
