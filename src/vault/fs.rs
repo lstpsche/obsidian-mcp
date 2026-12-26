@@ -645,19 +645,28 @@ fn read_text(file: &mut File) -> VaultResult<String> {
     Ok(text)
 }
 
+pub(super) fn check_read_size(path: &Path, size: u64, limit: usize) -> VaultResult<()> {
+    if size > limit as u64 {
+        return Err(VaultError::SemanticResourceLimit {
+            resource: format!("source bytes for {}", path.display()),
+            actual: usize::try_from(size).unwrap_or(usize::MAX),
+            limit,
+        });
+    }
+    Ok(())
+}
+
 fn read_bounded(file: &mut File, path: &Path, max_bytes: usize) -> VaultResult<String> {
     let read_limit = max_bytes
         .checked_add(1)
         .ok_or_else(|| VaultError::InvalidSourceRange("source byte limit is too large".into()))?;
-    let hint = file.metadata()?.len().min(read_limit as u64).min(64 * 1024) as usize;
+    // Check the opened file before allocating or decoding. A concurrent writer
+    // can still grow it, so the read itself must stay bounded too.
+    let size = file.metadata()?.len();
+    check_read_size(path, size, max_bytes)?;
+    let hint = size.min(64 * 1024) as usize;
     let bytes = read_bounded_bytes(file, hint, read_limit)?;
-    if bytes.len() > max_bytes {
-        return Err(VaultError::SemanticResourceLimit {
-            resource: format!("source bytes for {}", path.display()),
-            actual: bytes.len(),
-            limit: max_bytes,
-        });
-    }
+    check_read_size(path, bytes.len() as u64, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|error| VaultError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
 }

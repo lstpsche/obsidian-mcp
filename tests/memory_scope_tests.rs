@@ -493,6 +493,14 @@ async fn private_reads_conceal_targets_until_origin_is_proven() {
     let alias = folder.join("lookup.md");
     let target = folder.join("unverified-origin.md");
     let args = json!({"path":format!("Organize/Work/{ALICE}/lookup.md"), "max_bytes":64});
+    let bulk_args = json!({"paths":[args["path"]], "max_bytes":64});
+    let absent = reader
+        .call("alice", "note_read_many", bulk_args.clone())
+        .await;
+    assert_eq!(
+        absent["result"]["structuredContent"]["skipped"],
+        json!([{"path":args["path"], "reason":"not_found"}])
+    );
     let missing = reader.call("alice", "note_read", args.clone()).await;
     assert_eq!(missing["error"]["code"], -32002, "{missing}");
     std::os::unix::fs::symlink(&target, &alias).unwrap();
@@ -508,7 +516,30 @@ async fn private_reads_conceal_targets_until_origin_is_proven() {
         }
         let denied = reader.call("alice", "note_read", args.clone()).await;
         assert_eq!(denied["error"], missing["error"], "{state} {denied}");
+        let bulk = reader
+            .call("alice", "note_read_many", bulk_args.clone())
+            .await;
+        assert_eq!(bulk["result"], absent["result"], "{state} {bulk}");
     }
+    let raw = content("channel", "CA", "approved");
+    std::fs::write(&target, &raw).unwrap();
+    let canonical = format!("Organize/Work/{ALICE}/unverified-origin.md");
+    let large = reader.call("alice", "note_read_many", bulk_args).await;
+    assert_eq!(
+        large["result"]["structuredContent"]["skipped"],
+        json!([{"path":canonical,"reason":"byte_limit"}])
+    );
+    let fits = reader
+        .call(
+            "alice",
+            "note_read_many",
+            json!({"paths":[args["path"]],"max_bytes":raw.len()}),
+        )
+        .await;
+    assert_eq!(
+        fits["result"]["structuredContent"]["notes"],
+        json!([{"path":canonical,"content":raw}])
+    );
     reader.stop().await;
 }
 
@@ -758,6 +789,8 @@ async fn every_private_read_surface_is_scoped_and_revocation_is_immediate() {
             .unwrap(),
     )
     .await;
+    assert_eq!(tools["result"]["ttlMs"], 0);
+    assert_eq!(tools["result"]["cacheScope"], "private");
     assert!(
         !tools.to_string().contains("note_write"),
         "scoped reader must reject mutations even with default-full server config"

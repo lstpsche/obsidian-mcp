@@ -78,6 +78,28 @@ async fn source_work<T: Send + 'static>(
         .map_err(|error| VaultError::Other(format!("source processing task failed: {error}")))?
 }
 
+fn private_read_error(path: &Path, error: VaultError) -> VaultError {
+    match error {
+        VaultError::NoteNotFound(_)
+        | VaultError::DirectoryNotFound(_)
+        | VaultError::AccessDenied { .. }
+        | VaultError::SemanticResourceLimit { .. } => VaultError::NoteNotFound(path.to_owned()),
+        VaultError::Io(ref io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            VaultError::NoteNotFound(path.to_owned())
+        }
+        other => other,
+    }
+}
+
 async fn read_search_matches(
     batch: &storage::ObservedBatch<'_>,
     path: &Path,
@@ -1743,25 +1765,7 @@ impl Vault {
         if !scope.allows_path(path) {
             return Err(hidden());
         }
-        let conceal = |error: VaultError| match error {
-            VaultError::NoteNotFound(_)
-            | VaultError::DirectoryNotFound(_)
-            | VaultError::AccessDenied { .. }
-            | VaultError::SemanticResourceLimit { .. } => hidden(),
-            VaultError::Io(ref io)
-                if matches!(
-                    io.kind(),
-                    std::io::ErrorKind::InvalidData
-                        | std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::NotADirectory
-                        | std::io::ErrorKind::IsADirectory
-                        | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                hidden()
-            }
-            other => other,
-        };
+        let conceal = |error| private_read_error(path, error);
         let (requested, resolved) = root.resolve_access_existing(path).map_err(conceal)?;
         if !scope.allows_path(&requested) {
             return Err(hidden());
@@ -1786,9 +1790,10 @@ impl Vault {
             return Err(hidden());
         }
         let (content, stat) = match max_bytes {
-            Some(limit) => root.read_exact_bounded_with_stat(path, limit)?,
-            None => root.read_observed_with_stat(path)?,
-        };
+            Some(limit) => root.read_exact_bounded_with_stat(path, limit),
+            None => root.read_observed_with_stat(path),
+        }
+        .map_err(|error| private_read_error(path, error))?;
         let metadata = frontmatter::parse_frontmatter(&content).map_err(|_| hidden())?;
         if scope.expires_at <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
             || !scope.allows_frontmatter(metadata.as_ref())
@@ -1936,6 +1941,35 @@ impl Vault {
             .await?
             .read_file_bounded(path, max_bytes)
             .await
+    }
+
+    /// Authorize one batch entry and return the exact spelling and bytes
+    /// together. A private origin must be proven before exposing a size result.
+    pub(crate) async fn read_scoped_batch_note(
+        &self,
+        path: &Path,
+        explicit: bool,
+        limit: usize,
+    ) -> VaultResult<storage::BatchNote> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        source_work(move || {
+            if vault.is_authenticated() {
+                return vault.read_access_entry(&path, Some(limit));
+            }
+            let bound = Some(source::MAX_SOURCE_BYTES);
+            let (path, content) = if explicit {
+                let (actual, content, _) = vault.read_private_native(&path, bound)?;
+                (actual, content)
+            } else {
+                // Audience listings contain exact source keys, never aliases.
+                let (content, _) = vault.read_private_observed(&path, bound)?;
+                (path, content)
+            };
+            let content = fs::check_read_size(&path, content.len() as u64, limit).map(|()| content);
+            Ok(storage::BatchNote { path, content })
+        })
+        .await
     }
 
     /// Observe one bounded raw note revision for source-bound context reads.
@@ -3467,6 +3501,55 @@ mod tests {
     use crate::test_helpers::{create_test_vault, tantivy_config, test_config};
     use unicode_normalization::UnicodeNormalization;
 
+    fn private_scope(scope_id: &str, granted: &str) -> ReadScope {
+        ReadScope {
+            version: 1,
+            tenant_id: "tenant".into(),
+            star_label: "star".into(),
+            workspace_id: "T1".into(),
+            audience_kind: "dm".into(),
+            audience_id: "U1".into(),
+            purpose: "conversation".into(),
+            scope_id: scope_id.into(),
+            allowed_prefixes: vec![format!("{granted}/")],
+            expires_at: 4_000_000_000.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn private_batch_conceals_an_invalid_replacement_after_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope_id = "slack-t1-dm-u1";
+        let granted = format!("Organize/Work/{scope_id}");
+        let file = PathBuf::from(format!("{granted}/approved.md"));
+        std::fs::create_dir_all(directory.path().join(&granted)).unwrap();
+        let content = "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\n\
+                       star_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: U1\n---\n# Approved\n";
+        std::fs::write(directory.path().join(&file), content).unwrap();
+        let vault = Vault::open(&test_config(directory.path())).await.unwrap();
+        let scoped = vault
+            .with_read_scope(private_scope(scope_id, &granted))
+            .unwrap();
+        let paths = scoped
+            .list_regular_files(Path::new(""), true, None)
+            .await
+            .unwrap();
+        assert_eq!(paths, std::slice::from_ref(&file));
+        std::fs::write(directory.path().join(&file), [0xff]).unwrap();
+        for bound in [None, Some(0)] {
+            assert!(matches!(
+                scoped.read_private_observed(&file, bound),
+                Err(VaultError::NoteNotFound(path)) if path == file
+            ));
+        }
+        for explicit in [false, true] {
+            assert!(matches!(
+                scoped.read_scoped_batch_note(&file, explicit, 64).await,
+                Err(VaultError::NoteNotFound(path)) if path == file
+            ));
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn scoped_reads_reject_aliases_to_ungranted_native_paths() {
@@ -3490,18 +3573,7 @@ mod tests {
         let vault = Vault::open(&test_config(directory.path())).await.unwrap();
         assert!(vault.read_note(&alias).await.unwrap().contains("# Private"));
         let scoped = vault
-            .with_read_scope(ReadScope {
-                version: 1,
-                tenant_id: "tenant".into(),
-                star_label: "star".into(),
-                workspace_id: "T1".into(),
-                audience_kind: "dm".into(),
-                audience_id: "U1".into(),
-                purpose: "conversation".into(),
-                scope_id: scope_id.into(),
-                allowed_prefixes: vec![format!("{granted}/")],
-                expires_at: 4_000_000_000.0,
-            })
+            .with_read_scope(private_scope(scope_id, &granted))
             .unwrap();
         assert!(matches!(
             scoped.read_note(&alias).await,

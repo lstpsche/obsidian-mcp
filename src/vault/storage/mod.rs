@@ -57,6 +57,12 @@ pub(crate) struct ResolvedRead {
     deadline: Option<tokio::time::Instant>,
 }
 
+/// Keep the resolved spelling even when a prepared entry is over budget.
+pub(crate) struct BatchNote {
+    pub path: PathBuf,
+    pub content: VaultResult<String>,
+}
+
 impl ReadBatch<'_> {
     pub async fn validate(&mut self, path: &Path) -> VaultResult<()> {
         match self {
@@ -69,44 +75,34 @@ impl ReadBatch<'_> {
         }
     }
 
-    pub async fn prepare(&mut self, path: &Path) -> VaultResult<ResolvedRead> {
+    pub async fn read(&mut self, path: &Path, limit: usize) -> VaultResult<BatchNote> {
         match self {
             Self::Local(root) => {
                 let root = (*root).clone();
                 let path = path.to_owned();
                 native(move || {
-                    let target = root.resolve_existing(&path)?;
-                    Ok(ResolvedRead {
-                        relative: target.relative,
-                        absolute: target.absolute,
-                        deadline: None,
+                    let actual = root.resolve_existing(&path)?.relative;
+                    let content = root.read_exact_bounded(&actual, limit);
+                    Ok(BatchNote {
+                        path: actual,
+                        content,
                     })
                 })
                 .await
             }
-            Self::Sftp(batch) => batch.prepare(path).await,
-        }
-    }
-
-    pub async fn stat(&self, target: &ResolvedRead) -> VaultResult<FileStat> {
-        match self {
-            Self::Local(root) => {
-                let root = (*root).clone();
-                let path = target.relative.clone();
-                native(move || root.file_stat(&path)).await
+            Self::Sftp(batch) => {
+                let target = batch.prepare(path).await?;
+                let content = async {
+                    let stat = batch.stat(&target).await?;
+                    super::fs::check_read_size(&target.relative, stat.size, limit)?;
+                    batch.read(&target, limit).await
+                }
+                .await;
+                Ok(BatchNote {
+                    path: target.relative,
+                    content,
+                })
             }
-            Self::Sftp(batch) => batch.stat(target).await,
-        }
-    }
-
-    pub async fn read(&self, target: &ResolvedRead, limit: usize) -> VaultResult<String> {
-        match self {
-            Self::Local(root) => {
-                let root = (*root).clone();
-                let path = target.relative.clone();
-                native(move || root.read_file_bounded(&path, limit)).await
-            }
-            Self::Sftp(batch) => batch.read(target, limit).await,
         }
     }
 }

@@ -332,6 +332,14 @@ impl Vault {
         requested: &Path,
         max_bytes: Option<usize>,
     ) -> VaultResult<String> {
+        self.read_access_entry(requested, max_bytes)?.content
+    }
+
+    pub(super) fn read_access_entry(
+        &self,
+        requested: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<super::storage::BatchNote> {
         let client = self.require_access()?;
         let root = self.authenticated_root()?;
         let (requested, actual) = self.resolve_access_path(&root, requested, false)?;
@@ -340,11 +348,18 @@ impl Vault {
             permit.check(Action::Read, &requested, &actual)?;
         }
         let content = match max_bytes {
-            Some(max_bytes) => root.read_exact_bounded(&actual, max_bytes)?,
-            None => root.read_observed(&actual)?,
+            Some(max_bytes) => root.read_exact_bounded(&actual, max_bytes),
+            None => root.read_observed(&actual),
         };
         client.check(Action::Read, &requested, &actual)?;
-        Ok(content)
+        // A late hidden denial cannot reveal the physical alias target.
+        if let Err(error @ VaultError::AccessDenied { .. }) = content {
+            return Err(error);
+        }
+        Ok(super::storage::BatchNote {
+            path: actual,
+            content,
+        })
     }
 
     /// Admit only paths from server-ranked semantic evidence. Raw caller paths

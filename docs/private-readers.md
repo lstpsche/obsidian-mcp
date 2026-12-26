@@ -32,7 +32,7 @@ Listings show only indexed notes and their parent directories. A directory witho
 
 Text and hybrid searches build a temporary lexical index from the audience’s current notes. This adds work per query and keeps other audiences out of BM25 scores. Scoped semantic results require a matching current source revision.
 
-Direct reads check the requested path, the native entry, the resolved target and the origin of the returned bytes. Files with multiple hard links are ineligible. A bounded read that cannot verify the origin returns the same error as a missing note. Replacing an indexed note with a link does not add the target to the index.
+Direct reads check the requested path, the native entry, the resolved target and the origin of the returned bytes. Files with multiple hard links are ineligible. A bounded read that cannot verify the origin returns the same error as a missing note. Batch reads check up to 16 MiB per note to establish origin before reporting a content budget limit. Replacing an indexed note with a link does not add the target to the index.
 
 ## Semantic indexing
 

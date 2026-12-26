@@ -771,7 +771,7 @@ impl ServerHandler for ObsidianMcp {
             meta: None,
             next_cursor: None,
             ttl_ms: modern.then_some(0),
-            cache_scope: modern.then_some(if client.is_some() {
+            cache_scope: modern.then_some(if client.is_some() || self.vault.is_scoped() {
                 rmcp::model::CacheScope::Private
             } else {
                 rmcp::model::CacheScope::Public
