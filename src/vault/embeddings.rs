@@ -4289,8 +4289,9 @@ mod tests {
                     tokenizer_fingerprint: [1; 32],
                 },
             );
-            let bytes =
-                bincode::serde::encode_to_vec(&identity, bincode::config::standard()).unwrap();
+            let bytes = EmbeddingStore::new_with_identity(identity)
+                .encode_cache()
+                .unwrap();
 
             assert!(
                 !bytes

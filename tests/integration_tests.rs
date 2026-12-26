@@ -2663,12 +2663,6 @@ mod background_embedding_runtime {
         api.shutdown().await;
     }
 
-    #[derive(serde::Serialize)]
-    struct LegacyCache {
-        dim: usize,
-        entries: Vec<(String, Vec<f32>)>,
-    }
-
     #[tokio::test]
     async fn invalid_and_wrong_space_caches_rebuild_only_in_background() {
         let _guard = API_TEST_LOCK.lock().await;
@@ -2686,14 +2680,8 @@ mod background_embedding_runtime {
         let valid_cache = wait_for_cache_bytes(&cache_path(seed.path(), &[]), None).await;
         drop(seed_vault);
 
-        let legacy = bincode::serde::encode_to_vec(
-            LegacyCache {
-                dim: 3,
-                entries: vec![("note.md".into(), vec![1.0, 0.0, 0.0])],
-            },
-            bincode::config::standard(),
-        )
-        .unwrap();
+        // Original bincode cache with dimension 3 and one entry, note.md -> [1, 0, 0].
+        let legacy = b"\x03\x01\x07note.md\x03\0\0\x80\x3f\0\0\0\0\0\0\0\0".to_vec();
         let mut trailing = valid_cache.clone();
         trailing.extend_from_slice(b"trailing-bytes");
         let cases = vec![
