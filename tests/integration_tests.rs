@@ -2010,12 +2010,14 @@ mod background_embedding_runtime {
             let profile = tempfile::NamedTempFile::new().unwrap();
             let thread = std::thread::current();
             let name = thread.name().expect("named test thread");
-            let output = api_command(std::env::current_exe().unwrap(), &url, profile.path())
+            let mut child = api_command(std::env::current_exe().unwrap(), &url, profile.path());
+            child
                 .args(["--exact", name])
                 .env(CHILD, "1")
-                .stdin(OwnedFd::from(listener))
-                .output()
+                .stdin(OwnedFd::from(listener));
+            let output = tokio::time::timeout(Duration::from_secs(120), child.output())
                 .await
+                .unwrap_or_else(|_| panic!("isolated API test timed out: {name}"))
                 .unwrap();
             assert!(output.status.success(), "{name}: {output:?}");
             assert!(

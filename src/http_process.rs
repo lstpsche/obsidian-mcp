@@ -734,9 +734,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for endpoint in ["127.0.0.1:0", "[::1]:0"] {
+            #[cfg(target_os = "macos")]
+            let _launch = FIXTURE_LAUNCH.lock().await;
             tokio::time::timeout(Duration::from_secs(2), async {
-                #[cfg(target_os = "macos")]
-                let _launch = FIXTURE_LAUNCH.lock().await;
                 let listener = bind_available_tcp(endpoint.parse().unwrap())
                     .unwrap()
                     .listen(128)
