@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use obsidian_mcp::config::{Config, ToolFilter};
 use obsidian_mcp::models::{NotePeriod, PatchOperation, PatchRequest, PatchTargetType};
@@ -8,16 +7,9 @@ use obsidian_mcp::vault::Vault;
 #[cfg(all(unix, feature = "embeddings"))]
 pub mod common;
 
-fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("test_vault")
-}
-
-fn fixture_config() -> Config {
+fn fixture_config(vault_root: &Path) -> Config {
     Config {
-        vault_path: fixture_path(),
+        vault_path: vault_root.to_path_buf(),
         watch: false,
         log_level: "error".into(),
         transport: obsidian_mcp::config::Transport::Stdio,
@@ -34,52 +26,33 @@ fn fixture_config() -> Config {
     }
 }
 
-static VAULT: LazyLock<Vault> = LazyLock::new(|| {
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(Vault::open(&fixture_config()))
-        .expect("failed to open fixture vault")
-});
+fn copy_fixture_files() -> tempfile::TempDir {
+    // Vault::open creates .obsidian-mcp/ignore even for read tests. Copy the
+    // fixture data without generated state or read-only checkout permissions.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_vault");
+    let tmp = tempfile::tempdir().unwrap();
+    for entry in walkdir::WalkDir::new(&src)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| entry.file_name() != ".obsidian-mcp")
+    {
+        let entry = entry.unwrap();
+        let target = tmp.path().join(entry.path().strip_prefix(&src).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir(target).unwrap();
+        } else if entry.file_type().is_file() {
+            std::fs::write(target, std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+    }
+    tmp
+}
 
 async fn copy_fixture_to_temp() -> (tempfile::TempDir, Vault) {
-    let tmp = tempfile::tempdir().unwrap();
-    copy_dir_recursive(&fixture_path(), tmp.path());
-    let config = Config {
-        vault_path: tmp.path().to_path_buf(),
-        watch: false,
-        log_level: "error".into(),
-        transport: obsidian_mcp::config::Transport::Stdio,
-        http_host: obsidian_mcp::config::DEFAULT_HTTP_HOST,
-        http_port: obsidian_mcp::config::DEFAULT_HTTP_PORT,
-        tantivy: false,
-        embeddings: false,
-        embeddings_model: String::new(),
-        hybrid_alpha: 0.25,
-        embedding_provider: None,
-        tool_filter: ToolFilter::Full,
-        mcp_data_dir: None,
-        exclude_patterns: vec![],
-    };
-    let vault = Vault::open(&config)
+    let tmp = copy_fixture_files();
+    let vault = Vault::open(&fixture_config(tmp.path()))
         .await
         .expect("failed to open temp vault");
     (tmp, vault)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    for entry in walkdir::WalkDir::new(src) {
-        let entry = entry.unwrap();
-        let rel = entry.path().strip_prefix(src).unwrap();
-        let target = dst.join(rel);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target).unwrap();
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
 }
 
 // ── Read operations ──────────────────────────────────────────────────────
@@ -87,112 +60,99 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 mod vault_read {
     use super::*;
 
-    #[test]
-    fn list_files_root() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let files = VAULT.list_files(Path::new(""), true, None).await.unwrap();
-            assert!(
-                files.len() >= 7,
-                "expected at least 7 files, got {}",
-                files.len()
-            );
-        });
+    #[tokio::test]
+    async fn list_files_root() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let files = vault.list_files(Path::new(""), true, None).await.unwrap();
+        assert!(
+            files.len() >= 7,
+            "expected at least 7 files, got {}",
+            files.len()
+        );
     }
 
-    #[test]
-    fn list_files_subdirectory() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let files = VAULT
-                .list_files(Path::new("Projects"), false, None)
-                .await
-                .unwrap();
-            assert!(files.iter().any(|f| f.ends_with("rust-mcp.md")));
-            assert!(files.iter().any(|f| f.ends_with("python-tools.md")));
-        });
+    #[tokio::test]
+    async fn list_files_subdirectory() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let files = vault
+            .list_files(Path::new("Projects"), false, None)
+            .await
+            .unwrap();
+        assert!(files.iter().any(|f| f.ends_with("rust-mcp.md")));
+        assert!(files.iter().any(|f| f.ends_with("python-tools.md")));
     }
 
-    #[test]
-    fn list_files_glob() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let files = VAULT
-                .list_files(Path::new(""), true, Some("**/*.md"))
-                .await
-                .unwrap();
-            assert!(
-                files
-                    .iter()
-                    .all(|f| f.extension().is_some_and(|e| e == "md"))
-            );
-            assert!(!files.is_empty());
-        });
+    #[tokio::test]
+    async fn list_files_glob() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let files = vault
+            .list_files(Path::new(""), true, Some("**/*.md"))
+            .await
+            .unwrap();
+        assert!(
+            files
+                .iter()
+                .all(|f| f.extension().is_some_and(|e| e == "md"))
+        );
+        assert!(!files.is_empty());
     }
 
-    #[test]
-    fn read_note_content() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let content = VAULT
-                .read_note(Path::new("Projects/rust-mcp.md"))
-                .await
-                .unwrap();
-            assert!(content.contains("# Rust MCP Server"));
-            assert!(content.contains("tags: [rust, mcp, project]"));
-        });
+    #[tokio::test]
+    async fn read_note_content() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let content = vault
+            .read_note(Path::new("Projects/rust-mcp.md"))
+            .await
+            .unwrap();
+        assert!(content.contains("# Rust MCP Server"));
+        assert!(content.contains("tags: [rust, mcp, project]"));
     }
 
-    #[test]
-    fn read_nested_note() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let content = VAULT
-                .read_note(Path::new("Notes/deep/nested-note.md"))
-                .await
-                .unwrap();
-            assert!(content.contains("# Nested Note"));
-        });
+    #[tokio::test]
+    async fn read_nested_note() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let content = vault
+            .read_note(Path::new("Notes/deep/nested-note.md"))
+            .await
+            .unwrap();
+        assert!(content.contains("# Nested Note"));
     }
 
-    #[test]
-    fn note_metadata() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let meta = VAULT
-                .get_note_metadata(Path::new("Projects/rust-mcp.md"))
-                .await
-                .unwrap();
-            assert_eq!(meta.title, "rust-mcp");
-            assert!(meta.tags.contains(&"rust".to_string()));
-            assert!(meta.tags.contains(&"mcp".to_string()));
-            assert!(meta.tags.contains(&"backend".to_string()));
-            assert!(!meta.headings.is_empty());
-            assert!(!meta.links.is_empty());
-            assert!(!meta.block_refs.is_empty());
-        });
+    #[tokio::test]
+    async fn note_metadata() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let meta = vault
+            .get_note_metadata(Path::new("Projects/rust-mcp.md"))
+            .await
+            .unwrap();
+        assert_eq!(meta.title, "rust-mcp");
+        assert!(meta.tags.contains(&"rust".to_string()));
+        assert!(meta.tags.contains(&"mcp".to_string()));
+        assert!(meta.tags.contains(&"backend".to_string()));
+        assert!(!meta.headings.is_empty());
+        assert!(!meta.links.is_empty());
+        assert!(!meta.block_refs.is_empty());
     }
 
-    #[test]
-    fn document_map() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let map = VAULT
-                .get_document_map(Path::new("Projects/rust-mcp.md"))
-                .await
-                .unwrap();
-            assert!(map.headings.iter().any(|h| h.contains("Rust MCP Server")));
-            assert!(map.headings.iter().any(|h| h.contains("Architecture")));
-            assert!(map.block_refs.contains(&"intro".to_string()));
-            assert!(map.block_refs.contains(&"impl".to_string()));
-            assert!(map.frontmatter_fields.contains(&"tags".to_string()));
-            assert!(map.frontmatter_fields.contains(&"status".to_string()));
-        });
+    #[tokio::test]
+    async fn document_map() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let map = vault
+            .get_document_map(Path::new("Projects/rust-mcp.md"))
+            .await
+            .unwrap();
+        assert!(map.headings.iter().any(|h| h.contains("Rust MCP Server")));
+        assert!(map.headings.iter().any(|h| h.contains("Architecture")));
+        assert!(map.block_refs.contains(&"intro".to_string()));
+        assert!(map.block_refs.contains(&"impl".to_string()));
+        assert!(map.frontmatter_fields.contains(&"tags".to_string()));
+        assert!(map.frontmatter_fields.contains(&"status".to_string()));
     }
 
-    #[test]
-    fn vault_stats() {
-        let stats = VAULT.vault_stats().unwrap();
+    #[tokio::test]
+    async fn vault_stats() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let stats = vault.vault_stats().unwrap();
         assert!(stats.total_notes >= 7);
         assert!(stats.total_tags > 0);
         assert!(stats.total_links > 0);
@@ -222,11 +182,7 @@ mod bulk_read_workflow {
             .unwrap();
         }
 
-        let config = Config {
-            vault_path: tmp.path().to_path_buf(),
-            ..fixture_config()
-        };
-        let vault = Vault::open(&config).await.unwrap();
+        let vault = Vault::open(&fixture_config(tmp.path())).await.unwrap();
         let expected_paths: Vec<String> = (0..17)
             .map(|index| format!("Inbox/note-{index:02}.md"))
             .collect();
@@ -321,53 +277,46 @@ mod bulk_read_workflow {
 mod vault_search {
     use super::*;
 
-    #[test]
-    fn search_text_finds_match() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let results = VAULT.search_text("quantum entanglement", 40).await.unwrap();
-            assert!(!results.is_empty());
-            assert!(results.iter().any(|r| r.path == Path::new("orphan.md")));
-        });
+    #[tokio::test]
+    async fn search_text_finds_match() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let results = vault.search_text("quantum entanglement", 40).await.unwrap();
+        assert!(!results.is_empty());
+        assert!(results.iter().any(|r| r.path == Path::new("orphan.md")));
     }
 
-    #[test]
-    fn search_text_case_insensitive() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let results = VAULT.search_text("RUST MCP SERVER", 40).await.unwrap();
-            assert!(
-                results
-                    .iter()
-                    .any(|r| r.path == Path::new("Projects/rust-mcp.md"))
-            );
-        });
+    #[tokio::test]
+    async fn search_text_case_insensitive() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let results = vault.search_text("RUST MCP SERVER", 40).await.unwrap();
+        assert!(
+            results
+                .iter()
+                .any(|r| r.path == Path::new("Projects/rust-mcp.md"))
+        );
     }
 
-    #[test]
-    fn search_text_no_match() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let results = VAULT
-                .search_text("xyzzy_nonexistent_term_12345", 40)
-                .await
-                .unwrap();
-            assert!(results.is_empty());
-        });
+    #[tokio::test]
+    async fn search_text_no_match() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let results = vault
+            .search_text("xyzzy_nonexistent_term_12345", 40)
+            .await
+            .unwrap();
+        assert!(results.is_empty());
     }
 
-    #[test]
-    fn search_regex() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let results = VAULT.search_regex(r"#\w+", 40).await.unwrap();
-            assert!(!results.is_empty());
-        });
+    #[tokio::test]
+    async fn search_regex() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let results = vault.search_regex(r"#\w+", 40).await.unwrap();
+        assert!(!results.is_empty());
     }
 
-    #[test]
-    fn search_by_tag_exact() {
-        let notes = VAULT.search_by_tag("rust").unwrap();
+    #[tokio::test]
+    async fn search_by_tag_exact() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault.search_by_tag("rust").unwrap();
         assert!(
             notes
                 .iter()
@@ -375,9 +324,10 @@ mod vault_search {
         );
     }
 
-    #[test]
-    fn search_by_tag_prefix() {
-        let notes = VAULT.search_by_tag_prefix("project").unwrap();
+    #[tokio::test]
+    async fn search_by_tag_prefix() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault.search_by_tag_prefix("project").unwrap();
         assert!(
             notes
                 .iter()
@@ -390,9 +340,10 @@ mod vault_search {
         );
     }
 
-    #[test]
-    fn search_frontmatter_exact() {
-        let notes = VAULT
+    #[tokio::test]
+    async fn search_frontmatter_exact() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault
             .search_frontmatter("status", &serde_json::json!("active"))
             .unwrap();
         assert!(
@@ -402,9 +353,10 @@ mod vault_search {
         );
     }
 
-    #[test]
-    fn search_frontmatter_exists() {
-        let notes = VAULT.search_frontmatter_exists("priority").unwrap();
+    #[tokio::test]
+    async fn search_frontmatter_exists() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault.search_frontmatter_exists("priority").unwrap();
         assert!(
             notes
                 .iter()
@@ -412,9 +364,10 @@ mod vault_search {
         );
     }
 
-    #[test]
-    fn search_frontmatter_contains() {
-        let notes = VAULT
+    #[tokio::test]
+    async fn search_frontmatter_contains() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault
             .search_frontmatter_contains("tags", &serde_json::json!("python"))
             .unwrap();
         assert!(
@@ -430,46 +383,44 @@ mod vault_search {
 mod vault_graph {
     use super::*;
 
-    #[test]
-    fn backlinks() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let backlinks = VAULT
-                .backlinks(Path::new("Projects/rust-mcp.md"))
-                .await
-                .unwrap();
-            let paths: Vec<_> = backlinks.iter().map(|n| &n.path).collect();
-            assert!(paths.contains(&&PathBuf::from("Projects/python-tools.md")));
-            assert!(paths.contains(&&PathBuf::from("Notes/getting-started.md")));
-            assert!(paths.contains(&&PathBuf::from("Daily/2026-03-19.md")));
-        });
+    #[tokio::test]
+    async fn backlinks() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let backlinks = vault
+            .backlinks(Path::new("Projects/rust-mcp.md"))
+            .await
+            .unwrap();
+        let paths: Vec<_> = backlinks.iter().map(|n| &n.path).collect();
+        assert!(paths.contains(&&PathBuf::from("Projects/python-tools.md")));
+        assert!(paths.contains(&&PathBuf::from("Notes/getting-started.md")));
+        assert!(paths.contains(&&PathBuf::from("Daily/2026-03-19.md")));
     }
 
-    #[test]
-    fn outgoing_links() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let links = VAULT
-                .outgoing_links(Path::new("Projects/rust-mcp.md"))
-                .await
-                .unwrap();
-            let targets: Vec<_> = links.iter().map(|l| l.target.as_str()).collect();
-            assert!(targets.contains(&"getting-started"));
-            assert!(targets.contains(&"python-tools"));
-        });
+    #[tokio::test]
+    async fn outgoing_links() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let links = vault
+            .outgoing_links(Path::new("Projects/rust-mcp.md"))
+            .await
+            .unwrap();
+        let targets: Vec<_> = links.iter().map(|l| l.target.as_str()).collect();
+        assert!(targets.contains(&"getting-started"));
+        assert!(targets.contains(&"python-tools"));
     }
 
-    #[test]
-    fn broken_links() {
-        let broken = VAULT.broken_links().unwrap();
+    #[tokio::test]
+    async fn broken_links() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let broken = vault.broken_links().unwrap();
         let broken_targets: Vec<_> = broken.iter().map(|(_, l)| l.target.as_str()).collect();
         assert!(broken_targets.contains(&"nonexistent-page"));
         assert!(broken_targets.contains(&"another-missing-note"));
     }
 
-    #[test]
-    fn orphan_notes() {
-        let orphans = VAULT.orphan_notes().unwrap();
+    #[tokio::test]
+    async fn orphan_notes() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let orphans = vault.orphan_notes().unwrap();
         assert!(
             orphans.iter().any(|n| n.path == Path::new("orphan.md")),
             "orphan.md should be detected as orphan, got: {:?}",
@@ -477,12 +428,13 @@ mod vault_graph {
         );
     }
 
-    #[test]
-    fn link_resolution() {
-        let resolved = VAULT.resolve_link("rust-mcp");
+    #[tokio::test]
+    async fn link_resolution() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let resolved = vault.resolve_link("rust-mcp");
         assert_eq!(resolved, Some(PathBuf::from("Projects/rust-mcp.md")));
 
-        let unresolved = VAULT.resolve_link("nonexistent-page");
+        let unresolved = vault.resolve_link("nonexistent-page");
         assert!(unresolved.is_none());
     }
 }
@@ -494,23 +446,10 @@ mod vault_tantivy_search {
     use obsidian_mcp::models::SearchField;
 
     async fn copy_fixture_with_tantivy() -> (tempfile::TempDir, Vault) {
-        let tmp = tempfile::tempdir().unwrap();
-        copy_dir_recursive(&fixture_path(), tmp.path());
+        let tmp = copy_fixture_files();
         let config = Config {
-            vault_path: tmp.path().to_path_buf(),
-            watch: false,
-            log_level: "error".into(),
-            transport: obsidian_mcp::config::Transport::Stdio,
-            http_host: obsidian_mcp::config::DEFAULT_HTTP_HOST,
-            http_port: obsidian_mcp::config::DEFAULT_HTTP_PORT,
             tantivy: true,
-            embeddings: false,
-            embeddings_model: String::new(),
-            hybrid_alpha: 0.25,
-            embedding_provider: None,
-            tool_filter: ToolFilter::Full,
-            mcp_data_dir: None,
-            exclude_patterns: vec![],
+            ..fixture_config(tmp.path())
         };
         let vault = Vault::open(&config)
             .await
@@ -922,20 +861,18 @@ mod unicode_paths {
 mod vault_periodic {
     use super::*;
 
-    #[test]
-    fn list_recent_daily_notes() {
-        let _ = &*VAULT;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let notes = VAULT
-                .list_recent_periodic_notes(&NotePeriod::Daily, 10)
-                .await
-                .unwrap();
-            assert!(
-                notes.iter().any(|p| p.ends_with("2026-03-19.md")),
-                "expected to find the daily note, got: {:?}",
-                notes
-            );
-        });
+    #[tokio::test]
+    async fn list_recent_daily_notes() {
+        let (_tmp, vault) = copy_fixture_to_temp().await;
+        let notes = vault
+            .list_recent_periodic_notes(&NotePeriod::Daily, 10)
+            .await
+            .unwrap();
+        assert!(
+            notes.iter().any(|p| p.ends_with("2026-03-19.md")),
+            "expected to find the daily note, got: {:?}",
+            notes
+        );
     }
 
     #[tokio::test]
@@ -2018,9 +1955,8 @@ mod semantic_tool_runtime_modes {
 #[cfg(all(unix, feature = "embeddings-api"))]
 mod background_embedding_runtime {
     use super::*;
-    use std::ffi::OsString;
     use std::process::Stdio;
-    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axum::extract::State;
@@ -2032,9 +1968,6 @@ mod background_embedding_runtime {
     use obsidian_mcp::vault::embedding_runtime::{EmbeddingPhase, EmbeddingRuntimeStatus};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    static API_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     #[derive(Clone)]
     struct ApiState {
@@ -2052,7 +1985,49 @@ mod background_embedding_runtime {
     }
 
     impl ControlledEmbeddingApi {
-        async fn start() -> Self {
+        /// Run the test with its own process environment. The parent reserves
+        /// the API address and passes the listening socket as stdin, so no other
+        /// process can claim it between profile creation and provider startup.
+        async fn isolated() -> Option<Self> {
+            use std::os::fd::{AsFd, OwnedFd};
+
+            const CHILD: &str = "OBSIDIAN_MCP_TEST_API_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+                let listener = std::net::TcpListener::from(fd);
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let api = Self::start(listener).await;
+                assert_eq!(
+                    api.base_url(),
+                    std::env::var("OBSIDIAN_EMBEDDING_API_BASE").unwrap()
+                );
+                return Some(api);
+            }
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let profile = tempfile::NamedTempFile::new().unwrap();
+            let thread = std::thread::current();
+            let name = thread.name().expect("named test thread");
+            let mut child = api_command(std::env::current_exe().unwrap(), &url, profile.path());
+            child
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .stdin(OwnedFd::from(listener));
+            let output = tokio::time::timeout(Duration::from_secs(120), child.output())
+                .await
+                .unwrap_or_else(|_| panic!("isolated API test timed out: {name}"))
+                .unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            assert!(
+                profile.as_file().metadata().unwrap().len() > 0,
+                "test did not run: {name}"
+            );
+            None
+        }
+
+        async fn start(listener: tokio::net::TcpListener) -> Self {
             let (gate, _) = tokio::sync::watch::channel(true);
             let state = ApiState {
                 requests: Arc::new(Mutex::new(Vec::new())),
@@ -2063,9 +2038,6 @@ mod background_embedding_runtime {
             let app = Router::new()
                 .route("/v1/embeddings", post(embedding_api_handler))
                 .with_state(state.clone());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind controlled embedding API");
             let address = listener.local_addr().expect("embedding API address");
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
@@ -2252,59 +2224,26 @@ mod background_embedding_runtime {
         Json(json!({"data": data})).into_response()
     }
 
-    struct EmbeddingApiEnv {
-        previous: Vec<(&'static str, Option<OsString>)>,
+    fn api_command(executable: PathBuf, base_url: &str, profile: &Path) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .env("OBSIDIAN_EMBEDDING_API_BASE", base_url)
+            .env("OBSIDIAN_EMBEDDING_API_PROFILE", profile)
+            .env("OBSIDIAN_EMBEDDING_API_KEY", "integration-test-key")
+            .env_remove("OPENAI_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OBSIDIAN_EMBEDDING_API_MODEL")
+            .env_remove("OPENAI_MODEL")
+            .env_remove("OBSIDIAN_EMBEDDING_DIM")
+            .env_remove("OBSIDIAN_EMBEDDING_CA_CERT")
+            .env_remove("OBSIDIAN_EMBEDDING_TLS_VERIFY")
+            .kill_on_drop(true);
+        command
     }
 
-    impl EmbeddingApiEnv {
-        fn install(base_url: &str) -> Self {
-            let values = [
-                ("OBSIDIAN_EMBEDDING_API_BASE", Some(base_url)),
-                ("OBSIDIAN_EMBEDDING_API_PROFILE", None),
-                ("OPENAI_BASE_URL", None),
-                ("OBSIDIAN_EMBEDDING_API_KEY", Some("integration-test-key")),
-                ("OPENAI_API_KEY", None),
-                ("OBSIDIAN_EMBEDDING_API_MODEL", None),
-                ("OPENAI_MODEL", None),
-                ("OBSIDIAN_EMBEDDING_DIM", None),
-                ("OBSIDIAN_EMBEDDING_CA_CERT", None),
-                ("OBSIDIAN_EMBEDDING_TLS_VERIFY", None),
-            ];
-            let mut previous = Vec::with_capacity(values.len());
-            for (name, value) in values {
-                previous.push((name, std::env::var_os(name)));
-                unsafe {
-                    if let Some(value) = value {
-                        std::env::set_var(name, value);
-                    } else {
-                        std::env::remove_var(name);
-                    }
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for EmbeddingApiEnv {
-        fn drop(&mut self) {
-            for (name, value) in self.previous.drain(..) {
-                unsafe {
-                    if let Some(value) = value {
-                        std::env::set_var(name, value);
-                    } else {
-                        std::env::remove_var(name);
-                    }
-                }
-            }
-        }
-    }
-
-    fn api_profile(vault_root: &Path, base_url: &str, model: &str) -> PathBuf {
-        let directory = vault_root.join(".obsidian-mcp");
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(format!("{model}-api-profile.json"));
+    fn write_api_profile(path: impl AsRef<Path>, base_url: &str, model: &str) {
         std::fs::write(
-            &path,
+            path,
             serde_json::to_vec(&json!({
                 "version": 1,
                 "profile_revision": "synthetic-integration-v1",
@@ -2318,19 +2257,14 @@ mod background_embedding_runtime {
             .unwrap(),
         )
         .unwrap();
-        path
     }
 
     fn api_config(vault_root: &Path, model: &str, watch: bool) -> Config {
-        let profile = api_profile(
-            vault_root,
+        write_api_profile(
+            std::env::var_os("OBSIDIAN_EMBEDDING_API_PROFILE").unwrap(),
             &std::env::var("OBSIDIAN_EMBEDDING_API_BASE").unwrap(),
             model,
         );
-        // These environment-mutating fixtures hold API_TEST_LOCK until the owner drops.
-        unsafe {
-            std::env::set_var("OBSIDIAN_EMBEDDING_API_PROFILE", profile);
-        }
         Config {
             vault_path: vault_root.to_path_buf(),
             watch,
@@ -2407,37 +2341,32 @@ mod background_embedding_runtime {
 
     #[tokio::test]
     async fn mcp_initialize_and_core_tool_do_not_wait_for_embedding_loader() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ControlledEmbeddingApi::start(listener).await;
         api.block_inputs_containing(&["dim"]);
         let vault = create_api_vault();
         std::fs::write(vault.path().join("note.md"), "# Note\ncore content\n").unwrap();
 
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_obsidian-mcp"))
-            .env("OBSIDIAN_VAULT_PATH", vault.path())
-            .env("OBSIDIAN_WATCH", "false")
-            .env("OBSIDIAN_TANTIVY", "false")
-            .env("OBSIDIAN_EMBEDDINGS", "true")
-            .env("OBSIDIAN_EMBEDDINGS_MODEL", "api-integration-model")
-            .env("OBSIDIAN_EMBEDDING_PROVIDER", "api")
-            .env("OBSIDIAN_EMBEDDING_API_BASE", api.base_url())
-            .env(
-                "OBSIDIAN_EMBEDDING_API_PROFILE",
-                api_profile(vault.path(), &api.base_url(), "api-integration-model"),
-            )
-            .env("OBSIDIAN_EMBEDDING_API_KEY", "integration-test-key")
-            .env("OBSIDIAN_SEMANTIC_MODE", "local")
-            .env("OBSIDIAN_LOG_LEVEL", "error")
-            .env_remove("OBSIDIAN_EMBEDDING_API_MODEL")
-            .env_remove("OPENAI_MODEL")
-            .env_remove("OBSIDIAN_EMBEDDING_DIM")
-            .env_remove("OBSIDIAN_EMBEDDING_CA_CERT")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn MCP binary");
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        write_api_profile(profile.path(), &api.base_url(), "api-integration-model");
+        let mut child = api_command(
+            env!("CARGO_BIN_EXE_obsidian-mcp").into(),
+            &api.base_url(),
+            profile.path(),
+        )
+        .env("OBSIDIAN_VAULT_PATH", vault.path())
+        .env("OBSIDIAN_WATCH", "false")
+        .env("OBSIDIAN_TANTIVY", "false")
+        .env("OBSIDIAN_EMBEDDINGS", "true")
+        .env("OBSIDIAN_EMBEDDINGS_MODEL", "api-integration-model")
+        .env("OBSIDIAN_EMBEDDING_PROVIDER", "api")
+        .env("OBSIDIAN_SEMANTIC_MODE", "local")
+        .env("OBSIDIAN_LOG_LEVEL", "error")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn MCP binary");
         let mut stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");
         let mut lines = BufReader::new(stdout).lines();
@@ -2507,9 +2436,9 @@ mod background_embedding_runtime {
 
     #[tokio::test]
     async fn ambiguous_machine_ignore_blocks_provider_access_until_confirmed_for_that_vault() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
         let vault_dir = create_api_vault();
         let root = vault_dir.path().canonicalize().unwrap();
         std::fs::write(root.join("public.md"), "# Public\nALLOWED_AFTER_MIGRATION").unwrap();
@@ -2566,9 +2495,9 @@ mod background_embedding_runtime {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changing_policy_starts_cold_and_only_that_scopes_checkpoint_can_serve_while_warming() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
         let vault_dir = create_api_vault();
         std::fs::create_dir_all(vault_dir.path().join("Archive")).unwrap();
         std::fs::write(
@@ -2665,9 +2594,9 @@ mod background_embedding_runtime {
 
     #[tokio::test]
     async fn invalid_and_wrong_space_caches_rebuild_only_in_background() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
 
         let seed = create_api_vault();
         std::fs::write(seed.path().join("note.md"), "# Note\nSEED_MARKER\n").unwrap();
@@ -2736,9 +2665,9 @@ mod background_embedding_runtime {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_and_watcher_updates_are_latest_wins_during_reconciliation() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
         let vault_dir = create_api_vault();
         std::fs::write(
             vault_dir.path().join("watched.md"),
@@ -2822,9 +2751,9 @@ mod background_embedding_runtime {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_refresh_serves_lkg_without_phantoms_then_recovers() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
         let vault_dir = create_api_vault();
         std::fs::write(
             vault_dir.path().join("old.md"),
@@ -2891,9 +2820,9 @@ mod background_embedding_runtime {
 
     #[tokio::test]
     async fn invalid_note_read_is_degraded_until_a_new_valid_generation() {
-        let _guard = API_TEST_LOCK.lock().await;
-        let api = ControlledEmbeddingApi::start().await;
-        let _env = EmbeddingApiEnv::install(&api.base_url());
+        let Some(api) = ControlledEmbeddingApi::isolated().await else {
+            return;
+        };
         let vault_dir = create_api_vault();
         std::fs::write(
             vault_dir.path().join("note.md"),
