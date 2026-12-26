@@ -1,5 +1,6 @@
 //! Markdown parsing: heading extraction, code-block detection, structure analysis.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -98,35 +99,57 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
     }
 }
 
-fn byte_offset_to_line(content: &str, offset: usize) -> usize {
-    content[..offset].bytes().filter(|&b| b == b'\n').count()
+/// Compute zero-based lines for nondecreasing UTF-8 byte offsets.
+pub(super) struct LineCursor<'a> {
+    source: &'a str,
+    offset: usize,
+    line: usize,
 }
 
-/// Byte ranges of fenced/indented code blocks, inline code spans, and YAML
-/// metadata blocks. Used to filter out regex matches from non-prose regions.
-fn code_block_ranges(content: &str) -> Vec<Range<usize>> {
-    let parser = Parser::new_ext(content, parser_options());
-    let mut ranges = Vec::new();
-    let mut block_start: Option<usize> = None;
-
-    for (event, range) in parser.into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) | Event::Start(Tag::MetadataBlock(_)) => {
-                block_start = Some(range.start);
-            }
-            Event::End(TagEnd::CodeBlock) | Event::End(TagEnd::MetadataBlock(_)) => {
-                if let Some(start) = block_start.take() {
-                    ranges.push(start..range.end);
-                }
-            }
-            Event::Code(_) => {
-                ranges.push(range);
-            }
-            _ => {}
+impl<'a> LineCursor<'a> {
+    pub(super) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            offset: 0,
+            line: 0,
         }
     }
 
-    ranges
+    pub(super) fn line_at(&mut self, offset: usize) -> usize {
+        self.line += self.source[self.offset..offset]
+            .bytes()
+            .filter(|&byte| byte == b'\n')
+            .count();
+        self.offset = offset;
+        self.line
+    }
+}
+
+/// Track non-prose ranges in the same parser dialect as ordinary headings.
+fn excluded_range(
+    block_start: &mut Option<usize>,
+    event: &Event<'_>,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
+    match event {
+        Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => {
+            *block_start = Some(range.start);
+            None
+        }
+        Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
+            block_start.take().map(|start| start..range.end)
+        }
+        Event::Code(_) => Some(range.clone()),
+        _ => None,
+    }
+}
+
+fn code_block_ranges(content: &str) -> Vec<Range<usize>> {
+    let mut start = None;
+    Parser::new_ext(content, parser_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| excluded_range(&mut start, &event, &range))
+        .collect()
 }
 
 /// Binary-search sorted, non-overlapping `ranges` to check if `offset` is
@@ -148,8 +171,11 @@ fn is_in_code_block(offset: usize, ranges: &[Range<usize>]) -> bool {
 /// Parse the inner text of a `[[…]]` wikilink into a [`WikiLink`].
 fn parse_wikilink_inner(raw: &str, inner: &str, line: usize) -> WikiLink {
     let (link_part, alias) = match inner.split_once('|') {
-        Some((l, a)) if !a.is_empty() => (l, Some(a.to_string())),
-        Some((l, _)) => (l, None),
+        // In Markdown tables the alias separator is escaped as \|.
+        Some((link, alias)) => (
+            link.strip_suffix('\\').unwrap_or(link),
+            (!alias.is_empty()).then(|| alias.to_owned()),
+        ),
         None => (inner, None),
     };
 
@@ -177,7 +203,7 @@ fn parse_wikilink_inner(raw: &str, inner: &str, line: usize) -> WikiLink {
 /// Shared implementation that returns headings with both line numbers and byte
 /// offsets.
 pub(crate) fn extract_headings_with_offsets(content: &str) -> Vec<HeadingPos> {
-    let structure = extract_structure(content, false);
+    let structure = extract_structure(content, false, None);
     debug_assert!(structure.blocks.is_empty());
     debug_assert!(structure.limit_exceeded.is_none());
     structure.headings
@@ -185,7 +211,7 @@ pub(crate) fn extract_headings_with_offsets(content: &str) -> Vec<HeadingPos> {
 
 #[cfg(has_embeddings)]
 pub(crate) fn markdown_structure(content: &str) -> VaultResult<MarkdownStructure> {
-    let structure = extract_structure(content, true);
+    let structure = extract_structure(content, true, None);
     if let Some((resource, limit)) = structure.limit_exceeded {
         return Err(VaultError::SemanticResourceLimit {
             resource: resource.to_string(),
@@ -257,17 +283,7 @@ pub(crate) fn inline_tag_allocation_bound(content: &str) -> usize {
     // This is intentionally the same dialect as code_block_ranges, including
     // text in excess table cells that the table-enabled parser may discard.
     for (event, range) in Parser::new_ext(content, parser_options()).into_offset_iter() {
-        let exclusion = match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => {
-                block_start = Some(range.start);
-                None
-            }
-            Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
-                block_start.take().map(|start| start..range.end)
-            }
-            Event::Code(_) => Some(range),
-            _ => None,
-        };
+        let exclusion = excluded_range(&mut block_start, &event, &range);
         if let Some(range) = exclusion {
             exclusions += 1;
             while tags.peek().is_some_and(|tag| tag.start() < range.start) {
@@ -305,7 +321,12 @@ pub(crate) fn allocation_capacity_bound(length: usize) -> usize {
     }
 }
 
-fn extract_structure(content: &str, collect_blocks: bool) -> StructureExtraction {
+fn extract_structure(
+    content: &str,
+    collect_blocks: bool,
+    mut exclusions: Option<&mut Vec<Range<usize>>>,
+) -> StructureExtraction {
+    let mut exclusion_start = None;
     let options = if collect_blocks {
         parser_options() | Options::ENABLE_TABLES
     } else {
@@ -322,9 +343,14 @@ fn extract_structure(content: &str, collect_blocks: bool) -> StructureExtraction
     let mut current_text = String::new();
     let mut current_offset = 0usize;
     let mut current_line = 0usize;
-    let mut line_scan_offset = 0usize;
+    let mut lines = LineCursor::new(content);
 
     for (event, range) in parser.into_offset_iter() {
+        if let Some(ranges) = &mut exclusions
+            && let Some(range) = excluded_range(&mut exclusion_start, &event, &range)
+        {
+            ranges.push(range);
+        }
         if collect_blocks {
             match &event {
                 Event::Start(tag) if is_block_tag(tag) => {
@@ -374,11 +400,7 @@ fn extract_structure(content: &str, collect_blocks: bool) -> StructureExtraction
                 current_level = heading_level_to_u8(level);
                 current_text.clear();
                 current_offset = range.start;
-                current_line += content[line_scan_offset..current_offset]
-                    .bytes()
-                    .filter(|&byte| byte == b'\n')
-                    .count();
-                line_scan_offset = current_offset;
+                current_line = lines.line_at(current_offset);
             }
             Event::Text(ref text) | Event::Code(ref text) if in_heading => {
                 current_text.push_str(text);
@@ -505,7 +527,11 @@ fn extract_frontmatter_keys(content: &str) -> Vec<String> {
 
 /// Extract all headings from markdown content.
 pub fn extract_headings(content: &str) -> Vec<Heading> {
-    extract_headings_with_offsets(content)
+    without_offsets(extract_headings_with_offsets(content))
+}
+
+fn without_offsets(headings: Vec<HeadingPos>) -> Vec<Heading> {
+    headings
         .into_iter()
         .map(|h| Heading {
             level: h.level,
@@ -515,65 +541,103 @@ pub fn extract_headings(content: &str) -> Vec<Heading> {
         .collect()
 }
 
-/// Extract all inline tags (`#tag`, `#nested/tag`) from content.
-///
-/// Does **not** include frontmatter tags. Skips tags inside code blocks and
-/// inline code spans. Returns sorted unique tags.
-pub fn extract_inline_tags(content: &str) -> Vec<String> {
-    if !INLINE_TAG_RE.is_match(content) {
-        return Vec::new();
-    }
-    let exclusions = code_block_ranges(content);
-    let mut tags: Vec<String> = INLINE_TAG_RE
-        .captures_iter(content)
-        .filter_map(|cap| {
-            let m = cap.get(1)?;
-            if is_in_code_block(m.start(), &exclusions) {
-                return None;
-            }
-            Some(m.as_str().to_string())
-        })
-        .collect();
-
-    tags.sort_unstable();
-    tags.dedup();
-    tags
+/// Only a matching marker needs a Markdown parse to distinguish prose from
+/// code and YAML. The index scans all three kinds of marker on the same note.
+pub(super) struct Prose<'a> {
+    source: &'a str,
+    exclusions: OnceCell<Vec<Range<usize>>>,
 }
 
-/// Extract all wikilinks from content.
-///
-/// Handles `[[note]]`, `[[note|alias]]`, `[[note#heading]]`,
-/// `[[note#^blockid]]`, `[[#heading]]` (self-reference), etc.
-/// Skips wikilinks inside code blocks.
-pub fn extract_wikilinks(content: &str) -> Vec<WikiLink> {
-    let exclusions = code_block_ranges(content);
-    WIKILINK_RE
-        .captures_iter(content)
-        .filter_map(|cap| {
-            let full = cap.get(0)?;
-            if is_in_code_block(full.start(), &exclusions) {
-                return None;
-            }
-            let inner = cap.get(1)?.as_str();
-            let line = byte_offset_to_line(content, full.start());
-            Some(parse_wikilink_inner(full.as_str(), inner, line))
+impl<'a> Prose<'a> {
+    pub(super) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            exclusions: OnceCell::new(),
+        }
+    }
+
+    /// Indexing needs headings even when the note has no prose markers.
+    /// Keep code-only notes free of per-span allocations in that case.
+    pub(super) fn with_headings(source: &'a str) -> (Option<Self>, Vec<Heading>) {
+        if !WIKILINK_RE.is_match(source)
+            && !INLINE_TAG_RE.is_match(source)
+            && !BLOCK_REF_RE.is_match(source)
+        {
+            return (None, extract_headings(source));
+        }
+        let mut ranges = Vec::new();
+        let structure = extract_structure(source, false, Some(&mut ranges));
+        let prose = Self {
+            source,
+            exclusions: OnceCell::from(ranges),
+        };
+        (Some(prose), without_offsets(structure.headings))
+    }
+
+    fn excludes(&self, offset: usize) -> bool {
+        let ranges = self
+            .exclusions
+            .get_or_init(|| code_block_ranges(self.source));
+        is_in_code_block(offset, ranges)
+    }
+
+    pub(super) fn inline_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = INLINE_TAG_RE
+            .captures_iter(self.source)
+            .filter_map(|cap| {
+                let tag = cap.get(1)?;
+                (!self.excludes(tag.start())).then(|| tag.as_str().to_owned())
+            })
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+        tags
+    }
+
+    pub(super) fn wikilinks(&self) -> Vec<WikiLink> {
+        let mut lines = LineCursor::new(self.source);
+        WIKILINK_RE
+            .captures_iter(self.source)
+            .filter_map(|cap| {
+                let full = cap.get(0)?;
+                if self.excludes(full.start()) {
+                    return None;
+                }
+                let inner = cap.get(1)?.as_str();
+                let line = lines.line_at(full.start());
+                Some(parse_wikilink_inner(full.as_str(), inner, line))
+            })
+            .collect()
+    }
+
+    fn block_ref_ids(&self) -> impl Iterator<Item = regex::Match<'a>> + '_ {
+        BLOCK_REF_RE.captures_iter(self.source).filter_map(|cap| {
+            let id = cap.get(1)?;
+            (!self.excludes(id.start())).then_some(id)
         })
-        .collect()
+    }
+
+    pub(super) fn block_refs(&self) -> Vec<String> {
+        self.block_ref_ids()
+            .map(|id| id.as_str().to_owned())
+            .collect()
+    }
+}
+
+/// Extract sorted, unique inline tags outside code and frontmatter.
+pub fn extract_inline_tags(content: &str) -> Vec<String> {
+    Prose::new(content).inline_tags()
+}
+
+/// Extract all wikilinks outside code and frontmatter, including aliases,
+/// heading and block references, and links to the current note.
+pub fn extract_wikilinks(content: &str) -> Vec<WikiLink> {
+    Prose::new(content).wikilinks()
 }
 
 /// Block IDs at the end of a physical line, outside code and frontmatter.
-fn block_ref_ids(content: &str) -> impl Iterator<Item = regex::Match<'_>> {
-    let exclusions = code_block_ranges(content);
-    BLOCK_REF_RE.captures_iter(content).filter_map(move |cap| {
-        let id = cap.get(1)?;
-        (!is_in_code_block(id.start(), &exclusions)).then_some(id)
-    })
-}
-
 pub fn extract_block_refs(content: &str) -> Vec<String> {
-    block_ref_ids(content)
-        .map(|id| id.as_str().to_owned())
-        .collect()
+    Prose::new(content).block_refs()
 }
 
 pub(super) struct BlockRef {
@@ -583,7 +647,9 @@ pub(super) struct BlockRef {
 }
 
 pub(super) fn find_block_ref(content: &str, block_id: &str) -> Option<BlockRef> {
-    let id = block_ref_ids(content).find(|id| id.as_str() == block_id)?;
+    let id = Prose::new(content)
+        .block_ref_ids()
+        .find(|id| id.as_str() == block_id)?;
     let marker_start = id.start() - 1; // ASCII caret preceding the captured ID.
     let start = content[..marker_start].rfind('\n').map_or(0, |i| i + 1);
     let (end, end_with_newline) = match content[id.end()..].find('\n') {
@@ -859,6 +925,41 @@ mod tests {
     }
 
     #[test]
+    fn wikilink_table_aliases_keep_raw_text_and_line_numbers() {
+        for (raw, heading, block) in [
+            (r"[[Books/Guide\|Read]]", None, None),
+            (
+                r"[[Books/Guide#Train times\|Read]]",
+                Some("Train times"),
+                None,
+            ),
+            (r"[[Books/Guide#^gate\|Read]]", None, Some("gate")),
+        ] {
+            let table = format!("| Link |\n| --- |\n| {raw} |\n");
+            let links = extract_wikilinks(&table);
+            assert_eq!(links.len(), 1);
+            let link = &links[0];
+            assert_eq!(link.raw, raw);
+            assert_eq!(link.line, 2);
+            assert_eq!(link.target, "Books/Guide");
+            assert_eq!(link.heading.as_deref(), heading);
+            assert_eq!(link.block_ref.as_deref(), block);
+            assert_eq!(link.alias.as_deref(), Some("Read"));
+        }
+    }
+
+    #[test]
+    fn wikilink_only_unescapes_the_alias_separator() {
+        let links = extract_wikilinks(r"[[Books\Guide|A\B]] [[Books\Guide]] [[Guide\|]]");
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].target, r"Books\Guide");
+        assert_eq!(links[0].alias.as_deref(), Some(r"A\B"));
+        assert_eq!(links[1].target, r"Books\Guide");
+        assert_eq!(links[2].target, "Guide");
+        assert!(links[2].alias.is_none());
+    }
+
+    #[test]
     fn wikilink_in_code_block_excluded() {
         let content = "Real [[link]]\n\n```\n[[not-a-link]]\n```\n";
         let links = extract_wikilinks(content);
@@ -884,6 +985,64 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].line, 0);
         assert_eq!(links[1].line, 2);
+    }
+
+    #[test]
+    fn prose_preserves_line_numbers_through_code_and_multiline_links() {
+        let source = concat!(
+            "---\r\nkey: '[[yaml]] #yaml'\r\n---\r\n",
+            "Café [[α]] [[β]] #tag ^first\r\n",
+            "\r\n```\r\n[[code]] #code ^code\r\n```\r\n",
+            "`[[inline]] #hidden` [[two\nlines]]\r\n",
+            "🏔 [[last]] #tag ^last\n",
+        );
+        let prose = Prose::new(source);
+        assert_eq!(prose.inline_tags(), ["tag"]);
+        assert_eq!(prose.block_refs(), ["first", "last"]);
+        let links = prose.wikilinks();
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| (link.target.as_str(), link.line))
+                .collect::<Vec<_>>(),
+            [("α", 3), ("β", 3), ("two\nlines", 8), ("last", 10)],
+        );
+    }
+
+    #[test]
+    fn indexed_headings_and_prose_use_the_same_markdown_dialect() {
+        let content = concat!(
+            "---\nname: '[[hidden]] #secret'\n---\n",
+            "# Use `[[code]] #sample` here\n",
+            "Actual [[target]] #visible ^allowed\n\n",
+            "| A | B |\n| --- | --- |\n| a | b | `[[extra]] #hidden` |\n\n",
+            "    [[indented]] #hidden ^id\n\n",
+            "~~~\n## ignored\n[[fenced]] #no ^block\n~~~\n",
+            "Other\n-----\n",
+        );
+        let (prose, headings) = Prose::with_headings(content);
+        assert_eq!(headings.len(), 2);
+        assert_eq!(headings[0].text, "Use [[code]] #sample here");
+        assert_eq!(headings[1].text, "Other");
+        let prose = prose.unwrap();
+        assert_eq!(prose.inline_tags(), ["visible"]);
+        assert_eq!(prose.block_refs(), ["allowed"]);
+        let links = prose.wikilinks();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, "target");
+        assert_eq!(links[0].line, 4);
+    }
+
+    #[test]
+    fn prose_without_candidates_does_not_collect_code_ranges() {
+        let prose = Prose::new("# Title\n\n`inline`\n\n```\ncode\n```\n");
+        assert!(prose.wikilinks().is_empty());
+        assert!(prose.inline_tags().is_empty());
+        assert!(prose.block_refs().is_empty());
+        assert!(prose.exclusions.get().is_none());
+        let (indexed, headings) = Prose::with_headings(prose.source);
+        assert!(indexed.is_none());
+        assert_eq!(headings[0].text, "Title");
     }
 
     // ── extract_inline_tags ──────────────────────────────────────────

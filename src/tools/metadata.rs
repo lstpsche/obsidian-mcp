@@ -163,8 +163,11 @@ async fn note_inspect_metadata(
     note_path: &str,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let path = Path::new(note_path);
-    let meta = vault.get_note_metadata(path).await?;
-    let backlinks = vault.backlinks(path).await?;
+    let (meta, backlinks_count) = vault
+        .with_indexed_note(path, |index, note| {
+            (note.clone(), index.backlink_count(&note.path))
+        })
+        .await?;
 
     let output = NoteMetadataOutput {
         path: meta.path,
@@ -174,7 +177,7 @@ async fn note_inspect_metadata(
         headings: meta.headings,
         outgoing_links: meta.links,
         block_refs: meta.block_refs,
-        backlinks_count: backlinks.len(),
+        backlinks_count,
         stat: meta.stat,
     };
 

@@ -392,7 +392,7 @@ impl Storage {
     }
 }
 
-async fn native<T: Send + 'static>(
+pub(super) async fn native<T: Send + 'static>(
     operation: impl FnOnce() -> VaultResult<T> + Send + 'static,
 ) -> VaultResult<T> {
     let result = tokio::task::spawn_blocking(move || {
