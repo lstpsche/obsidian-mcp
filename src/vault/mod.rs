@@ -125,29 +125,9 @@ async fn read_search_matches(
     };
     source_work(move || {
         let _reservation = reservation;
-        Ok(match_source_content(&content, &regex, context_len))
+        Ok(search_utils::find_matches(&content, &regex, context_len))
     })
     .await
-}
-
-fn match_source_content(
-    content: &str,
-    regex: &regex::Regex,
-    context_len: usize,
-) -> Vec<SearchMatch> {
-    regex
-        .find_iter(content)
-        .map(|matched| {
-            let (context, match_start, match_end, line) =
-                index::extract_match_context(content, matched.start(), matched.end(), context_len);
-            SearchMatch {
-                line,
-                context,
-                match_start,
-                match_end,
-            }
-        })
-        .collect()
 }
 
 fn listing_bound_exceeded<T>(read: &VaultResult<T>) -> bool {
@@ -400,13 +380,6 @@ fn optional_cell<T>(value: Option<T>) -> OnceLock<T> {
         Some(value) => cell(value),
         None => OnceLock::new(),
     }
-}
-
-/// Indexed fields used by bulk vault listings.
-pub(crate) struct NoteListMetadata {
-    pub(crate) title: String,
-    pub(crate) tags: Vec<String>,
-    pub(crate) stat: FileStat,
 }
 
 impl Vault {
@@ -1186,9 +1159,7 @@ impl Vault {
                 .ok_or_else(|| VaultError::InvalidPath("invalid checkpoint path".into()))?,
         )?;
         let storage = Storage::Sftp(remote);
-        let mut index = VaultIndex::for_source(Arc::clone(&policy));
-        index.begin_source_batch();
-        *self.write_index() = index;
+        *self.write_index() = VaultIndex::for_source(Arc::clone(&policy));
         let _ = self.inner.exclude.set(policy);
         let _ = self.inner.mcp_data.set(base.join(&relative));
         #[cfg(has_embeddings)]
@@ -1893,6 +1864,39 @@ impl Vault {
         self.list_entries(dir, recursive, glob, false).await
     }
 
+    /// Join listed paths to their exact indexed keys. For a private audience,
+    /// membership and metadata must come from the same authorized observation.
+    pub(crate) async fn list_with_metadata<T: Send + 'static>(
+        &self,
+        dir: &Path,
+        recursive: bool,
+        glob: Option<&str>,
+        entry: impl Fn(PathBuf, Option<&NoteMetadata>) -> Option<T> + Send + 'static,
+    ) -> VaultResult<Vec<T>> {
+        let collect = move |index: &VaultIndex, paths: Vec<PathBuf>| {
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let note = index.get_note(&path);
+                    entry(path, note)
+                })
+                .collect()
+        };
+        if self.read_scope.is_some() {
+            let dir = path::normalize_relative(dir)?;
+            let matcher = fs::listing_glob(glob)?;
+            return self
+                .with_catalog_index(move |index| {
+                    let paths = index.visible_entries(&dir, recursive, matcher.as_ref(), false)?;
+                    Ok(collect(index, paths))
+                })
+                .await;
+        }
+        let paths = self.list_files(dir, recursive, glob).await?;
+        self.with_catalog_index(move |index| Ok(collect(index, paths)))
+            .await
+    }
+
     pub(crate) async fn list_regular_files(
         &self,
         dir: &Path,
@@ -2316,38 +2320,27 @@ impl Vault {
     }
 
     pub async fn get_note_metadata(&self, path: &Path) -> VaultResult<NoteMetadata> {
-        self.require_catalog_async().await?;
-        let actual_path = self.canonical_existing_relative_path(path).await?;
-        self.catalog_work(move |vault| {
-            vault
-                .read_index()
-                .get_note(&actual_path)
-                .cloned()
-                .ok_or(VaultError::NoteNotFound(actual_path))
-        })
-        .await
+        self.with_indexed_note(path, |_, note| note.clone()).await
     }
 
-    /// Look up metadata for exact index paths under a single read lock.
-    ///
-    /// This intentionally skips filesystem path resolution and is only for paths
-    /// already returned by vault APIs such as [`Vault::list_files`]. Raw caller
-    /// paths must continue to use [`Vault::get_note_metadata`].
-    pub(crate) fn get_indexed_note_metadata_batch<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a Path>,
-    ) -> Vec<Option<NoteListMetadata>> {
-        let index = self.read_index();
-        paths
-            .into_iter()
-            .map(|path| {
-                index.get_note(path).map(|metadata| NoteListMetadata {
-                    title: metadata.title.clone(),
-                    tags: metadata.tags.clone(),
-                    stat: metadata.stat.clone(),
-                })
-            })
-            .collect()
+    /// Resolve untrusted caller input once. Use one catalog observation for the
+    /// requested note and all the links or counts derived from it.
+    pub(crate) async fn with_indexed_note<T, F>(&self, path: &Path, work: F) -> VaultResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&VaultIndex, &NoteMetadata) -> T + Send + 'static,
+    {
+        self.require_catalog_async().await?;
+        let actual = self.canonical_existing_relative_path(path).await?;
+        let vault = self.clone();
+        source_work(move || {
+            let index = vault.read_index();
+            let note = index
+                .get_note(&actual)
+                .ok_or(VaultError::NoteNotFound(actual))?;
+            Ok(work(&index, note))
+        })
+        .await
     }
 
     pub async fn get_document_map(&self, path: &Path) -> VaultResult<DocumentMap> {
@@ -2821,12 +2814,17 @@ impl Vault {
     pub async fn backlinks(&self, path: &Path) -> VaultResult<Vec<NoteMetadata>> {
         self.require_catalog_async().await?;
         let actual_path = self.canonical_existing_relative_path(path).await?;
-        Ok(self
-            .read_index()
-            .backlinks_to(&actual_path)
-            .into_iter()
-            .cloned()
-            .collect())
+        // The first reader after a path change builds the reverse graph.
+        let vault = self.clone();
+        source_work(move || {
+            Ok(vault
+                .read_index()
+                .backlinks_to(&actual_path)
+                .into_iter()
+                .cloned()
+                .collect())
+        })
+        .await
     }
 
     pub async fn outgoing_links(&self, path: &Path) -> VaultResult<Vec<WikiLink>> {
@@ -3053,7 +3051,7 @@ impl Vault {
                             ),
                         };
                         let matches = word_re.as_ref().map_or_else(Vec::new, |regex| {
-                            match_source_content(&content, regex, context_len)
+                            search_utils::find_matches(&content, regex, context_len)
                         });
                         Ok(SearchResult {
                             path,
@@ -3114,7 +3112,7 @@ impl Vault {
                         }
                         Err(error) => return Err(error),
                     };
-                    let matches = match_source_content(&content, &regex, context_len);
+                    let matches = search_utils::find_matches(&content, &regex, context_len);
                     matched += usize::from(!matches.is_empty());
                     results.push((path, matches));
                     if limit.is_some_and(|limit| matched >= limit) {
@@ -3402,7 +3400,6 @@ impl Vault {
     }
 
     fn publish_source(&self) -> VaultResult<()> {
-        self.write_index().finish_source_batch();
         if let Some(tv) = &self.inner.tantivy {
             let _committed = tv.publish()?;
             #[cfg(has_embeddings)]
@@ -4826,19 +4823,17 @@ mod tests {
         std::fs::write(dir.path().join(&disk_path), "# Unicode\n").unwrap();
 
         let vault = Vault::open(&test_config(dir.path())).await.unwrap();
-        let metadata = vault.get_indexed_note_metadata_batch([
-            disk_path.as_path(),
-            Path::new("missing.md"),
-            Path::new(composed),
-        ]);
+        let indexed = vault
+            .list_with_metadata(Path::new("Knowledge"), false, None, |path, metadata| {
+                Some((path, metadata.map(|note| note.title.clone())))
+            })
+            .await
+            .unwrap();
+        assert_eq!(indexed, vec![(disk_path, Some("e\u{301}".into()))]);
 
-        assert_eq!(metadata.len(), 3);
-        assert_eq!(
-            metadata[0].as_ref().map(|meta| meta.title.as_str()),
-            disk_path.file_stem().and_then(|stem| stem.to_str())
-        );
-        assert!(metadata[1].is_none());
-        assert!(metadata[2].is_none());
+        let index = vault.read_index();
+        assert!(index.get_note(Path::new("missing.md")).is_none());
+        assert!(index.get_note(Path::new(composed)).is_none());
     }
 
     #[tokio::test]

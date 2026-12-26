@@ -3,6 +3,41 @@
 #[cfg(any(has_embeddings, test))]
 use std::path::PathBuf;
 
+use crate::models::SearchMatch;
+
+/// Regex matches arrive in source order. Count each newline only once, including
+/// those inside the previous match. MCP context lengths and offsets use chars.
+pub(crate) fn find_matches(
+    content: &str,
+    regex: &regex::Regex,
+    context_len: usize,
+) -> Vec<SearchMatch> {
+    let mut lines = super::parser::LineCursor::new(content);
+    regex
+        .find_iter(content)
+        .map(|matched| {
+            let start = matched.start();
+            let line = lines.line_at(start);
+            let from = content[..start]
+                .char_indices()
+                .rev()
+                .nth(context_len)
+                .map_or(0, |(offset, ch)| offset + ch.len_utf8());
+            let to = content[matched.end()..]
+                .char_indices()
+                .nth(context_len)
+                .map_or(content.len(), |(offset, _)| matched.end() + offset);
+            let match_start = content[from..start].chars().count();
+            SearchMatch {
+                line,
+                context: content[from..to].to_owned(),
+                match_start,
+                match_end: match_start + matched.as_str().chars().count(),
+            }
+        })
+        .collect()
+}
+
 /// Build a case-insensitive regex matching any query word.
 ///
 /// Returns `None` for empty queries.
@@ -61,6 +96,44 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn match_context_counts_characters_on_both_sides() {
+        let content = "x⚓安привет🌱Ωy";
+        let re = regex::Regex::new("привет").unwrap();
+        let hits = find_matches(content, &re, 2);
+        assert_eq!(hits[0].context, "⚓安привет🌱Ω");
+        assert_eq!((hits[0].match_start, hits[0].match_end), (2, 8));
+        assert_eq!(find_matches(content, &re, 0)[0].context, "привет");
+        assert_eq!(find_matches(content, &re, usize::MAX)[0].context, content);
+    }
+
+    #[test]
+    fn match_lines_include_newlines_inside_previous_matches() {
+        let source = "intro\r\nα\nβ\n\nα\nβ end\n";
+        for pattern in [r"α\nβ", r"(?m)^", r"(?m)$", r"\n", "", r"\w+"] {
+            let regex = regex::Regex::new(pattern).unwrap();
+            let hits = find_matches(source, &regex, 3);
+            let expected: Vec<_> = regex.find_iter(source).collect();
+            assert_eq!(hits.len(), expected.len());
+            for (hit, matched) in hits.iter().zip(expected) {
+                let prefix = &source[..matched.start()];
+                assert_eq!(hit.line, prefix.matches('\n').count(), "{pattern}");
+                let start = prefix.chars().count();
+                assert_eq!(hit.match_start, start.min(3));
+                assert_eq!(
+                    hit.match_end,
+                    hit.match_start + matched.as_str().chars().count()
+                );
+                let context: String = source
+                    .chars()
+                    .skip(start.saturating_sub(3))
+                    .take(hit.match_end + 3)
+                    .collect();
+                assert_eq!(hit.context, context, "{pattern}");
+            }
+        }
+    }
 
     // ── normalize_bm25_scores ───────────────────────────────────────
 

@@ -1,14 +1,14 @@
 //! Backlink, outgoing-link, and graph traversal tools.
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rmcp::model::{CallToolResult, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::models::NoteMetadata;
 use crate::vault::Vault;
+use crate::vault::index::VaultIndex;
 
 // ── param struct ────────────────────────────────────────────────────
 
@@ -98,217 +98,141 @@ pub(super) enum WikilinkEntries {
     Orphans(Vec<OrphanNoteEntry>),
 }
 
-fn has_resolved_target(vault: &Vault, target: &str) -> bool {
-    !target.is_empty() && vault.resolve_link(target).is_some()
-}
-
-fn is_broken_target(vault: &Vault, target: &str) -> bool {
-    !target.is_empty() && vault.resolve_link(target).is_none()
-}
-
-/// Query the vault's wikilink graph: backlinks, outgoing links, broken links, or orphan notes.
+/// Query an authorized view of the vault's wikilink graph.
 pub async fn wikilinks(
     vault: &Vault,
     params: WikilinksParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    if params.query.eq_ignore_ascii_case("backlinks") {
-        let p = params.path.as_deref().ok_or_else(|| {
+    let path = params.path.as_deref().map(Path::new);
+    let required_path = || {
+        path.ok_or_else(|| {
             rmcp::ErrorData::new(
                 ErrorCode::INVALID_PARAMS,
-                "'path' is required for query 'backlinks'",
+                format!("'path' is required for query '{}'", params.query),
                 None::<serde_json::Value>,
             )
-        })?;
-        wikilinks_backlinks(vault, p).await
+        })
+    };
+    let entries = if params.query.eq_ignore_ascii_case("backlinks") {
+        vault.with_indexed_note(required_path()?, backlinks).await?
     } else if params.query.eq_ignore_ascii_case("outgoing") {
-        let p = params.path.as_deref().ok_or_else(|| {
-            rmcp::ErrorData::new(
-                ErrorCode::INVALID_PARAMS,
-                "'path' is required for query 'outgoing'",
-                None::<serde_json::Value>,
-            )
-        })?;
-        wikilinks_outgoing(vault, p).await
+        vault.with_indexed_note(required_path()?, outgoing).await?
     } else if params.query.eq_ignore_ascii_case("broken") {
-        wikilinks_broken(vault, params.path.as_deref()).await
+        if let Some(path) = path {
+            vault
+                .with_indexed_note(path, |index, note| broken(index, [note]))
+                .await?
+        } else {
+            vault
+                .with_catalog_index(|index| Ok(broken(index, index.notes().values())))
+                .await?
+        }
     } else if params.query.eq_ignore_ascii_case("orphans") {
-        wikilinks_orphans(vault).await
+        vault.with_catalog_index(|index| Ok(orphans(index))).await?
     } else {
-        Err(rmcp::ErrorData::new(
+        return Err(rmcp::ErrorData::new(
             ErrorCode::INVALID_PARAMS,
             format!(
                 "Unknown query '{}'. Valid values: \"backlinks\", \"outgoing\", \"broken\", \"orphans\"",
                 params.query
             ),
             None::<serde_json::Value>,
-        ))
-    }
+        ));
+    };
+    super::output::results(entries)
 }
 
-async fn wikilinks_backlinks(
-    vault: &Vault,
-    note_path: &str,
-) -> Result<CallToolResult, rmcp::ErrorData> {
-    let path = Path::new(note_path);
-    let target_path = vault.canonical_existing_relative_path(path).await?;
-    vault.get_note_metadata(&target_path).await?;
-
-    let backlink_notes = vault.backlinks(&target_path).await?;
-
-    let result: Vec<BacklinkSource> = backlink_notes
-        .iter()
-        .filter_map(|source| {
-            let matching: Vec<BacklinkRef> = source
+fn backlinks(index: &VaultIndex, note: &NoteMetadata) -> WikilinkEntries {
+    let mut sources = index.backlinks_to(&note.path);
+    sources.sort_unstable_by_key(|source| source.path.as_os_str());
+    let result = sources
+        .into_iter()
+        .map(|source| {
+            let links = source
                 .links
                 .iter()
                 .filter(|link| {
-                    vault
+                    index
                         .resolve_link(&link.target)
-                        .is_some_and(|resolved| resolved.as_os_str() == target_path.as_os_str())
+                        .is_some_and(|resolved| resolved.as_os_str() == note.path.as_os_str())
                 })
                 .map(|link| BacklinkRef {
                     raw: link.raw.clone(),
                     line: link.line,
                 })
                 .collect();
-
-            if matching.is_empty() {
-                None
-            } else {
-                Some(BacklinkSource {
-                    source_path: source.path.clone(),
-                    links: matching,
-                })
+            BacklinkSource {
+                source_path: source.path.clone(),
+                links,
             }
         })
         .collect();
-
-    super::output::results(WikilinkEntries::Backlinks(result))
+    WikilinkEntries::Backlinks(result)
 }
 
-async fn wikilinks_outgoing(
-    vault: &Vault,
-    note_path: &str,
-) -> Result<CallToolResult, rmcp::ErrorData> {
-    let path = Path::new(note_path);
-    let actual_path = vault.canonical_existing_relative_path(path).await?;
-    vault.get_note_metadata(&actual_path).await?;
-
-    let links = vault.outgoing_links(&actual_path).await?;
-
-    let result: Vec<OutgoingLink> = links
-        .into_iter()
-        .map(|link| {
-            let resolved_path = vault.resolve_link(&link.target);
-            OutgoingLink {
-                raw: link.raw,
-                target: link.target,
-                resolved_path,
-                heading: link.heading,
-                block_ref: link.block_ref,
-                alias: link.alias,
-            }
-        })
-        .collect();
-
-    super::output::results(WikilinkEntries::Outgoing(result))
-}
-
-async fn wikilinks_broken(
-    vault: &Vault,
-    note_path: Option<&str>,
-) -> Result<CallToolResult, rmcp::ErrorData> {
-    let result: Vec<BrokenLink> = match note_path {
-        Some(p) => {
-            let path = Path::new(p);
-            let actual_path = vault.canonical_existing_relative_path(path).await?;
-            vault.get_note_metadata(&actual_path).await?;
-            let links = vault.outgoing_links(&actual_path).await?;
-
-            links
-                .into_iter()
-                .filter(|link| is_broken_target(vault, &link.target))
-                .map(|link| BrokenLink {
-                    source_path: actual_path.clone(),
-                    link_raw: link.raw,
-                    target: link.target,
-                })
-                .collect()
-        }
-        None => {
-            let all = vault.catalog_work(|vault| vault.broken_links()).await?;
-            all.into_iter()
-                .map(|(source_path, link)| BrokenLink {
-                    source_path,
-                    link_raw: link.raw,
-                    target: link.target,
-                })
-                .collect()
-        }
-    };
-
-    super::output::results(WikilinkEntries::Broken(result))
-}
-
-async fn wikilinks_orphans(vault: &Vault) -> Result<CallToolResult, rmcp::ErrorData> {
-    let (orphans, broken) = vault
-        .catalog_work(|vault| Ok((vault.orphan_notes()?, vault.broken_links()?)))
-        .await?;
-    let mut disconnected: Vec<OrphanNoteEntry> = orphans
-        .into_iter()
-        .map(|note| OrphanNoteEntry {
-            path: note.path,
-            status: OrphanStatus::NoLinks,
-            broken_targets: Vec::new(),
-        })
-        .collect();
-
-    let mut seen_paths: HashSet<OsString> = disconnected
+fn outgoing(index: &VaultIndex, note: &NoteMetadata) -> WikilinkEntries {
+    let result = note
+        .links
         .iter()
-        .map(|entry| entry.path.as_os_str().to_owned())
+        .map(|link| OutgoingLink {
+            raw: link.raw.clone(),
+            target: link.target.clone(),
+            resolved_path: index.resolve_link(&link.target),
+            heading: link.heading.clone(),
+            block_ref: link.block_ref.clone(),
+            alias: link.alias.clone(),
+        })
         .collect();
+    WikilinkEntries::Outgoing(result)
+}
 
-    let mut broken_by_source: HashMap<OsString, HashSet<String>> = HashMap::new();
-    for (source_path, link) in broken {
-        broken_by_source
-            .entry(source_path.into_os_string())
-            .or_default()
-            .insert(link.target);
+fn broken<'a>(
+    index: &'a VaultIndex,
+    notes: impl IntoIterator<Item = &'a NoteMetadata>,
+) -> WikilinkEntries {
+    let mut result = Vec::new();
+    for note in notes {
+        result.extend(index.unresolved_links(note).map(|link| BrokenLink {
+            source_path: note.path.clone(),
+            link_raw: link.raw.clone(),
+            target: link.target.clone(),
+        }));
     }
+    // Preserve source order within each file.
+    result.sort_by(|a, b| a.source_path.as_os_str().cmp(b.source_path.as_os_str()));
+    WikilinkEntries::Broken(result)
+}
 
-    for (source_key, broken_targets) in broken_by_source {
-        if seen_paths.contains(&source_key) {
+fn orphans(index: &VaultIndex) -> WikilinkEntries {
+    let mut disconnected = Vec::new();
+    'notes: for note in index.notes().values() {
+        if index.backlink_count(&note.path) != 0 {
             continue;
         }
-        let source_path = PathBuf::from(&source_key);
-
-        let has_incoming = !vault.backlinks(&source_path).await?.is_empty();
-        if has_incoming {
-            continue;
+        let mut broken_targets = Vec::new();
+        for link in &note.links {
+            if link.target.is_empty() {
+                continue;
+            }
+            if index.resolve_link(&link.target).is_some() {
+                continue 'notes;
+            }
+            broken_targets.push(link.target.clone());
         }
-
-        let has_resolved_outgoing = vault
-            .outgoing_links(&source_path)
-            .await?
-            .into_iter()
-            .any(|link| has_resolved_target(vault, &link.target));
-        if has_resolved_outgoing {
-            continue;
-        }
-
-        let mut broken_targets: Vec<String> = broken_targets.into_iter().collect();
-        broken_targets.sort();
-
+        broken_targets.sort_unstable();
+        broken_targets.dedup();
         disconnected.push(OrphanNoteEntry {
-            path: source_path.clone(),
-            status: OrphanStatus::BrokenOutgoingOnly,
+            path: note.path.clone(),
+            status: if broken_targets.is_empty() {
+                OrphanStatus::NoLinks
+            } else {
+                OrphanStatus::BrokenOutgoingOnly
+            },
             broken_targets,
         });
-        seen_paths.insert(source_key);
     }
-
-    disconnected.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
-    super::output::results(WikilinkEntries::Orphans(disconnected))
+    disconnected.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+    WikilinkEntries::Orphans(disconnected)
 }
 
 #[cfg(test)]
@@ -626,6 +550,51 @@ mod tests {
         let text = extract_text(&result);
         let orphans: Vec<OrphanNoteEntry> = serde_json::from_str(text).unwrap();
         assert!(!orphans.iter().any(|entry| entry.path == Path::new("d.md")));
+    }
+
+    #[tokio::test]
+    async fn graph_queries_preserve_repeated_refs_and_classify_disconnected_sources_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("z.md", "[[target]] [[target#topic|link]] [[missing]]"),
+            ("a.md", "[[target]]"),
+            ("target.md", "[[missing]]"),
+            ("self.md", "[[self]]"),
+            ("anchors.md", "[[#topic]] [[#^block]]"),
+            ("lost.md", "[[zzz]] [[aaa]] [[zzz|alias]] [[#here]]"),
+        ] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let refs = wikilinks(&vault, backlinks_params("target.md"))
+            .await
+            .unwrap();
+        let refs: serde_json::Value = serde_json::from_str(extract_text(&refs)).unwrap();
+        assert_eq!(refs[0]["source_path"], "a.md");
+        assert_eq!(refs[1]["source_path"], "z.md");
+        assert_eq!(refs[1]["links"].as_array().unwrap().len(), 2);
+
+        let bad = wikilinks(&vault, broken_params(None)).await.unwrap();
+        let bad: Vec<serde_json::Value> = serde_json::from_str(extract_text(&bad)).unwrap();
+        assert_eq!(
+            bad.iter()
+                .map(|link| link["link_raw"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "[[zzz]]",
+                "[[aaa]]",
+                "[[zzz|alias]]",
+                "[[missing]]",
+                "[[missing]]"
+            ]
+        );
+        let lost = wikilinks(&vault, orphans_params()).await.unwrap();
+        let lost: Vec<OrphanNoteEntry> = serde_json::from_str(extract_text(&lost)).unwrap();
+        assert_eq!(lost.len(), 2);
+        assert_eq!(lost[0].path, Path::new("anchors.md"));
+        assert_eq!(lost[0].status, OrphanStatus::NoLinks);
+        assert_eq!(lost[1].path, Path::new("lost.md"));
+        assert_eq!(lost[1].broken_targets, ["aaa", "zzz"]);
     }
 
     #[tokio::test]
