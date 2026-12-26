@@ -96,6 +96,10 @@ impl ExcludeSet {
         self.set.is_match(relative_path)
     }
 
+    pub(super) fn private_memory(&self) -> bool {
+        self.private_memory
+    }
+
     pub(crate) fn allows_source(&self, path: &Path, content: &str) -> bool {
         !self.private_memory || crate::access::private_source_eligible(path, content)
     }

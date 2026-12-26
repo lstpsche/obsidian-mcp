@@ -449,12 +449,14 @@ async fn search_semantic_local(
     } else {
         None
     };
-    for hit in &hits {
-        vault
-            .check_result_revision(&hit.path, &hit.entry.source_revision)
-            .await?;
+    if vault.is_authenticated() {
+        for hit in &hits {
+            vault
+                .check_result_revision(&hit.path, &hit.entry.source_revision)
+                .await?;
+        }
     }
-    let results = if vault.is_authenticated() {
+    let results = if vault.is_scoped() {
         crate::vault::semantic_results::render_many_authorized(vault, hits, query, include_content)
             .await?
     } else {

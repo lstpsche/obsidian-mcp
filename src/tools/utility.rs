@@ -240,10 +240,13 @@ pub async fn vault_info(
     let vault_name = crate::vault::path::logical_file_name(vault.root())
         .unwrap_or_default()
         .to_owned();
-    if vault.is_authenticated() {
+    if vault.is_scoped() {
         let stats = stats?;
         let mut embeddings = embedding_info(vault, runtime).await?;
-        if let Some(status) = &mut embeddings.status
+        if !vault.is_authenticated() {
+            // The private reader shares source-wide semantic progress.
+            embeddings.status = None;
+        } else if let Some(status) = &mut embeddings.status
             && status.last_error.is_some()
         {
             status.last_error =
@@ -264,13 +267,7 @@ pub async fn vault_info(
     let mcp_data_dir = vault
         .resolved_mcp_data()
         .and_then(|path| (Some(path) != vault.mcp_home()).then(|| path.display().to_string()));
-    let mut embeddings = embedding_info(vault, runtime).await?;
-    if vault.is_scoped() {
-        embeddings.status = None;
-        if embeddings.error.is_some() {
-            embeddings.error = Some("semantic service is unavailable".into());
-        }
-    }
+    let embeddings = embedding_info(vault, runtime).await?;
     let catalog_unavailable = matches!(
         &stats,
         Err(VaultError::Storage {
@@ -294,11 +291,7 @@ pub async fn vault_info(
         stats: stats?,
         vault_name,
         vault_path,
-        exclude_patterns: if vault.is_scoped() {
-            Vec::new()
-        } else {
-            vault.exclude().patterns().to_vec()
-        },
+        exclude_patterns: vault.exclude().patterns().to_vec(),
         mcp_data_dir,
         embeddings,
         source,

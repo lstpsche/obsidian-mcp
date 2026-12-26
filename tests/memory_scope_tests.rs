@@ -8,6 +8,7 @@ mod http_listening;
 mod http_rpc;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -87,6 +88,7 @@ fn policy(token: &str) -> Value {
 
 #[derive(Default)]
 struct Authorization {
+    requests: AtomicUsize,
     revoked: Mutex<HashSet<String>>,
 }
 
@@ -95,6 +97,7 @@ async fn authorize(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    state.requests.fetch_add(1, Ordering::SeqCst);
     assert_eq!(headers.get("X-Vault-Key").unwrap(), "local-service-key");
     assert_eq!(body["version"], 1);
     let token = body["token"].as_str().unwrap();
@@ -137,6 +140,10 @@ impl Reader {
     }
 
     async fn start_with_embeddings(embeddings: bool) -> Self {
+        Self::start_with_notes(embeddings, |_| {}).await
+    }
+
+    async fn start_with_notes(embeddings: bool, setup: impl FnOnce(&std::path::Path)) -> Self {
         let vault = tempfile::tempdir().unwrap();
         for (scope, kind, id, secret) in [
             (ALICE, "channel", "CA", "violet-origin"),
@@ -206,6 +213,7 @@ impl Reader {
             content("dm", "UB", "wrong-origin-secret"),
         )
         .unwrap();
+        setup(vault.path());
         let key = vault.path().join("service-key");
         std::fs::write(&key, "local-service-key\n").unwrap();
         #[cfg(unix)]
@@ -335,6 +343,299 @@ fn content(kind: &str, id: &str, body: &str) -> String {
     format!(
         "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: bloomer\nstar_label: bloom\nworkspace_id: T1\naudience_kind: {kind}\naudience_id: {id}\n---\n# {body}\n\nShared search term launch {body}.\n"
     )
+}
+
+#[tokio::test]
+async fn private_listings_show_only_directories_with_visible_notes() {
+    let reader = Reader::start().await;
+    for dir in [
+        format!("Organize/Work/{BOB}"),
+        "Organize/Work/absent".into(),
+    ] {
+        for (tool, args) in [
+            ("vault_list", json!({"path":dir})),
+            ("vault_list", json!({"path":dir,"format":"tree"})),
+            ("note_read_many", json!({"dir":dir,"recursive":true})),
+        ] {
+            let response = reader.call("alice", tool, args).await;
+            assert_eq!(response["error"]["code"], -32002, "{response}");
+        }
+    }
+    let folder = "Organize/Work";
+    let paths = reader
+        .call("alice", "vault_list", json!({"path":folder}))
+        .await;
+    assert_eq!(
+        paths["result"]["structuredContent"]["results"],
+        json!([format!("{folder}/{ALICE}")])
+    );
+    let tree = reader
+        .call(
+            "alice",
+            "vault_list",
+            json!({"path":folder,"format":"tree"}),
+        )
+        .await;
+    let output = tree["result"]["structuredContent"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        output.contains(ALICE) && output.contains("decision.md"),
+        "{tree}"
+    );
+    assert!(!output.contains(BOB), "{tree}");
+    let listing = reader
+        .call(
+            "alice",
+            "vault_list",
+            json!({"recursive":true,"glob":"**/decision.md"}),
+        )
+        .await;
+    assert_eq!(
+        listing["result"]["structuredContent"]["results"],
+        json!([format!("{folder}/{ALICE}/decision.md")])
+    );
+    reader.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_aliases_require_the_requested_path_and_a_unique_authorized_target() {
+    let own = format!("Organize/Work/{ALICE}/decision.md");
+    let other = format!("Organize/Work/{BOB}/alias.md");
+    let outside = format!("Organize/Work/{ALICE}/outside.md");
+    let multiple = format!("Organize/Work/{ALICE}/multiple.md");
+    let reader = Reader::start_with_notes(false, |root| {
+        std::os::unix::fs::symlink(root.join(&own), root.join(&other)).unwrap();
+        std::os::unix::fs::symlink(
+            root.parent().unwrap().join("ungranted-location"),
+            root.join(&outside),
+        )
+        .unwrap();
+        let hidden = root.join("source-with-multiple-names.md");
+        std::fs::write(&hidden, content("channel", "CA", "multi-name-body")).unwrap();
+        std::fs::hard_link(hidden, root.join(&multiple)).unwrap();
+    })
+    .await;
+    for path in [&other, &outside, &multiple] {
+        for (tool, args) in [
+            ("note_read", json!({"path":path})),
+            ("wikilinks", json!({"query":"outgoing", "path":path})),
+        ] {
+            let response = reader.call("alice", tool, args).await;
+            assert_eq!(
+                response["error"]["code"], -32002,
+                "{tool} {path} {response}"
+            );
+            assert!(!response.to_string().contains("ungranted-location"));
+        }
+        let bulk = reader
+            .call("alice", "note_read_many", json!({"paths":[path]}))
+            .await;
+        let result = &bulk["result"]["structuredContent"];
+        assert_eq!(result["notes"], json!([]), "{bulk}");
+        assert_eq!(result["skipped"][0]["reason"], "not_found", "{bulk}");
+        assert_eq!(result["skipped"][0]["path"], *path, "{bulk}");
+    }
+    let search = reader
+        .call("alice", "search_text", json!({"query":"multiple"}))
+        .await;
+    assert_eq!(
+        search["result"]["structuredContent"]["results"],
+        json!([]),
+        "{search}"
+    );
+    reader.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_index_never_substitutes_an_alias_for_an_observed_source_key() {
+    let reader = Reader::start().await;
+    let path = format!("Distill/{ALICE}/index.md");
+    let file = reader.vault.path().join(&path);
+    std::fs::remove_file(&file).unwrap();
+    let raw = reader
+        .vault
+        .path()
+        .join(format!("Capture/chats/{ALICE}/raw.md"));
+    std::os::unix::fs::symlink(raw, file).unwrap();
+    // The reflection grant allows both spellings for a direct read. This
+    // must not add raw Capture bytes to the curated Distill index.
+    let direct = reader
+        .call("reflection", "note_read", json!({"path":path}))
+        .await;
+    assert!(
+        direct.to_string().contains("raw-capture-secret"),
+        "{direct}"
+    );
+    for (name, args) in [
+        ("vault_list", json!({"recursive":true})),
+        ("search_text", json!({"query":"capture"})),
+        ("search_regex", json!({"pattern":"raw-capture-secret"})),
+    ] {
+        let response = reader.call("reflection", name, args).await;
+        assert!(response.get("result").is_some(), "{response}");
+        assert!(!response.to_string().contains(&path), "{response}");
+        assert!(
+            !response.to_string().contains("raw-capture-secret"),
+            "{response}"
+        );
+    }
+    reader.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_reads_conceal_targets_until_origin_is_proven() {
+    let reader = Reader::start().await;
+    let folder = reader.vault.path().join(format!("Organize/Work/{ALICE}"));
+    let alias = folder.join("lookup.md");
+    let target = folder.join("unverified-origin.md");
+    let args = json!({"path":format!("Organize/Work/{ALICE}/lookup.md"), "max_bytes":64});
+    let bulk_args = json!({"paths":[args["path"]], "max_bytes":64});
+    let absent = reader
+        .call("alice", "note_read_many", bulk_args.clone())
+        .await;
+    assert_eq!(
+        absent["result"]["structuredContent"]["skipped"],
+        json!([{"path":args["path"], "reason":"not_found"}])
+    );
+    let missing = reader.call("alice", "note_read", args.clone()).await;
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    for state in ["dangling", "loop", "invalid", "oversize", "sensitive"] {
+        match state {
+            "loop" => std::os::unix::fs::symlink(&alias, &target).unwrap(),
+            "invalid" => {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::write(&target, [0xff]).unwrap();
+            }
+            "oversize" => std::fs::File::create(&target)
+                .unwrap()
+                .set_len(16 * 1024 * 1024 + 1)
+                .unwrap(),
+            "sensitive" => std::fs::write(&target, content("dm", "UB", "private")).unwrap(),
+            _ => {}
+        }
+        let denied = reader.call("alice", "note_read", args.clone()).await;
+        assert_eq!(denied["error"], missing["error"], "{state} {denied}");
+        let bulk = reader
+            .call("alice", "note_read_many", bulk_args.clone())
+            .await;
+        assert_eq!(bulk["result"], absent["result"], "{state} {bulk}");
+    }
+    let raw = content("channel", "CA", "approved");
+    std::fs::write(&target, &raw).unwrap();
+    let canonical = format!("Organize/Work/{ALICE}/unverified-origin.md");
+    let large = reader.call("alice", "note_read_many", bulk_args).await;
+    assert_eq!(
+        large["result"]["structuredContent"]["skipped"],
+        json!([{"path":canonical,"reason":"byte_limit"}])
+    );
+    let fits = reader
+        .call(
+            "alice",
+            "note_read_many",
+            json!({"paths":[args["path"]],"max_bytes":raw.len()}),
+        )
+        .await;
+    assert_eq!(
+        fits["result"]["structuredContent"]["notes"],
+        json!([{"path":canonical,"content":raw}])
+    );
+    reader.stop().await;
+}
+
+#[tokio::test]
+async fn private_vault_info_omits_host_paths_and_source_configuration() {
+    let reader = Reader::start().await;
+    let response = reader.call("alice", "vault_info", json!({})).await;
+    let result = &response["result"]["structuredContent"];
+    assert_eq!(result["total_notes"], 2, "{response}");
+    for key in ["vault_path", "mcp_data_dir", "exclude_patterns", "source"] {
+        assert!(result.get(key).is_none(), "{key}: {result}");
+    }
+    assert!(result["embeddings"]["status"].is_null());
+    reader.stop().await;
+}
+
+#[tokio::test]
+async fn private_graph_resolves_only_against_visible_paths() {
+    let reader = Reader::start_with_notes(false, |root| {
+        std::fs::write(
+            root.join(format!("Distill/{ALICE}/index.md")),
+            content("channel", "CA", "[[decision]] [[reference]] [[unknown]]"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(format!("Organize/Work/{BOB}/reference.md")),
+            content("dm", "UB", "other audience"),
+        )
+        .unwrap();
+    })
+    .await;
+    let path = format!("Distill/{ALICE}/index.md");
+    let outgoing = reader
+        .call(
+            "alice",
+            "wikilinks",
+            json!({"query":"outgoing","path":path}),
+        )
+        .await;
+    let links = outgoing["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    for target in ["reference", "unknown"] {
+        assert!(
+            links
+                .iter()
+                .any(|link| link["target"] == target && link["resolved_path"].is_null()),
+            "{outgoing}"
+        );
+    }
+    let decision = format!("Organize/Work/{ALICE}/decision.md");
+    assert!(links.iter().any(|link| link["resolved_path"] == decision));
+    let backlinks = reader
+        .call(
+            "alice",
+            "wikilinks",
+            json!({"query":"backlinks","path":decision}),
+        )
+        .await;
+    assert_eq!(
+        backlinks["result"]["structuredContent"]["results"][0]["source_path"],
+        path
+    );
+    reader.stop().await;
+}
+
+#[tokio::test]
+async fn private_lexical_scores_ignore_other_audiences() {
+    let baseline = Reader::start().await;
+    let expanded = Reader::start_with_notes(false, |root| {
+        for n in 0..12 {
+            std::fs::write(
+                root.join(format!("Organize/Work/{BOB}/other-{n}.md")),
+                content("dm", "UB", "violet violet violet"),
+            )
+            .unwrap();
+        }
+    })
+    .await;
+    for args in [
+        json!({"query":"violet","context_length":0}),
+        json!({"query":"violet","fields":["body"]}),
+        json!({"query":"violat","fuzzy":true}),
+    ] {
+        let first = baseline.call("alice", "search_text", args.clone()).await;
+        let second = expanded.call("alice", "search_text", args.clone()).await;
+        let hits = &first["result"]["structuredContent"]["results"];
+        assert_eq!(hits.as_array().unwrap().len(), 1, "{args} {first}");
+        assert_eq!(second["result"]["structuredContent"]["results"], *hits);
+    }
+    baseline.stop().await;
+    expanded.stop().await;
 }
 
 #[tokio::test]
@@ -492,6 +793,8 @@ async fn every_private_read_surface_is_scoped_and_revocation_is_immediate() {
             .unwrap(),
     )
     .await;
+    assert_eq!(tools["result"]["ttlMs"], 0);
+    assert_eq!(tools["result"]["cacheScope"], "private");
     assert!(
         !tools.to_string().contains("note_write"),
         "scoped reader must reject mutations even with default-full server config"
@@ -550,7 +853,23 @@ async fn every_private_read_surface_is_scoped_and_revocation_is_immediate() {
 #[cfg(feature = "embeddings-api")]
 #[tokio::test]
 async fn private_provider_never_receives_raw_sensitive_inferred_or_unclassified_documents() {
-    let server = Reader::start_with_embeddings(true).await;
+    let server = Reader::start_with_notes(true, |_root| {
+        #[cfg(unix)]
+        {
+            let hidden = _root.join("aliased-source.md");
+            std::fs::write(
+                &hidden,
+                content("channel", "CA", "hardlink-provider-secret"),
+            )
+            .unwrap();
+            std::fs::hard_link(
+                &hidden,
+                _root.join(format!("Organize/Work/{ALICE}/duplicate.md")),
+            )
+            .unwrap();
+        }
+    })
+    .await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let response = server
@@ -575,6 +894,7 @@ async fn private_provider_never_receives_raw_sensitive_inferred_or_unclassified_
     }
     for forbidden in [
         "raw-capture-secret",
+        "hardlink-provider-secret",
         "wrong-origin-secret",
         "exact-path-secret",
         "sensitive-provider-secret",
@@ -756,5 +1076,34 @@ async fn source_metadata_changes_and_legacy_sessions_cannot_cross_audiences() {
     .await
     .unwrap();
     assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ambiguous_private_headers_are_rejected_before_authorization() {
+    let server = Reader::start().await;
+    let request = || server.request("alice", "tools/list", json!({}));
+    for malformed in [
+        request().header("Authorization", "Bearer bob"),
+        server.request("alice,bob", "tools/list", json!({})),
+    ] {
+        let response = malformed.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    for malformed in [
+        request()
+            .header("Mcp-Session-Id", "a")
+            .header("Mcp-Session-Id", "b"),
+        request().header("Mcp-Session-Id", "a,b"),
+        request().header("Mcp-Session-Id", "a b"),
+        request().header("Mcp-Session-Id", ""),
+        request().header("Mcp-Session-Id", b"a\xff".as_slice()),
+    ] {
+        let response = malformed.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(server.authorization.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(request().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(server.authorization.requests.load(Ordering::SeqCst), 1);
     server.stop().await;
 }

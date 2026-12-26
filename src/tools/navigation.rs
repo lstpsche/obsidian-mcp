@@ -174,11 +174,7 @@ async fn vault_list_tree(
     let dir = params.path.as_deref().unwrap_or("");
     let dir_path = Path::new(dir);
     let files = vault.list_files(dir_path, true, None).await?;
-    let canonical_dir = if dir.is_empty() {
-        PathBuf::new()
-    } else {
-        vault.canonical_existing_relative_path(dir_path).await?
-    };
+    let canonical_dir = vault.listing_root(dir_path).await?;
 
     let prefix = if canonical_dir.as_os_str().is_empty() {
         String::new()

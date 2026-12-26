@@ -167,9 +167,8 @@ async fn render_source(
     .map_err(|error| VaultError::Other(format!("semantic source rendering task failed: {error}")))
 }
 
-/// Render authenticated context through the same source boundary as explicit
-/// note reads. Raw storage batches must not bypass physical-path or hard-link
-/// admission, and authorization errors must not become readable hit metadata.
+/// Render scoped context through its source boundary. Private readers also
+/// require the exact scored key and revision, including for preview-only hits.
 pub(crate) async fn render_many_authorized(
     vault: &super::Vault,
     hits: Vec<RankedNote>,
@@ -179,7 +178,13 @@ pub(crate) async fn render_many_authorized(
     use futures_util::TryStreamExt;
 
     futures_util::stream::iter(hits.into_iter().map(|hit| async move {
-        let snapshot = vault.read_source_snapshot(&hit.path).await;
+        let snapshot = if vault.read_scope.is_some() {
+            Ok(vault
+                .read_private_ranked(&hit.path, &hit.entry.source_revision)
+                .await?)
+        } else {
+            vault.read_source_snapshot(&hit.path).await
+        };
         match snapshot {
             Err(error @ (VaultError::AccessDenied { .. } | VaultError::Authorization(_))) => {
                 Err(error)

@@ -115,9 +115,21 @@ pub(super) struct TantivyBuilder {
 
 impl TantivyBuilder {
     pub(super) fn new() -> VaultResult<Self> {
+        Self::with_writer(|index| index.writer(WRITER_HEAP_BYTES))
+    }
+
+    /// Short-lived audience views need a single, deterministic document order
+    /// and one writer arena per query.
+    pub(super) fn for_read_view() -> VaultResult<Self> {
+        Self::with_writer(|index| index.writer_with_num_threads(1, 16_000_000))
+    }
+
+    fn with_writer(
+        writer: impl FnOnce(&Index) -> tantivy::Result<IndexWriter>,
+    ) -> VaultResult<Self> {
         let schema = TantivySchema::build();
         let index = Index::create_in_ram(schema.schema.clone());
-        let writer = index.writer(WRITER_HEAP_BYTES)?;
+        let writer = writer(&index)?;
         Ok(Self {
             schema,
             index,
