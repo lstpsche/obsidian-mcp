@@ -7,9 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-// On macOS, close-on-exec is set after socket creation. A process launched
-// concurrently can keep a fixture's listener alive after the test drops it.
-#[cfg(all(test, target_os = "macos"))]
+// A concurrent child can keep a dropped listener alive until exec even with
+// close-on-exec set. On macOS the flag is also set after socket creation.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 static FIXTURE_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn bind_available_tcp(endpoint: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
@@ -117,7 +117,7 @@ fn platform_listener_pids(endpoint: SocketAddr) -> io::Result<Vec<u32>> {
     let lsof = "/usr/sbin/lsof";
     #[cfg(not(target_os = "macos"))]
     let lsof = "lsof";
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     let _launch = FIXTURE_LAUNCH.blocking_lock();
     let output = std::process::Command::new(lsof)
         .args(["-nP", &selector, "-sTCP:LISTEN", "-Fpn"])
@@ -752,7 +752,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for endpoint in ["127.0.0.1:0", "[::1]:0"] {
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             let _launch = FIXTURE_LAUNCH.lock().await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 let listener = bind_available_tcp(endpoint.parse().unwrap())
@@ -852,7 +852,7 @@ mod tests {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
             let mut child = {
-                #[cfg(target_os = "macos")]
+                #[cfg(unix)]
                 let _launch = FIXTURE_LAUNCH.blocking_lock();
                 command.spawn().unwrap()
             };
