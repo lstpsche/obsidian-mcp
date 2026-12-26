@@ -504,9 +504,13 @@ async fn private_reads_conceal_targets_until_origin_is_proven() {
     let missing = reader.call("alice", "note_read", args.clone()).await;
     assert_eq!(missing["error"]["code"], -32002, "{missing}");
     std::os::unix::fs::symlink(&target, &alias).unwrap();
-    for state in ["dangling", "invalid", "oversize", "sensitive"] {
+    for state in ["dangling", "loop", "invalid", "oversize", "sensitive"] {
         match state {
-            "invalid" => std::fs::write(&target, [0xff]).unwrap(),
+            "loop" => std::os::unix::fs::symlink(&alias, &target).unwrap(),
+            "invalid" => {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::write(&target, [0xff]).unwrap();
+            }
             "oversize" => std::fs::File::create(&target)
                 .unwrap()
                 .set_len(16 * 1024 * 1024 + 1)

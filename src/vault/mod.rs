@@ -84,6 +84,10 @@ fn private_read_error(path: &Path, error: VaultError) -> VaultError {
         | VaultError::DirectoryNotFound(_)
         | VaultError::AccessDenied { .. }
         | VaultError::SemanticResourceLimit { .. } => VaultError::NoteNotFound(path.to_owned()),
+        #[cfg(unix)]
+        VaultError::Io(ref io) if io.raw_os_error() == Some(libc::ELOOP) => {
+            VaultError::NoteNotFound(path.to_owned())
+        }
         VaultError::Io(ref io)
             if matches!(
                 io.kind(),
@@ -1727,11 +1731,30 @@ impl Vault {
             return self.check_access_result(path).await;
         }
         if self.read_scope.is_some() {
-            self.read_source_snapshot(path)
-                .await?
-                .check_revision(path, Some(revision))?;
+            self.read_private_ranked(path, revision).await?;
         }
         Ok(())
+    }
+
+    /// A scored key is physical. Check origin and revision on the exact bytes
+    /// used for the result, without disclosing a replacement's revision.
+    async fn read_private_ranked(
+        &self,
+        path: &Path,
+        revision: &str,
+    ) -> VaultResult<source::SourceSnapshot> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        let revision = revision.to_owned();
+        source_work(move || {
+            let (raw, _) = vault.read_private_observed(&path, Some(source::MAX_SOURCE_BYTES))?;
+            let snapshot = source::SourceSnapshot::new(raw);
+            if snapshot.source_revision != revision {
+                return Err(VaultError::NoteNotFound(path));
+            }
+            Ok(snapshot)
+        })
+        .await
     }
 
     fn read_scoped_native(&self, path: &Path, max_bytes: Option<usize>) -> VaultResult<String> {
@@ -2940,6 +2963,11 @@ impl Vault {
         period: &NotePeriod,
         limit: usize,
     ) -> VaultResult<Vec<PathBuf>> {
+        if self.read_scope.is_some() {
+            return Err(VaultError::Authorization(
+                "private readers cannot list periodic notes".into(),
+            ));
+        }
         let config = self.periodic_config(period).await?;
         self.list_periodic(&config, limit).await
     }
@@ -2963,12 +2991,16 @@ impl Vault {
         fuzzy: bool,
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
+        enum ScopedSource {
+            Audience(Arc<str>),
+            ClientRevision(String),
+        }
         self.require_catalog_async().await?;
         let tv = Arc::clone(tv);
         let search_query = query.to_owned();
         let fields = fields.map(<[SearchField]>::to_vec);
         let vault = self.clone();
-        let (hits, revisions) = source_work(move || {
+        let (hits, sources) = source_work(move || {
             let index = vault.is_scoped().then(|| vault.read_index());
             let audience = match &index {
                 Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index()?),
@@ -2980,19 +3012,26 @@ impl Vault {
             } else {
                 tv.search(&search_query, max_results)
             }?;
-            let revisions = match index {
+            let sources = match index {
                 Some(index) => hits
                     .iter()
                     .map(|(path, _)| {
-                        index
-                            .source_revision(path)
-                            .map(|revision| (path.as_os_str().to_owned(), revision.to_owned()))
+                        let source = match &index {
+                            IndexRead::Scoped(view) => {
+                                view.audience_content(path).map(ScopedSource::Audience)
+                            }
+                            IndexRead::Shared(view) => view
+                                .source_revision(path)
+                                .map(|revision| ScopedSource::ClientRevision(revision.to_owned())),
+                        };
+                        source
+                            .map(|source| (path.as_os_str().to_owned(), source))
                             .ok_or_else(|| VaultError::NoteNotFound(path.clone()))
                     })
                     .collect::<VaultResult<HashMap<_, _>>>()?,
                 None => HashMap::new(),
             };
-            Ok((hits, revisions))
+            Ok((hits, sources))
         })
         .await?;
 
@@ -3004,17 +3043,14 @@ impl Vault {
             return source_work(move || {
                 hits.into_iter()
                     .map(|(path, score)| {
-                        let revision = revisions
+                        let source = sources
                             .get(path.as_os_str())
                             .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
-                        let content = if vault.is_authenticated() {
-                            vault.read_access_revision_native(&path, revision)?
-                        } else {
-                            let (content, _) = vault.read_private_observed(&path, None)?;
-                            if source::source_revision(&content) != *revision {
-                                return Err(VaultError::NoteNotFound(path));
-                            }
-                            content
+                        let content = match source {
+                            ScopedSource::Audience(raw) => std::borrow::Cow::Borrowed(raw.as_ref()),
+                            ScopedSource::ClientRevision(revision) => std::borrow::Cow::Owned(
+                                vault.read_access_revision_native(&path, revision)?,
+                            ),
                         };
                         let matches = word_re.as_ref().map_or_else(Vec::new, |regex| {
                             match_source_content(&content, regex, context_len)
@@ -3535,6 +3571,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(paths, std::slice::from_ref(&file));
+        assert!(matches!(
+            scoped
+                .list_recent_periodic_notes(&NotePeriod::Daily, 5)
+                .await,
+            Err(VaultError::Authorization(_))
+        ));
         std::fs::write(directory.path().join(&file), [0xff]).unwrap();
         for bound in [None, Some(0)] {
             assert!(matches!(
@@ -5567,24 +5609,38 @@ mod tests {
     }
 
     #[cfg(has_embeddings)]
-    #[tokio::test]
-    async fn audience_scope_filters_semantic_and_hybrid_candidates_before_top_k() {
-        let directory = tempfile::tempdir().unwrap();
-        let allowed_scope = "slack-t1-dm-zzz";
-        let denied_scope = "slack-t1-dm-aaa";
-        for (scope, user) in [(allowed_scope, "UZ"), (denied_scope, "UA")] {
-            let folder = directory.path().join(format!("Organize/Work/{scope}"));
+    async fn private_search_vault(
+        root: &Path,
+        notes: &[(&str, &str)],
+        extra_hidden: usize,
+    ) -> (Vault, Vault) {
+        let allowed = "slack-t1-dm-zzz";
+        let denied = "slack-t1-dm-aaa";
+        let write = |scope: &str, user: &str, name: &str, body: &str| {
+            let folder = root.join(format!("Organize/Work/{scope}"));
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(
-                folder.join("decision.md"),
-                format!("---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: bloomer\nstar_label: bloom\nworkspace_id: T1\naudience_kind: dm\naudience_id: {user}\n---\n# Launch\nlaunch schedule\n"),
+                folder.join(name),
+                format!("---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\nstar_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: {user}\n---\n{body}\n"),
             )
             .unwrap();
+        };
+        for &(name, body) in notes {
+            write(allowed, "U1", name, body);
+        }
+        write(denied, "U2", "decision.md", "# Launch\nlaunch schedule");
+        for n in 0..extra_hidden {
+            write(
+                denied,
+                "U2",
+                &format!("other-{n}.md"),
+                &"violet ".repeat(120),
+            );
         }
         let model = Arc::new(TestEmbedder::new());
         let loader: EmbeddingLoaderFuture =
             Box::pin(async move { Ok(model as Arc<dyn embeddings::Embedder>) });
-        let mut config = embedding_config(directory.path());
+        let mut config = embedding_config(root);
         config.tantivy = true;
         let vault = Vault::open_with_embedding_loader(&config, Some(loader))
             .await
@@ -5599,23 +5655,45 @@ mod tests {
         })
         .await
         .unwrap();
-        let scope = ReadScope {
-            version: 1,
-            tenant_id: "bloomer".into(),
-            star_label: "bloom".into(),
-            workspace_id: "T1".into(),
-            audience_kind: "dm".into(),
-            audience_id: "UZ".into(),
-            purpose: "conversation".into(),
-            scope_id: allowed_scope.into(),
-            allowed_prefixes: vec![format!("Organize/Work/{allowed_scope}/")],
-            expires_at: 4_000_000_000.0,
-        };
-        let scoped = vault.with_read_scope(scope).unwrap();
-        let expected = PathBuf::from(format!("Organize/Work/{allowed_scope}/decision.md"));
+        let scoped = vault
+            .with_read_scope(private_scope(allowed, &format!("Organize/Work/{allowed}")))
+            .unwrap();
+        (vault, scoped)
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn private_hybrid_scores_ignore_other_audiences() {
+        let notes = [
+            ("first.md", "violet"),
+            ("second.md", "violet violet"),
+            ("third.md", "violet violet violet"),
+        ];
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (_, baseline) = private_search_vault(base.path(), &notes, 0).await;
+        let (_, expanded) = private_search_vault(other.path(), &notes, 12).await;
+        let scores = baseline.search_hybrid("violet", 3, 3, 0.5).unwrap();
+        assert_eq!(scores.len(), 3);
+        // The middle match is sensitive to corpus statistics after min-max scaling.
+        assert!(scores[0].1 > scores[1].1 && scores[1].1 > scores[2].1);
+        assert_eq!(expanded.search_hybrid("violet", 3, 3, 0.5).unwrap(), scores);
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn audience_scope_filters_semantic_and_hybrid_candidates_before_top_k() {
+        let directory = tempfile::tempdir().unwrap();
+        let (vault, scoped) = private_search_vault(
+            directory.path(),
+            &[("decision.md", "# Launch\nlaunch schedule")],
+            0,
+        )
+        .await;
+        let expected = PathBuf::from("Organize/Work/slack-t1-dm-zzz/decision.md");
         assert_eq!(
             vault.search_semantic("launch", 1).unwrap()[0].0,
-            PathBuf::from(format!("Organize/Work/{denied_scope}/decision.md"))
+            PathBuf::from("Organize/Work/slack-t1-dm-aaa/decision.md")
         );
         assert_eq!(scoped.search_semantic("launch", 1).unwrap()[0].0, expected);
         assert_eq!(
@@ -5638,6 +5716,71 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn private_ranked_context_requires_the_admitted_file_and_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_vault, scoped) = private_search_vault(
+            directory.path(),
+            &[("decision.md", "# Launch\nlaunch schedule")],
+            0,
+        )
+        .await;
+        let expected = PathBuf::from("Organize/Work/slack-t1-dm-zzz/decision.md");
+        let raw = scoped.read_note(&expected).await.unwrap();
+        let native = directory.path().join(&expected);
+        let revision = source::source_revision(&raw);
+        let hits = scoped.search_semantic_ranked("launch", 1).unwrap();
+        // Change just the observation obtained for rendering. Checks outside
+        // that window see the original admitted source both times.
+        for replacement in [
+            raw.replace("audience_id: U1", "audience_id: U2"),
+            raw.replace("schedule", "updated"),
+        ] {
+            scoped
+                .check_result_revision(&expected, &revision)
+                .await
+                .unwrap();
+            std::fs::write(&native, replacement).unwrap();
+            for full in [false, true] {
+                assert!(matches!(
+                    semantic_results::render_many_authorized(&scoped, hits.clone(), "launch", full).await,
+                    Err(VaultError::NoteNotFound(path)) if path == expected
+                ));
+            }
+            std::fs::write(&native, &raw).unwrap();
+            scoped
+                .check_result_revision(&expected, &revision)
+                .await
+                .unwrap();
+        }
+        let current =
+            semantic_results::render_many_authorized(&scoped, hits.clone(), "launch", true)
+                .await
+                .unwrap();
+        assert_eq!(current[0].content.as_deref(), Some(raw.as_str()));
+        #[cfg(unix)]
+        {
+            let moved = native.with_file_name("moved.md");
+            std::fs::rename(&native, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &native).unwrap();
+            assert_eq!(scoped.read_note(&expected).await.unwrap(), raw);
+            assert!(
+                scoped
+                    .check_result_revision(&expected, &revision)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                semantic_results::render_many_authorized(&scoped, hits, "launch", false)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&native).unwrap();
+            std::fs::rename(moved, &native).unwrap();
+        }
     }
 
     #[cfg(has_embeddings)]

@@ -28,7 +28,7 @@ The reader admits up to 1,024 legacy sessions. At capacity, new legacy handshake
 
 Allowed paths are relative CODE directories ending in `/`, or exact `.md` files, and must contain the scope ID as a path component. Conversation grants cannot include Capture. Notes must carry matching tenant, bot, workspace and audience frontmatter; unclassified notes are inaccessible.
 
-Listings show only indexed notes and their parent directories. A directory without a visible note returns the same error as a missing directory. Links in a visible note retain their original text. Resolution, backlinks, orphan detection and vault statistics use the visible notes. `vault_info` omits host paths, exclusion patterns and source-wide indexing progress.
+Listings show only indexed notes and their parent directories. Use the exact spelling returned by the parent listing, including case and Unicode normalization. A directory without a visible note returns the same error as a missing directory. Links in a visible note retain their original text. Resolution, backlinks, orphan detection and vault statistics use the visible notes. `vault_info` omits host paths, exclusion patterns and source-wide indexing progress. Periodic listings are unavailable to private readers, including Rust callers.
 
 Text and hybrid searches build a temporary lexical index from the audience’s current notes. This adds work per query and keeps other audiences out of BM25 scores. Scoped semantic results require a matching current source revision.
 

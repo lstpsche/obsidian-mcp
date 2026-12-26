@@ -353,6 +353,11 @@ impl VaultIndex {
         Ok(entries.into_iter().collect())
     }
 
+    /// Keep a hit's exact admitted bytes through snippet extraction.
+    pub(super) fn audience_content(&self, path: &Path) -> Option<Arc<str>> {
+        self.read_contents.as_ref()?.get(path.as_os_str()).cloned()
+    }
+
     /// A path filter alone leaves hidden documents in BM25's corpus statistics.
     /// Use the same admitted bytes for lexical indexing as for metadata.
     pub(super) fn audience_lexical_index(&self) -> VaultResult<super::tantivy_index::TantivyIndex> {
