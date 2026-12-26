@@ -86,17 +86,18 @@ impl LinkResolver {
         self.resolve_ref(target).is_some()
     }
 
-    /// Register a new file path in the resolver.
+    /// Register a file path once, preserving distinct native spellings.
     pub fn add_path(&mut self, path: PathBuf) {
-        let stem = Self::stem_key(&path);
-        let pkey = Self::path_key(&path);
-
-        self.by_path
-            .entry(pkey)
-            .or_insert_with(|| Vec::with_capacity(1))
-            .push(path.clone());
+        let paths = self
+            .by_path
+            .entry(Self::path_key(&path))
+            .or_insert_with(|| Vec::with_capacity(1));
+        if paths.iter().any(|p| p.as_os_str() == path.as_os_str()) {
+            return;
+        }
+        paths.push(path.clone());
         self.by_stem
-            .entry(stem)
+            .entry(Self::stem_key(&path))
             .or_insert_with(|| Vec::with_capacity(1))
             .push(path);
     }
@@ -170,6 +171,20 @@ mod tests {
     fn unique_stem_resolves() {
         let r = build_link_resolver(&paths(&["notes/hello.md"]));
         assert_eq!(r.resolve("hello"), Some(p("notes/hello.md")));
+    }
+
+    #[test]
+    fn registering_the_same_path_twice_keeps_both_lookups_unique() {
+        let mut r = build_link_resolver(&paths(&["notes/a.md", "notes/a.md"]));
+        for target in ["a", "notes/a"] {
+            assert_eq!(r.resolve(target), Some(p("notes/a.md")));
+            assert_eq!(r.resolve_candidates(target), paths(&["notes/a.md"]));
+        }
+        r.add_path(p("notes/A.md"));
+        assert_eq!(r.resolve("a"), None);
+        assert_eq!(r.resolve("notes/A"), Some(p("notes/A.md")));
+        r.remove_path(&p("notes/a.md"));
+        assert_eq!(r.resolve("a"), Some(p("notes/A.md")));
     }
 
     #[test]

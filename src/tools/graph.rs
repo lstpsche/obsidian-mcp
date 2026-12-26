@@ -290,6 +290,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_graph_reads_each_visible_note_once_per_view() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, private_scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scope_id = "slack-t1-dm-u1";
+        let granted = format!("Organize/Work/{scope_id}");
+        let folder = dir.path().join(&granted);
+        std::fs::create_dir_all(&folder).unwrap();
+        let origin = "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\n\
+                      star_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: U1\n---\n";
+        std::fs::write(
+            folder.join("a.md"),
+            format!("{origin}{}", "[[b]] ".repeat(128)),
+        )
+        .unwrap();
+        std::fs::write(folder.join("b.md"), format!("{origin}# B\n")).unwrap();
+        let vault = Vault::open(&test_config(dir.path()))
+            .await
+            .unwrap()
+            .with_read_scope(private_scope(scope_id, &granted))
+            .unwrap();
+
+        EXACT_FILE_OPENS.set(0);
+        let result = wikilinks(&vault, orphans_params()).await.unwrap();
+        assert_eq!(extract_text(&result), "[]");
+        assert_eq!(EXACT_FILE_OPENS.get(), 2);
+
+        EXACT_FILE_OPENS.set(0);
+        let result = wikilinks(&vault, backlinks_params(&format!("{granted}/b.md")))
+            .await
+            .unwrap();
+        let sources: Vec<serde_json::Value> = serde_json::from_str(extract_text(&result)).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["links"].as_array().unwrap().len(), 128);
+        // The explicit note also needs one read to authorize the requested path.
+        assert_eq!(EXACT_FILE_OPENS.get(), 3);
+    }
+
+    #[tokio::test]
     async fn backlinks_returns_correct_sources_and_refs() {
         let dir = tempfile::tempdir().unwrap();
         create_test_vault(dir.path());

@@ -39,7 +39,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use storage::{SourceStatus, Storage};
+use storage::{SourceStatus, Storage, native as source_work};
 
 use chrono::{Local, NaiveDate};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -69,14 +69,6 @@ type EmbeddingLoaderFuture = std::pin::Pin<
 >;
 #[cfg(not(has_embeddings))]
 type EmbeddingLoaderFuture = ();
-
-async fn source_work<T: Send + 'static>(
-    work: impl FnOnce() -> VaultResult<T> + Send + 'static,
-) -> VaultResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| VaultError::Other(format!("source processing task failed: {error}")))?
-}
 
 fn private_read_error(path: &Path, error: VaultError) -> VaultError {
     match error {
@@ -2332,13 +2324,11 @@ impl Vault {
     {
         self.require_catalog_async().await?;
         let actual = self.canonical_existing_relative_path(path).await?;
-        let vault = self.clone();
-        source_work(move || {
-            let index = vault.read_index();
+        self.with_catalog_index(move |index| {
             let note = index
                 .get_note(&actual)
                 .ok_or(VaultError::NoteNotFound(actual))?;
-            Ok(work(&index, note))
+            Ok(work(index, note))
         })
         .await
     }
@@ -3531,23 +3521,8 @@ mod tests {
 
     use super::*;
     use crate::models::{PatchOperation, PatchTargetType};
-    use crate::test_helpers::{create_test_vault, tantivy_config, test_config};
+    use crate::test_helpers::{create_test_vault, private_scope, tantivy_config, test_config};
     use unicode_normalization::UnicodeNormalization;
-
-    fn private_scope(scope_id: &str, granted: &str) -> ReadScope {
-        ReadScope {
-            version: 1,
-            tenant_id: "tenant".into(),
-            star_label: "star".into(),
-            workspace_id: "T1".into(),
-            audience_kind: "dm".into(),
-            audience_id: "U1".into(),
-            purpose: "conversation".into(),
-            scope_id: scope_id.into(),
-            allowed_prefixes: vec![format!("{granted}/")],
-            expires_at: 4_000_000_000.0,
-        }
-    }
 
     #[tokio::test]
     async fn private_batch_conceals_an_invalid_replacement_after_listing() {
