@@ -6,6 +6,10 @@ use std::process::{Command, Output};
 use obsidian_mcp::access::store::{AccessStore, read_token_file};
 use serde_json::Value;
 
+#[cfg(unix)]
+#[path = "common/accept.rs"]
+mod accept;
+
 fn binary() -> PathBuf {
     std::env::var_os("OBSIDIAN_TEST_MCP_BINARY")
         .map(PathBuf::from)
@@ -832,21 +836,37 @@ fn setup_rejects_an_ephemeral_client_url_before_creating_state() {
     assert!(!fixture.profile.parent().unwrap().exists());
 }
 
+// Stay below automatic client-port ranges. Keep a UDP socket until setup exits
+// so parallel fixtures skip this port while TCP stays available to the CLI.
+fn reserve_setup_port(
+    host: std::net::IpAddr,
+    mut ports: std::ops::Range<u16>,
+) -> std::net::UdpSocket {
+    let reserve = |port| -> std::io::Result<Option<std::net::UdpSocket>> {
+        let lease = std::net::UdpSocket::bind((host, port))?;
+        // On macOS a concurrent child can inherit even a short-lived TCP listener.
+        #[cfg(target_os = "macos")]
+        if loopback_has_listener(host, port)? {
+            return Ok(None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(std::net::TcpListener::bind((host, port))?);
+        Ok(Some(lease))
+    };
+    ports
+        .find_map(|port| match reserve(port) {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(error) => panic!("could not reserve setup fixture port {port} on {host}: {error}"),
+        })
+        .expect("a private loopback fixture port should be available")
+}
+
 #[test]
 fn ipv6_setup_keeps_the_generated_server_and_client_endpoint_consistent() {
     let fixture = Fixture::new();
-    // A released :0 port can be reused by parallel outgoing connections before
-    // setup probes it. Keep this fixture below automatic client-port ranges.
-    let listener = (10000u16..10100)
-        .find_map(
-            |port| match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
-                Ok(listener) => Some(listener),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-                Err(error) => panic!("could not reserve IPv6 setup fixture port: {error}"),
-            },
-        )
-        .expect("a private IPv6 fixture port should be available");
-    let port = listener.local_addr().unwrap().port();
+    let lease = reserve_setup_port(std::net::Ipv6Addr::LOCALHOST.into(), 10000..10100);
+    let port = lease.local_addr().unwrap().port();
     let mut process = command();
     process
         .arg("setup")
@@ -862,7 +882,6 @@ fn ipv6_setup_keeps_the_generated_server_and_client_endpoint_consistent() {
             &format!("http://[::1]:{port}/mcp"),
             "--dry-run",
         ]);
-    drop(listener);
     let output = process.output().unwrap();
     assert!(
         output.status.success(),
@@ -875,16 +894,8 @@ fn ipv6_setup_keeps_the_generated_server_and_client_endpoint_consistent() {
 
 #[test]
 fn localhost_setup_uses_the_selected_literal_for_client_launch_and_doctor() {
-    let listener = (11000u16..11100)
-        .find_map(
-            |port| match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
-                Ok(listener) => Some(listener),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-                Err(error) => panic!("could not reserve localhost setup fixture port: {error}"),
-            },
-        )
-        .expect("a private localhost fixture port should be available");
-    let port = listener.local_addr().unwrap().port();
+    let lease = reserve_setup_port(std::net::Ipv4Addr::LOCALHOST.into(), 11000..11100);
+    let port = lease.local_addr().unwrap().port();
     let fixture = Fixture::new();
     let out = fixture
         .profile
@@ -910,7 +921,6 @@ fn localhost_setup_uses_the_selected_literal_for_client_launch_and_doctor() {
         ])
         .arg(&out)
         .arg("--json");
-    drop(listener);
     let result = success(process.output().unwrap());
     let backend = format!("http://127.0.0.1:{port}/mcp");
     assert_eq!(result["url"], backend);
@@ -1166,6 +1176,12 @@ fn occupied_backend_listener(port: u16) -> std::io::Result<Option<std::net::TcpL
 
 #[cfg(unix)]
 fn loopback_backend_has_listener(port: u16) -> std::io::Result<bool> {
+    loopback_has_listener(std::net::Ipv4Addr::LOCALHOST.into(), port)
+}
+
+#[cfg(unix)]
+fn loopback_has_listener(host: std::net::IpAddr, port: u16) -> std::io::Result<bool> {
+    let family = if host.is_ipv4() { 4 } else { 6 };
     #[cfg(target_os = "macos")]
     let lsof = "/usr/sbin/lsof";
     #[cfg(not(target_os = "macos"))]
@@ -1174,7 +1190,7 @@ fn loopback_backend_has_listener(port: u16) -> std::io::Result<bool> {
         .args([
             "-nP",
             "-a",
-            &format!("-i4TCP:{port}"),
+            &format!("-i{family}TCP:{port}"),
             "-sTCP:LISTEN",
             "-Fn",
         ])
@@ -1196,12 +1212,10 @@ fn loopback_backend_has_listener(port: u16) -> std::io::Result<bool> {
             return Ok(true);
         }
         let bound: std::net::SocketAddr = name.parse().map_err(std::io::Error::other)?;
-        let ip = match bound.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped(),
-        };
+        let ip = bound.ip().to_canonical();
         if bound.port() == port
-            && ip.is_some_and(|ip| ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST)
+            && ip.is_ipv4() == host.is_ipv4()
+            && (ip.is_unspecified() || ip == host)
         {
             return Ok(true);
         }
@@ -1269,22 +1283,21 @@ fn backend_fixture_owns_a_listener_after_controlled_active_close() {
     use std::net::{Shutdown, TcpStream};
 
     let listener = wildcard_listener("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let mut client = TcpStream::connect(endpoint).unwrap();
-    let (mut server, _) = listener.accept().unwrap();
-    server.set_nonblocking(false).unwrap();
-    for connection in [&server, &client] {
-        connection
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-    }
-    server.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    // Test TIME_WAIT on the connecting port. A parallel process can inherit
+    // the listener during creation on macOS and keep its port in LISTEN.
+    rustix::net::sockopt::set_socket_reuseaddr(&client, true).unwrap();
+    let endpoint = client.local_addr().unwrap();
+    let mut server = accept::pending_connection(&listener);
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
     client.shutdown(Shutdown::Write).unwrap();
     assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    server.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
     drop(server);
     drop(client);
-    drop(listener);
     assert_eq!(
         wildcard_listener(&format!("0.0.0.0:{}", endpoint.port()))
             .unwrap_err()
@@ -1511,11 +1524,7 @@ fn explicit_http_setup_does_not_reuse_an_occupied_listener() {
         listener.set_nonblocking(true).unwrap();
         #[cfg(unix)]
         {
-            let (mut probe, _) = listener.accept().unwrap();
-            probe.set_nonblocking(false).unwrap();
-            probe
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
+            let mut probe = accept::pending_connection(&listener);
             assert_eq!(probe.read(&mut [0]).unwrap(), 0);
         }
         #[cfg(windows)]

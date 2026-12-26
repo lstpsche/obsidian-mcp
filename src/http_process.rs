@@ -7,6 +7,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+// On macOS, close-on-exec is set after socket creation. A process launched
+// concurrently can keep a fixture's listener alive after the test drops it.
+#[cfg(all(test, target_os = "macos"))]
+static FIXTURE_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn bind_available_tcp(endpoint: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
     #[cfg(windows)]
     let occupied = endpoint.port() != 0 && platform::has_overlapping_listener(endpoint)?;
@@ -112,6 +117,8 @@ fn platform_listener_pids(endpoint: SocketAddr) -> io::Result<Vec<u32>> {
     let lsof = "/usr/sbin/lsof";
     #[cfg(not(target_os = "macos"))]
     let lsof = "lsof";
+    #[cfg(all(test, target_os = "macos"))]
+    let _launch = FIXTURE_LAUNCH.blocking_lock();
     let output = std::process::Command::new(lsof)
         .args(["-nP", &selector, "-sTCP:LISTEN", "-Fpn"])
         .output()?;
@@ -643,6 +650,10 @@ mod platform {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../tests/common/accept.rs"]
+mod accept;
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
@@ -707,11 +718,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             #[cfg(unix)]
             {
-                let (mut probe, _) = listener.accept().unwrap();
-                probe.set_nonblocking(false).unwrap();
-                probe
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let mut probe = super::accept::pending_connection(&listener);
                 assert_eq!(std::io::Read::read(&mut probe, &mut [0]).unwrap(), 0);
             }
             #[cfg(windows)]
@@ -728,6 +735,8 @@ mod tests {
 
         for endpoint in ["127.0.0.1:0", "[::1]:0"] {
             tokio::time::timeout(Duration::from_secs(2), async {
+                #[cfg(target_os = "macos")]
+                let _launch = FIXTURE_LAUNCH.lock().await;
                 let listener = bind_available_tcp(endpoint.parse().unwrap())
                     .unwrap()
                     .listen(128)
@@ -815,7 +824,7 @@ mod tests {
             if let Some(directory) = handoff {
                 command.env("OBSIDIAN_TEST_LISTENER_HANDOFF", directory);
             }
-            let mut child = command
+            command
                 .args([
                     "--exact",
                     "http_process::tests::process_listener_fixture",
@@ -823,9 +832,12 @@ mod tests {
                 ])
                 .env("OBSIDIAN_TEST_PROCESS_LISTENER", bind)
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            let mut child = {
+                #[cfg(target_os = "macos")]
+                let _launch = FIXTURE_LAUNCH.blocking_lock();
+                command.spawn().unwrap()
+            };
             let stderr = BufReader::new(child.stderr.take().unwrap());
             let (send, receive) = std::sync::mpsc::channel();
             std::thread::spawn(move || {

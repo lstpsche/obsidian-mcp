@@ -35,7 +35,12 @@ fn client(endpoint: &IpcEndpoint) -> SemanticDaemonClient {
     )
 }
 
-fn spawn(home: &Path, endpoint: &IpcEndpoint) -> Child {
+struct TestDaemon {
+    child: Child,
+    stderr: std::fs::File,
+}
+
+fn spawn(home: &Path, endpoint: &IpcEndpoint) -> TestDaemon {
     let binary = std::env::var_os("OBSIDIAN_TEST_DAEMON_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_obsidian-semanticd")));
@@ -45,34 +50,39 @@ fn spawn(home: &Path, endpoint: &IpcEndpoint) -> Child {
             cmd.env_remove(key);
         }
     }
-    cmd.env("OBSIDIAN_SEMANTIC_HOME", home)
+    // On macOS a concurrent spawn can inherit the other child's pipe writer.
+    // Check diagnostics at process exit without waiting for pipe EOF.
+    let stderr = tempfile::tempfile().unwrap();
+    let child = cmd
+        .env("OBSIDIAN_SEMANTIC_HOME", home)
         .env("OBSIDIAN_SEMANTIC_ENDPOINT", endpoint.endpoint_string())
         .env("OBSIDIAN_LOG_LEVEL", "error")
         .env("TOKIO_WORKER_THREADS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(stderr.try_clone().unwrap())
         .kill_on_drop(true)
         .spawn()
-        .unwrap()
+        .unwrap();
+    TestDaemon { child, stderr }
 }
 
-async fn assert_refused(child: Child) {
-    let output = timeout(Duration::from_secs(5), child.wait_with_output())
+async fn assert_refused(mut daemon: TestDaemon) {
+    let status = timeout(Duration::from_secs(5), daemon.child.wait())
         .await
         .expect("competing daemon took over the endpoint or stalled")
         .unwrap();
-    assert!(!output.status.success());
+    assert!(!status.success());
     assert!(
-        !output.stderr.is_empty(),
+        daemon.stderr.metadata().unwrap().len() > 0,
         "owner conflict should report a cause"
     );
 }
 
-async fn shutdown(client: &SemanticDaemonClient, mut owner: Child) {
+async fn shutdown(client: &SemanticDaemonClient, mut owner: TestDaemon) {
     assert!(client.shutdown().await.unwrap().accepted);
     assert!(
-        timeout(Duration::from_secs(5), owner.wait())
+        timeout(Duration::from_secs(5), owner.child.wait())
             .await
             .expect("daemon failed to exit")
             .unwrap()
@@ -112,10 +122,10 @@ async fn concurrent_binaries_share_exactly_one_listener() {
         });
         let (a, b) = tokio::try_join!(a, b).unwrap();
         let winner = health_pid(&first_client).await;
-        let (owner, loser) = if a.id() == Some(winner) {
+        let (owner, loser) = if a.child.id() == Some(winner) {
             (a, b)
         } else {
-            assert_eq!(b.id(), Some(winner));
+            assert_eq!(b.child.id(), Some(winner));
             (b, a)
         };
         assert_refused(loser).await;
@@ -124,7 +134,7 @@ async fn concurrent_binaries_share_exactly_one_listener() {
         assert_eq!((left, right), (winner, winner));
         shutdown(&first_client, owner).await;
         let next = spawn(&home_a, &endpoint);
-        assert_eq!(Some(health_pid(&first_client).await), next.id());
+        assert_eq!(Some(health_pid(&first_client).await), next.child.id());
         shutdown(&first_client, next).await;
     }
 }
@@ -204,16 +214,16 @@ async fn stale_socket_is_reclaimed_but_live_or_foreign_entries_survive() {
     drop(legacy);
 
     let mut daemon = spawn(&home, &endpoint);
-    assert_eq!(Some(health_pid(&client).await), daemon.id());
+    assert_eq!(Some(health_pid(&client).await), daemon.child.id());
     assert_eq!(
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let lock_id = std::fs::metadata(&lock).unwrap().ino();
-    daemon.kill().await.unwrap();
+    daemon.child.kill().await.unwrap();
     assert!(path.exists());
     let next = spawn(&home, &endpoint);
-    assert_eq!(Some(health_pid(&client).await), next.id());
+    assert_eq!(Some(health_pid(&client).await), next.child.id());
     shutdown(&client, next).await;
     assert!(!path.exists());
     assert_eq!(std::fs::metadata(&lock).unwrap().ino(), lock_id);
@@ -229,7 +239,7 @@ async fn shutting_down_a_displaced_owner_preserves_the_replacement() {
     let endpoint = endpoint(directory.path());
     let IpcEndpoint::UnixSocket(path) = &endpoint;
     let mut owner = spawn(&directory.path().join("home"), &endpoint);
-    assert_eq!(Some(health_pid(&client(&endpoint)).await), owner.id());
+    assert_eq!(Some(health_pid(&client(&endpoint)).await), owner.child.id());
     let mut original = tokio::net::UnixStream::connect(path).await.unwrap();
     // Keep the first socket inode alive, then replace the published address.
     std::fs::rename(path, directory.path().join("old.sock")).unwrap();
@@ -249,7 +259,7 @@ async fn shutting_down_a_displaced_owner_preserves_the_replacement() {
         true
     );
     assert!(
-        timeout(Duration::from_secs(5), owner.wait())
+        timeout(Duration::from_secs(5), owner.child.wait())
             .await
             .unwrap()
             .unwrap()
@@ -327,7 +337,7 @@ async fn extended_grants_cannot_expose_a_private_ipc_path() {
     let owner = spawn(&home, &endpoint);
     let winner = health_pid(&client).await;
     chmod(&private, &["-N"]);
-    assert_eq!(Some(winner), owner.id());
+    assert_eq!(Some(winner), owner.child.id());
     shutdown(&client, owner).await;
 }
 
@@ -342,7 +352,7 @@ async fn owner_can_use_a_private_directory_without_listing_access() {
     let endpoint = endpoint(&private);
     let client = client(&endpoint);
     let owner = spawn(&directory.path().join("home"), &endpoint);
-    assert_eq!(Some(health_pid(&client).await), owner.id());
+    assert_eq!(Some(health_pid(&client).await), owner.child.id());
     shutdown(&client, owner).await;
     std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -363,7 +373,7 @@ async fn short_socket_address_can_name_a_long_private_directory() {
     let endpoint = IpcEndpoint::UnixSocket(address);
     let client = client(&endpoint);
     let owner = spawn(&dir.path().join("home"), &endpoint);
-    assert_eq!(Some(health_pid(&client).await), owner.id());
+    assert_eq!(Some(health_pid(&client).await), owner.child.id());
     shutdown(&client, owner).await;
     assert!(!long.join("d.sock").exists());
 }
