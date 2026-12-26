@@ -1262,7 +1262,8 @@ impl VaultIndex {
                 Err(_) => continue,
             };
 
-            let matches = super::search_utils::find_matches(&content, re, context_len);
+            let matches = super::search_utils::SnippetBudget::unbounded(context_len)
+                .find_matches(&content, re)?;
 
             if !matches.is_empty() {
                 results.push(SearchResult {

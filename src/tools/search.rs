@@ -4,17 +4,45 @@ use rmcp::model::{CallToolResult, ErrorCode};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-#[cfg(test)]
+#[cfg(all(test, any(unix, has_embeddings)))]
 use crate::config::SemanticMode;
 use crate::daemon::protocol;
 use crate::error::VaultError;
 use crate::models::SearchField;
 use crate::vault::Vault;
+use crate::vault::search_utils::SnippetBudget;
 
 use super::SemanticRuntime;
 
 const MAX_RESULTS_CAP: usize = 200;
 const MAX_CONTEXT_LEN_CAP: usize = 2000;
+
+/// Keep the MCP-only option outside the public Rust parameter structs.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct SearchInput<T> {
+    #[serde(flatten)]
+    pub(super) params: T,
+    /// Select the first N matches per file in source order.
+    /// Must be positive. By default, include all matches within the response limits.
+    #[schemars(range(min = 1))]
+    pub(super) max_matches_per_file: Option<usize>,
+}
+
+fn snippet_budget(
+    context_length: Option<usize>,
+    max_matches_per_file: Option<usize>,
+) -> Result<SnippetBudget, rmcp::ErrorData> {
+    if max_matches_per_file == Some(0) {
+        return Err(rmcp::ErrorData::invalid_params(
+            "max_matches_per_file must be a positive integer",
+            None,
+        ));
+    }
+    Ok(SnippetBudget::bounded(
+        context_length.unwrap_or(100).min(MAX_CONTEXT_LEN_CAP),
+        max_matches_per_file,
+    ))
+}
 
 // ── search_text ─────────────────────────────────────────────────────
 
@@ -42,16 +70,21 @@ pub async fn search_text(
     vault: &Vault,
     params: SearchTextParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let context_length = params
-        .context_length
-        .unwrap_or(100)
-        .min(MAX_CONTEXT_LEN_CAP);
+    search_text_with_snippets(vault, params, None).await
+}
+
+pub(super) async fn search_text_with_snippets(
+    vault: &Vault,
+    params: SearchTextParams,
+    max_matches_per_file: Option<usize>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    let snippets = snippet_budget(params.context_length, max_matches_per_file)?;
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
     let fuzzy = params.fuzzy.unwrap_or(false);
 
     let fields = params.fields.as_deref();
     let results = vault
-        .search_text_with_limit(&params.query, context_length, max_results, fuzzy, fields)
+        .search_text_with_limit(&params.query, snippets, max_results, fuzzy, fields)
         .await?;
     super::output::results(results)
 }
@@ -74,14 +107,19 @@ pub async fn search_regex(
     vault: &Vault,
     params: SearchRegexParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let context_length = params
-        .context_length
-        .unwrap_or(100)
-        .min(MAX_CONTEXT_LEN_CAP);
+    search_regex_with_snippets(vault, params, None).await
+}
+
+pub(super) async fn search_regex_with_snippets(
+    vault: &Vault,
+    params: SearchRegexParams,
+    max_matches_per_file: Option<usize>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    let snippets = snippet_budget(params.context_length, max_matches_per_file)?;
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
 
     let results = vault
-        .search_regex_with_limit(&params.pattern, context_length, max_results)
+        .search_regex_with_limit(&params.pattern, snippets, max_results)
         .await?;
     super::output::results(results)
 }
@@ -1054,26 +1092,33 @@ mod tests {
                 );
                 assert_eq!(EXACT_FILE_OPENS.get(), expected);
             }
+            let no_context = SnippetBudget::bounded(0, None);
+            let snippets = SnippetBudget::bounded(10, None);
             EXACT_FILE_OPENS.set(0);
             let hits = vault
-                .search_text_with_limit("needle", 0, 1, false, None)
+                .search_text_with_limit("needle", no_context, 1, false, None)
                 .await
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(EXACT_FILE_OPENS.get(), usize::from(!ranked));
 
             EXACT_FILE_OPENS.set(0);
-            assert!(vault.search_regex_with_limit("[", 10, 0).await.is_err());
+            assert!(
+                vault
+                    .search_regex_with_limit("[", snippets, 0)
+                    .await
+                    .is_err()
+            );
             if ranked {
                 assert!(
                     vault
-                        .search_text_with_limit("\"", 10, 0, false, None)
+                        .search_text_with_limit("\"", snippets, 0, false, None)
                         .await
                         .is_err()
                 );
                 assert!(
                     vault
-                        .search_text_with_limit("\"", 10, 0, true, None)
+                        .search_text_with_limit("\"", snippets, 0, true, None)
                         .await
                         .unwrap()
                         .is_empty()
@@ -1083,7 +1128,7 @@ mod tests {
             let all = vault.search_text("needle", 0).await.unwrap();
             assert_eq!(all.len(), if ranked { 200 } else { 205 });
             let first = vault
-                .search_text_with_limit("needle", 0, 1, false, None)
+                .search_text_with_limit("needle", no_context, 1, false, None)
                 .await
                 .unwrap();
             assert_eq!(first[0].path, all[0].path);

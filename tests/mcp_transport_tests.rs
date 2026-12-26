@@ -1047,6 +1047,76 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
 }
 
 #[tokio::test]
+async fn search_limits_apply_to_selected_snippets_across_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = "Intro\r\n🌱needle石\nβneedle!\n".to_owned() + &"needle\n".repeat(8191);
+    for path in ["a.md", "b.md"] {
+        std::fs::write(dir.path().join(path), &note).unwrap();
+    }
+    let server = HttpServer::start_with_vault("full", "127.0.0.1", dir, None).await;
+    for (name, mut args) in [
+        ("search_text", json!({"query":"needle","context_length":1})),
+        (
+            "search_regex",
+            json!({"pattern":"need.e","context_length":1}),
+        ),
+    ] {
+        let call = |args: &Value| {
+            server
+                .request("tools/call", json!({"name":name,"arguments":args}), MODERN)
+                .send()
+        };
+        let rejected = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(rejected["error"]["code"], -32602);
+        assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_matches_per_file")
+        );
+        assert!(rejected.get("result").is_none());
+
+        args["max_matches_per_file"] = json!(0);
+        let invalid = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_matches_per_file")
+        );
+
+        args["max_matches_per_file"] = json!(2);
+        let response = rpc_response(call(&args).await.unwrap()).await;
+        let result = &response["result"];
+        let hits = result["structuredContent"]["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert_eq!(
+                hit["matches"],
+                json!([
+                    {"line":1, "context":"🌱needle石", "match_start":1, "match_end":7},
+                    {"line":2, "context":"βneedle!", "match_start":1, "match_end":7}
+                ])
+            );
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            result["structuredContent"]["results"]
+        );
+
+        // Under the match cap, each file fits separately but not together.
+        args["max_matches_per_file"] = json!(750);
+        args["context_length"] = json!(2000);
+        let rejected = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn zero_search_limits_return_structured_empty_results() {
     let server = HttpServer::start("full").await;
     for options in [json!({"fuzzy": true}), json!({"fields": ["body"]})] {

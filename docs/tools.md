@@ -34,9 +34,9 @@ For `note_patch` heading targets, bare heading text such as `"Log"` is canonical
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
-| `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?` | BM25 full-text search with stemming |
+| `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?`, `max_matches_per_file?` | BM25 full-text search with stemming |
 | `search_semantic` | `query`, `top_k?`, `include_content?`, `lexical_prefetch?`, `alpha?` | Search by meaning (see [Semantic search](semantic-search.md)) |
-| `search_regex` | `pattern`, `context_length?`, `max_results?` | Regex pattern search |
+| `search_regex` | `pattern`, `context_length?`, `max_results?`, `max_matches_per_file?` | Regex pattern search |
 | `search_metadata` | `type`, `tag?`, `include_nested?`, `field?`, `value?`, `operator?` | Find by tag (`type: "tag"`) or frontmatter (`type: "frontmatter"`) |
 
 `search_text` uses an in-memory [Tantivy](https://github.com/quickwit-oss/tantivy) index, built at startup and kept current as files change:
@@ -45,7 +45,13 @@ For `note_patch` heading targets, bare heading text such as `"Log"` is canonical
 - **Field boosts:** title 5x, tags 4x, headings 3x, frontmatter 2x, body 1x.
 - **Fuzzy matching:** `fuzzy: true` tolerates single-character typos (edit distance 1).
 - **Field filtering:** `fields: ["title", "tags"]` restricts the search.
-- Results are ranked, with context snippets and match offsets.
+- Results include scores, snippets and character offsets for literal matches. Stemming or fuzzy matching can return a score without a snippet.
+
+`search_text` and `search_regex` return up to `max_results` files (default 20, maximum 200). Set `max_matches_per_file` to a positive integer to select the first N snippets in source order in each file. For example, `{"query":"deploy","max_matches_per_file":2}` keeps the first two literal matches per file without changing the ranking.
+
+`context_length` adds characters on each side of the match (default 100, maximum 2,000). At zero, ranked text search returns scores with empty `matches` arrays. Regex and unranked text searches retain the matched text.
+
+By default, both tools include all available snippets. A call can return up to 16,384 snippets and 4 MiB of UTF-8 context across all selected files. Each snippet counts its full text, including the match and any overlap with other snippets. Exceeding either limit fails the whole call with `INVALID_PARAMS` and `error.data.code` set to `search_result_limit`. Narrow the query or reduce the number or size of snippets.
 
 | Need | Tool |
 |------|------|

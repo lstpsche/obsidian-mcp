@@ -517,9 +517,10 @@ impl ObsidianMcp {
     )]
     async fn search_text(
         &self,
-        Parameters(params): Parameters<search::SearchTextParams>,
+        Parameters(input): Parameters<search::SearchInput<search::SearchTextParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_text(&self.vault, params).await
+        search::search_text_with_snippets(&self.vault, input.params, input.max_matches_per_file)
+            .await
     }
 
     #[tool(
@@ -530,9 +531,10 @@ impl ObsidianMcp {
     )]
     async fn search_regex(
         &self,
-        Parameters(params): Parameters<search::SearchRegexParams>,
+        Parameters(input): Parameters<search::SearchInput<search::SearchRegexParams>>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_regex(&self.vault, params).await
+        search::search_regex_with_snippets(&self.vault, input.params, input.max_matches_per_file)
+            .await
     }
 
     #[tool(
