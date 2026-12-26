@@ -350,7 +350,10 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
+    use rustix::process::Pid;
     use std::ffi::{CStr, OsStr, c_void};
+    use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -405,6 +408,7 @@ mod platform {
         token: AuditToken,
         pid_path: PidPath,
         send_signal: SendSignal,
+        exit: OwnedFd,
     }
 
     impl Process {
@@ -443,10 +447,25 @@ mod platform {
                     c"proc_signal_with_audittoken",
                 )?)
             };
+            // Darwin can stop resolving the audit token before closing the listener.
+            // Subscribe before verifying the token and sending either signal.
+            let exit = kqueue()?;
+            let event = Event::new(
+                EventFilter::Proc {
+                    pid: Pid::from_raw(pid)
+                        .ok_or_else(|| io::Error::other("invalid listener process ID"))?,
+                    flags: ProcessEvents::EXIT,
+                },
+                EventFlags::ADD,
+                std::ptr::null_mut(),
+            );
+            // SAFETY: this process filter references no file descriptors or user data.
+            unsafe { kevent(&exit, &[event], &mut [] as &mut [Event], None)? };
             Ok(Self {
                 token,
                 pid_path,
                 send_signal,
+                exit,
             })
         }
 
@@ -479,14 +498,13 @@ mod platform {
 
         pub(super) fn wait(&self, timeout: Duration) -> io::Result<bool> {
             let deadline = Instant::now() + timeout;
-            loop {
-                match self.executable() {
-                    Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(true),
-                    Err(err) => return Err(err),
-                    Ok(_) if Instant::now() >= deadline => return Ok(false),
-                    Ok(_) => std::thread::sleep(Duration::from_millis(50)),
-                }
-            }
+            let mut events = [std::mem::MaybeUninit::<Event>::uninit()];
+            Ok(rustix::io::retry_on_intr(|| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                // SAFETY: the queue contains only the exit filter installed in open.
+                let (ready, _) = unsafe { kevent(&self.exit, &[], &mut events, Some(remaining)) }?;
+                Ok(!ready.is_empty())
+            })?)
         }
     }
 }
