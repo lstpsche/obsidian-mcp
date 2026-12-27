@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,11 +20,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Install SFTP fixture
@@ -31,7 +37,7 @@ jobs:
           sudo apt-get install --yes openssh-sftp-server
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -46,25 +52,29 @@ jobs:
 
       - name: Cargo audit
         if: matrix.os == 'ubuntu-latest'
-        run: cargo install cargo-audit && cargo audit
+        run: cargo install --locked cargo-audit && cargo audit
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked -- -D warnings
 
       - name: Tests
-        run: cargo test
+        run: cargo test --locked
 
   windows-embeddings-check:
     name: windows embeddings compile
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -74,7 +84,7 @@ jobs:
           restore-keys: windows-embeddings-cargo-
 
       - name: Check local embeddings feature
-        run: cargo check --all-features
+        run: cargo check --locked --all-features
 
   api-embeddings:
     name: API embeddings (${{ matrix.os }})
@@ -84,11 +94,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: stable
           components: clippy
 
       - name: Prepare native SSH fixture
@@ -114,7 +127,7 @@ jobs:
           }
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -157,13 +170,17 @@ jobs:
           - features: embeddings,embeddings-api
             cache_suffix: embeddings-and-api
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -173,7 +190,7 @@ jobs:
           restore-keys: ubuntu-upgrade-
 
       - name: Verify preserved feature identity and dry-run contract
-        run: cargo test --features "${{ matrix.features }}" --test upgrade_cli_tests
+        run: cargo test --locked --features "${{ matrix.features }}" --test upgrade_cli_tests
 
       - name: Verify daemon search and restart contract
         if: contains(matrix.features, 'embeddings-api')
@@ -185,13 +202,17 @@ jobs:
     env:
       FASTEMBED_CACHE_DIR: ${{ github.workspace }}/.fastembed_cache
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -201,14 +222,14 @@ jobs:
           restore-keys: ubuntu-daemon-cargo-
 
       - name: Cache fastembed model artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .fastembed_cache
           key: ubuntu-fastembed-cache-v1-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ubuntu-fastembed-cache-v1-
 
       - name: Daemon integration tests
-        run: cargo test --features embeddings --test daemon_integration_tests
+        run: cargo test --locked --features embeddings --test daemon_integration_tests
 
       - name: Local embeddings and client access
         env:
