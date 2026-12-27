@@ -2990,7 +2990,6 @@ impl Vault {
             Audience(Arc<str>),
             ClientRevision(String),
         }
-        self.require_catalog_async().await?;
         let tv = Arc::clone(tv);
         let search_query = query.to_owned();
         let fields = fields.map(<[SearchField]>::to_vec);
@@ -3389,29 +3388,42 @@ impl Vault {
             .as_ref()
             .ok_or_else(|| VaultError::Other("missing local source".into()))?;
         let mut index = self.write_index();
-        let was_note = index.get_note(path).is_some();
-        let result = index.refresh_file(
-            filesystem,
-            path,
-            self.exclude(),
-            self.inner.tantivy.as_deref(),
+        // Refresh the edited key even if checking its siblings failed.
+        let (missing, mut result) = match index.missing_file_spellings(filesystem, path) {
+            Ok(keys) => (keys, Ok(())),
+            Err(error) => (Vec::new(), Err(error)),
+        };
+        let mut dirty = false;
+        for key in missing.iter().map(PathBuf::as_path).chain([path]) {
+            let was_note = index.get_note(key).is_some();
+            let update = if key == path {
+                index.refresh_file(
+                    filesystem,
+                    key,
+                    self.exclude(),
+                    self.inner.tantivy.as_deref(),
+                    #[cfg(has_embeddings)]
+                    self.inner.embedding_runtime.get().is_some(),
+                )
+            } else {
+                index.remove_projection(key, self.inner.tantivy.as_deref())
+            };
             #[cfg(has_embeddings)]
-            self.inner.embedding_runtime.get().is_some(),
-        );
-        #[cfg(has_embeddings)]
-        if !matches!(
-            &result,
-            Err(VaultError::Storage {
-                kind: crate::error::StorageErrorKind::ResourceLimit,
-                ..
-            })
-        ) && let Some(runtime) = self.inner.embedding_runtime.get()
-            && let Some(change) = index.embedding_change(path, was_note)
-        {
-            runtime.submit(path, change);
+            if !matches!(
+                &update,
+                Err(VaultError::Storage {
+                    kind: crate::error::StorageErrorKind::ResourceLimit,
+                    ..
+                })
+            ) && let Some(runtime) = self.inner.embedding_runtime.get()
+                && let Some(change) = index.embedding_change(key, was_note)
+            {
+                runtime.submit(key, change);
+            }
+            dirty |= update.as_ref().copied().unwrap_or(was_note);
+            result = result.and(update.map(|_| ()));
         }
         drop(index);
-        let dirty = result.as_ref().copied().unwrap_or(was_note);
         let flush = self
             .inner
             .tantivy
@@ -5111,6 +5123,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn append_after_external_rename_retires_the_prior_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        std::fs::write(root.join(old), "#handover coffeebean").unwrap();
+        std::fs::write(root.join("Reference.md"), "[[Café]]").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        assert_eq!(vault.read_index().backlinks_to(old).len(), 1);
+
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+        vault.append_note(actual, " confirmed").await.unwrap();
+
+        let index = vault.read_index();
+        assert_eq!(index.stats().total_notes, 2);
+        assert!(!index.tracks(old));
+        assert_eq!(index.source_revision(old), None);
+        assert_eq!(index.notes_with_tag("handover").len(), 1);
+        assert_eq!(index.backlinks_to(actual).len(), 1);
+        let hits = vault.tantivy().unwrap().search("coffeebean", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, actual);
+    }
+
+    #[tokio::test]
+    async fn delete_after_external_rename_retires_the_prior_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        std::fs::write(root.join(old), "coffeebean").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+
+        vault.delete_note(actual).await.unwrap();
+
+        assert!(vault.read_index().notes().is_empty());
+        let lexical = vault.tantivy().unwrap();
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_retires_the_prior_spelling_if_the_parent_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Menu/Café.md");
+        let actual = Path::new("Menu/café.md");
+        std::fs::create_dir(root.join("Menu")).unwrap();
+        std::fs::write(root.join(old), "coffeebean").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        assert!(vault.read_index().tracks(old));
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+        std::fs::remove_file(root.join(actual)).unwrap();
+        std::fs::remove_dir(root.join("Menu")).unwrap();
+
+        vault.reindex_source_local(actual).unwrap();
+        assert!(vault.read_index().notes().is_empty());
+        let lexical = vault.tantivy().unwrap();
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_preserves_distinct_native_spellings() {
+        for (original, other) in [
+            ("Café.md", "Cafe\u{301}.md"),
+            ("Café.md", "café.md"),
+            ("Izmir.md", "ızmir.md"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join(original), "#first").unwrap();
+            if root.join(other).exists() {
+                continue; // This volume treats the two spellings as one entry.
+            }
+            let vault = Vault::open(&test_config(root)).await.unwrap();
+            std::fs::write(root.join(other), "#second").unwrap();
+            vault
+                .append_note(Path::new(other), " updated")
+                .await
+                .unwrap();
+            let index = vault.read_index();
+            assert_eq!(index.get_note(Path::new(original)).unwrap().tags, ["first"]);
+            assert_eq!(index.get_note(Path::new(other)).unwrap().tags, ["second"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn renamed_note_retires_all_missing_spellings_but_keeps_live_siblings() {
+        for keep_sibling in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = Path::new("Menu/Café.md");
+            let sibling = Path::new("Menu/Cafe\u{301}.md");
+            let actual = Path::new("Menu/café.md");
+            std::fs::create_dir(root.join("Menu")).unwrap();
+            std::fs::write(root.join(old), "coffeebean").unwrap();
+            if root.join(sibling).exists() || root.join(actual).exists() {
+                return; // This volume cannot distinguish all three names.
+            }
+            std::fs::write(root.join(sibling), "tealeaf").unwrap();
+            let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+            assert_eq!(vault.read_index().notes().len(), 2);
+            std::fs::rename(root.join(old), root.join(actual)).unwrap();
+            if !keep_sibling {
+                std::fs::remove_file(root.join(sibling)).unwrap();
+            }
+
+            vault.append_note(actual, " confirmed").await.unwrap();
+            let index = vault.read_index();
+            assert!(!index.tracks(old));
+            assert_eq!(index.source_revision(old), None);
+            assert!(index.tracks(actual));
+            assert_eq!(index.tracks(sibling), keep_sibling);
+            assert_eq!(index.notes().len(), 1 + usize::from(keep_sibling));
+            let lexical = vault.tantivy().unwrap();
+            let hits = lexical.search("coffeebean", 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, actual);
+            let tea = lexical.search("tealeaf", 5).unwrap();
+            assert_eq!(tea.len(), usize::from(keep_sibling));
+            if keep_sibling {
+                assert_eq!(tea[0].0, sibling);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recreation_and_rename_respect_the_current_spelling_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let public = Path::new("Café.md");
+        let excluded = Path::new("Cafe\u{301}.md");
+        let mut config = tantivy_config(root);
+        config.exclude_patterns = vec![excluded.to_str().unwrap().into()];
+        std::fs::write(root.join(public), "coffeebean").unwrap();
+        let vault = Vault::open(&config).await.unwrap();
+        let lexical = vault.tantivy().unwrap();
+
+        std::fs::remove_file(root.join(public)).unwrap();
+        vault
+            .create_note(excluded, "replacement", None)
+            .await
+            .unwrap();
+        assert_eq!(vault.vault_stats().unwrap().excluded_notes, 1);
+        assert!(vault.read_index().notes().is_empty());
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+
+        std::fs::rename(root.join(excluded), root.join(public)).unwrap();
+        vault.append_note(public, " edited").await.unwrap();
+        assert_eq!(vault.vault_stats().unwrap().excluded_notes, 0);
+        assert_eq!(lexical.search("replacement", 5).unwrap().len(), 1);
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn vault_write_delete_and_move_use_unicode_canonical_index_key() {
         let dir = tempfile::tempdir().unwrap();
         create_test_vault(dir.path());
@@ -5875,6 +6042,14 @@ mod tests {
         vault.move_note(new_path, now_excluded).await.unwrap();
         assert_eq!(runtime.pending_kind(new_path), Some(PendingKind::Remove));
         assert_eq!(runtime.pending_kind(now_excluded), None);
+
+        let composed = Path::new("Café.md");
+        let renamed = Path::new("Cafe\u{301}.md");
+        vault.write_note(composed, "# Update\n").await.unwrap();
+        std::fs::rename(dir.path().join(composed), dir.path().join(renamed)).unwrap();
+        vault.append_note(renamed, "edited").await.unwrap();
+        assert_eq!(runtime.pending_kind(composed), Some(PendingKind::Remove));
+        assert_eq!(runtime.pending_kind(renamed), Some(PendingKind::Upsert));
     }
 
     #[cfg(has_embeddings)]
