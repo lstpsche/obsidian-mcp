@@ -81,7 +81,7 @@ The API key, base URL and model use their fallback settings only when unset or b
 | `OBSIDIAN_SEMANTIC_CONNECT_RETRIES` | `2` | Extra attempts for transient daemon failures. For searches this covers connection and capability checks only |
 | `OBSIDIAN_SEMANTIC_RETRY_BACKOFF_MS` | `250` | Base retry backoff |
 | `OBSIDIAN_SEMANTIC_PREFETCH` | `50` | Default lexical candidate count for hybrid daemon queries |
-| `OBSIDIAN_SEMANTIC_ALPHA` | `0.25` | Hybrid weight. Use a finite number. Values outside 0–1 are clamped. Invalid values stop startup. The server checks the older `OBSIDIAN_HYBRID_ALPHA` only when this setting is absent |
+| `OBSIDIAN_SEMANTIC_ALPHA` | `0.25` | Hybrid weight. Use a finite number. Values outside 0–1 are clamped. Empty or invalid values stop startup. The server checks the older `OBSIDIAN_HYBRID_ALPHA` only when this setting is absent |
 
 Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BATCH_SIZE` values are configuration errors. For `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS`, the server clamps unsigned integers to 100–86400000. Unparseable values such as `6000ms` use the default. Each process reads its own environment. A running shared daemon keeps its launch settings until it restarts.
 

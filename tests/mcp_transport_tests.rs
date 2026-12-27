@@ -246,6 +246,17 @@ async fn invalid_settings_refuse_startup_without_echoing_values() {
 }
 
 #[tokio::test]
+async fn semantic_alpha_takes_precedence_over_a_malformed_legacy_value() {
+    let vault = temporary_vault();
+    let mut command = server_command(&vault);
+    command
+        .env("OBSIDIAN_SEMANTIC_ALPHA", "0.5")
+        .env("OBSIDIAN_HYBRID_ALPHA", "invalid");
+    let responses = exchange_stdio(command, &legacy_stdio_messages(), false).await;
+    assert_legacy_stdio_results(&responses);
+}
+
+#[tokio::test]
 async fn rejected_replacements_leave_the_current_vault_running() {
     let mut server = HttpServer::start("read").await;
     let port = reqwest::Url::parse(&server.url)

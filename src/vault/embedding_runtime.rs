@@ -2051,10 +2051,13 @@ fn finalize_reconciliation_if_complete(
         .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !state.initial_started
-        || state.reconciliation_complete
-        || !state.initial_remaining.is_empty()
-    {
+    if !state.initial_started || !state.initial_remaining.is_empty() {
+        return;
+    }
+    // The first pass may have ended with only failed notes. Removing the
+    // last one makes an empty index usable without a successful upsert.
+    state.store_queryable |= empty_vault;
+    if state.reconciliation_complete {
         return;
     }
     state.reconciliation_complete = true;
@@ -2062,11 +2065,7 @@ fn finalize_reconciliation_if_complete(
     let mut store_guard = store.write().unwrap_or_else(|error| error.into_inner());
     state.checkpoint_pending |= !store_guard.first_pass_complete();
     store_guard.set_first_pass_complete(true);
-    let has_vectors = !store_guard.is_empty();
-    drop(store_guard);
-    if !state.store_queryable && (empty_vault || has_vectors) {
-        state.store_queryable = true;
-    }
+    state.store_queryable |= !store_guard.is_empty();
 }
 
 async fn persist_store(
@@ -2142,7 +2141,11 @@ fn status_for_loaded_state(
         .or_else(|| state.failures.values().next().cloned());
     let phase = if last_error.is_some() {
         EmbeddingPhase::Degraded
-    } else if !state.reconciliation_complete || pending_notes > 0 || state.checkpoint_pending {
+    } else if !state.reconciliation_complete
+        || !state.store_queryable
+        || pending_notes > 0
+        || state.checkpoint_pending
+    {
         EmbeddingPhase::Warming
     } else {
         EmbeddingPhase::Ready
@@ -4201,6 +4204,47 @@ mod tests {
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
         runtime.retire();
         assert!(!runtime.has_current_or_pending(path, "unpublished"));
+    }
+
+    #[tokio::test]
+    async fn removing_the_only_failed_note_makes_the_empty_store_queryable() {
+        let directory = tempfile::tempdir().unwrap();
+        let note = Path::new("one.md");
+        std::fs::write(directory.path().join(note), "first document").unwrap();
+        let index = test_index(directory.path()).await;
+        let model = RequestControlledEmbedder::new();
+        model.transient.store(false, AtomicOrdering::SeqCst);
+        model.fail_on_call.store(0, AtomicOrdering::SeqCst);
+        let cache = directory.path().join("cache.bin");
+        let runtime = EmbeddingRuntime::spawn(
+            directory.path().to_path_buf(),
+            Arc::clone(&index),
+            cache.clone(),
+            async move { Ok(Arc::new(model) as Arc<dyn Embedder>) },
+        );
+        wait_for_status(&runtime, |status| {
+            status.phase == EmbeddingPhase::Degraded && status.pending_notes == 0 && cache.is_file()
+        })
+        .await;
+        assert!(!runtime.status().queryable);
+        assert!(EmbeddingStore::load(&cache).unwrap().first_pass_complete());
+
+        std::fs::remove_file(directory.path().join(note)).unwrap();
+        index.write().unwrap().remove_file(note);
+        runtime.submit_remove(note);
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
+        let status = runtime.status();
+        assert!(status.queryable, "{status:?}");
+        assert_eq!(
+            (
+                status.total_notes,
+                status.indexed_notes,
+                status.pending_notes
+            ),
+            (0, 0, 0)
+        );
+        let snapshot = runtime.query_snapshot().unwrap();
+        assert!(snapshot.semantic_scores("first", 1).unwrap().is_empty());
     }
 
     #[tokio::test]
