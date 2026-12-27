@@ -1495,8 +1495,21 @@ async fn local_embedding_checkpoints_are_isolated_by_policy() {
     std::fs::write(root.join("shared.md"), "quokka LOCAL_SHARED").unwrap();
     std::fs::write(root.join("Private/one.md"), "quokka LOCAL_PRIVATE").unwrap();
     let endpoint = isolated_endpoint(directory.path());
-    let mut broad = StdioServer::start(&root, directory.path(), &endpoint, "local", api.port).await;
+    // Both clients use a fixed source. A watcher event during inference can
+    // supersede an in-flight batch even when the file bytes are unchanged.
+    let mut broad = StdioServer::start_with_options(
+        &root,
+        directory.path(),
+        &endpoint,
+        "local",
+        api.port,
+        128,
+        false,
+    )
+    .await;
     broad.wait_for_ready_notes("local", 2).await;
+    assert_eq!(api.count_inputs_containing("LOCAL_SHARED"), 1);
+    assert_eq!(api.count_inputs_containing("LOCAL_PRIVATE"), 1);
     let broad_cache = wait_for_checkpoints(directory.path(), 1)
         .await
         .pop()
