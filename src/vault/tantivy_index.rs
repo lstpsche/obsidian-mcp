@@ -1267,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_phrases_filter_later_documents_without_changing_scores() {
+    fn exclusions_filter_later_documents_without_changing_scores() {
         let index = TantivyIndex::empty().unwrap();
         for (path, body) in [
             ("a.md", "apple only"),
@@ -1285,6 +1285,16 @@ mod tests {
             let mut expected = index
                 .search_with_options("apple", 10, false, fields)
                 .unwrap();
+            let first = expected
+                .iter()
+                .find(|(path, _)| path == Path::new("a.md"))
+                .unwrap();
+            assert_eq!(
+                index
+                    .search_with_options("+apple -path:[b.md TO d.md]", 10, false, fields)
+                    .unwrap(),
+                std::slice::from_ref(first),
+            );
             let mut complement = expected.clone();
             expected.retain(|(path, _)| path == Path::new("a.md") || path == Path::new("c.md"));
             complement.retain(|hit| !expected.contains(hit));
