@@ -627,8 +627,8 @@ impl ObsidianMcp {
     #[tool(
         name = "search_semantic",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true),
-        output_schema = schema_for_output::<output::Results<Vec<search::SemanticSearchResult>>>(),
-        description = "Find conceptually related notes without requiring exact keyword matches. Results identify whole-note or passage evidence and its source_revision. A passage or preview can omit distant conditions: expand with note_read using expected_revision and the evidence range or section_range, or inspect other headings with note_inspect fields=[\"headings\"]. include_content=true returns complete raw notes when their indexed revision is current."
+        output_schema = schema_for_output::<crate::models::SemanticPage<search::SemanticSearchResult>>(),
+        description = "Find conceptually related notes without requiring exact keyword matches. Check coverage for visible notes missing from the semantic index, even when there are no hits. Results identify whole-note or passage evidence and its source_revision. A passage or preview can omit distant conditions: expand with note_read using expected_revision and the evidence range or section_range, or inspect other headings with note_inspect fields=[\"headings\"]. include_content=true returns complete raw notes when their indexed revision is current."
     )]
     async fn search_semantic(
         &self,

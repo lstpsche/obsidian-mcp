@@ -53,6 +53,8 @@ use crate::models::{
     DocumentMap, FileStat, NoteMetadata, NotePeriod, PatchRequest, SearchField, SearchMatch,
     SearchResult, VaultStats, WikiLink,
 };
+#[cfg(has_embeddings)]
+use crate::models::{SemanticCoverage, SemanticPage};
 
 use self::exclude::ExcludeSet;
 use self::index::VaultIndex;
@@ -2536,6 +2538,7 @@ impl Vault {
     pub fn search_semantic(&self, query: &str, top_k: usize) -> VaultResult<Vec<(PathBuf, f32)>> {
         Ok(self
             .search_semantic_ranked(query, top_k)?
+            .results
             .into_iter()
             .map(|hit| (hit.path, hit.score))
             .collect())
@@ -2546,10 +2549,10 @@ impl Vault {
         &self,
         query: &str,
         top_k: usize,
-    ) -> VaultResult<Vec<semantic_results::RankedNote>> {
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
         self.require_semantic_catalog()?;
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
         let runtime = self.selected_embedding_runtime(true)?.ok_or_else(|| {
             VaultError::Embedding("embeddings not enabled (OBSIDIAN_EMBEDDINGS=false)".into())
@@ -2560,39 +2563,15 @@ impl Vault {
         } else {
             snapshot
         };
-        let (has_notes, entries, _) = self.capture_semantic_entries(&snapshot);
+        let (coverage, entries, _) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
             snapshot.validate_query(query)?;
-            self.require_semantic_catalog()?;
-            if self.is_authenticated() && has_notes {
-                let status = runtime.status();
-                if status.last_error.is_some()
-                    || status.phase == embedding_runtime::EmbeddingPhase::Degraded
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Unavailable,
-                        "authorized semantic corpus is unavailable",
-                    ));
-                }
-                if status.phase == embedding_runtime::EmbeddingPhase::Warming
-                    && status.pending_notes > 0
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Warming,
-                        "authorized semantic corpus is warming",
-                    ));
-                }
-            }
-            return Ok(Vec::new());
+            return self.empty_semantic_page(&runtime, coverage);
         }
         let query_vector = snapshot.embed_query(query)?;
         let ranked = semantic_results::rank_semantic(entries, &query_vector, top_k)?;
         self.require_semantic_catalog()?;
-        Ok(ranked)
+        Ok(coverage.with_results(ranked))
     }
 
     #[cfg(has_embeddings)]
@@ -2694,6 +2673,7 @@ impl Vault {
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         Ok(self
             .search_hybrid_ranked(query, top_k, prefetch_count, alpha)?
+            .results
             .into_iter()
             .map(|hit| (hit.path, hit.score))
             .collect())
@@ -2706,10 +2686,10 @@ impl Vault {
         top_k: usize,
         prefetch_count: usize,
         alpha: f32,
-    ) -> VaultResult<Vec<semantic_results::RankedNote>> {
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
         self.require_semantic_catalog()?;
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
 
         let tv = self.selected_tantivy().ok_or_else(|| {
@@ -2725,33 +2705,9 @@ impl Vault {
             snapshot
         };
         snapshot.validate_query(query)?;
-        let (has_notes, entries, audience) = self.capture_semantic_entries(&snapshot);
+        let (coverage, entries, audience) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
-            self.require_semantic_catalog()?;
-            if self.is_authenticated() && has_notes {
-                let status = runtime.status();
-                if status.last_error.is_some()
-                    || status.phase == embedding_runtime::EmbeddingPhase::Degraded
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Unavailable,
-                        "authorized semantic corpus is unavailable",
-                    ));
-                }
-                if status.phase == embedding_runtime::EmbeddingPhase::Warming
-                    && status.pending_notes > 0
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Warming,
-                        "authorized semantic corpus is warming",
-                    ));
-                }
-            }
-            return Ok(Vec::new());
+            return self.empty_semantic_page(&runtime, coverage);
         }
         let prefetch = prefetch_count.max(top_k);
         let bm25_hits = match audience {
@@ -2764,7 +2720,7 @@ impl Vault {
         };
         if bm25_hits.is_empty() {
             self.require_semantic_catalog()?;
-            return Ok(Vec::new());
+            return Ok(coverage.with_results(Vec::new()));
         }
 
         let query_vec = snapshot.embed_query(query)?;
@@ -2776,7 +2732,7 @@ impl Vault {
             top_k,
         )?;
         self.require_semantic_catalog()?;
-        Ok(ranked)
+        Ok(coverage.with_results(ranked))
     }
 
     pub fn search_by_tag(&self, tag: &str) -> VaultResult<Vec<NoteMetadata>> {
@@ -3332,11 +3288,44 @@ impl Vault {
     }
 
     #[cfg(has_embeddings)]
+    fn empty_semantic_page(
+        &self,
+        runtime: &embedding_runtime::EmbeddingRuntime,
+        coverage: SemanticCoverage,
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
+        self.require_semantic_catalog()?;
+        if self.is_authenticated() && coverage.total_notes != 0 {
+            let status = runtime.status();
+            if status.last_error.is_some()
+                || status.phase == embedding_runtime::EmbeddingPhase::Degraded
+            {
+                return Err(VaultError::storage(
+                    "search",
+                    "",
+                    crate::error::StorageErrorKind::Unavailable,
+                    "authorized semantic corpus is unavailable",
+                ));
+            }
+            if status.phase == embedding_runtime::EmbeddingPhase::Warming
+                && status.pending_notes > 0
+            {
+                return Err(VaultError::storage(
+                    "search",
+                    "",
+                    crate::error::StorageErrorKind::Warming,
+                    "authorized semantic corpus is warming",
+                ));
+            }
+        }
+        Ok(coverage.with_results(Vec::new()))
+    }
+
+    #[cfg(has_embeddings)]
     fn capture_semantic_entries(
         &self,
         snapshot: &embedding_runtime::EmbeddingQuerySnapshot,
     ) -> (
-        bool,
+        SemanticCoverage,
         semantic_results::CapturedEntries,
         Option<Box<VaultIndex>>,
     ) {
@@ -3351,14 +3340,21 @@ impl Vault {
                 None
             }
         };
-        let has_notes = !paths.is_empty();
+        let total_notes = paths.len();
         let mut entries = snapshot.capture_entries(paths);
         if let Some(view) = &audience {
             entries.retain(|path, entry| {
                 view.source_revision(Path::new(path)) == Some(entry.source_revision.as_str())
             });
         }
-        (has_notes, entries, audience)
+        (
+            SemanticCoverage {
+                total_notes,
+                vector_notes: entries.len(),
+            },
+            entries,
+            audience,
+        )
     }
 
     fn write_index(&self) -> std::sync::RwLockWriteGuard<'_, VaultIndex> {
@@ -6204,6 +6200,24 @@ mod tests {
             expected
         );
         assert!(scoped.write_note(&expected, "overwrite").await.is_err());
+        let assert_coverage = |vectors| {
+            let expected = Some(crate::models::SemanticCoverage {
+                total_notes: 1,
+                vector_notes: vectors,
+            });
+            assert_eq!(
+                scoped.search_semantic_ranked("launch", 1).unwrap().coverage,
+                expected
+            );
+            assert_eq!(
+                scoped
+                    .search_hybrid_ranked("launch", 1, 1, 0.25)
+                    .unwrap()
+                    .coverage,
+                expected
+            );
+        };
+        assert_coverage(1);
 
         // A cached vector must not become evidence for a replacement source revision.
         let replacement = scoped
@@ -6212,6 +6226,7 @@ mod tests {
             .unwrap()
             .replace("schedule", "replacement");
         std::fs::write(directory.path().join(&expected), replacement).unwrap();
+        assert_coverage(0);
         assert!(scoped.search_semantic("launch", 1).unwrap().is_empty());
         assert!(
             scoped
@@ -6235,7 +6250,7 @@ mod tests {
         let raw = scoped.read_note(&expected).await.unwrap();
         let native = directory.path().join(&expected);
         let revision = source::source_revision(&raw);
-        let hits = scoped.search_semantic_ranked("launch", 1).unwrap();
+        let hits = scoped.search_semantic_ranked("launch", 1).unwrap().results;
         // Change just the observation obtained for rendering. Checks outside
         // that window see the original admitted source both times.
         for replacement in [
@@ -6441,8 +6456,20 @@ mod tests {
             .await
             .unwrap();
         wait_for_revision(&vault, &new_revision).await;
+        vault
+            .write_note(Path::new("new.md"), "A second note")
+            .await
+            .unwrap();
         drop(release_guard);
-        let mut hits = query.await.unwrap().unwrap();
+        let page = query.await.unwrap().unwrap();
+        assert_eq!(
+            page.coverage,
+            Some(crate::models::SemanticCoverage {
+                total_notes: 1,
+                vector_notes: 1
+            })
+        );
+        let mut hits = page.results;
         assert_eq!(hits.len(), 1);
         let hit = hits.remove(0);
         assert_eq!(hit.source_revision(), old_revision);

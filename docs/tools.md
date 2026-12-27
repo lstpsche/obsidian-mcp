@@ -50,7 +50,7 @@ Inspection includes headings inside lists, block quotes and callouts. Patching o
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?`, `max_matches_per_file?` | BM25 full-text search with stemming |
-| `search_semantic` | `query`, `top_k?`, `include_content?`, `lexical_prefetch?`, `alpha?` | Search by meaning (see [Semantic search](semantic-search.md)) |
+| `search_semantic` | `query`, `top_k?`, `include_content?`, `lexical_prefetch?`, `alpha?` | Search by meaning. Check [coverage](semantic-search.md#reading-results) for notes missing from the semantic index. |
 | `search_regex` | `pattern`, `context_length?`, `max_results?`, `max_matches_per_file?` | Regex pattern search |
 | `search_metadata` | `type`, `tag?`, `include_nested?`, `field?`, `value?`, `operator?` | Find by tag (`type: "tag"`) or frontmatter (`type: "frontmatter"`) |
 
