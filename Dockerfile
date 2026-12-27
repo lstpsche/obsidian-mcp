@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.100.1-trixie@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674 AS chef
+FROM docker.io/library/rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS chef
 WORKDIR /src
 RUN cargo install --locked --version 0.1.78 cargo-chef
 
