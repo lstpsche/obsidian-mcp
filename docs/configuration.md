@@ -97,7 +97,7 @@ Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BA
 | `note_read,search_text` | Allow-list permits only the named tools |
 | `!note_delete,!note_move` or `!note_delete,note_move` | Deny-list excludes the named tools |
 
-For a deny-list, prefix every name or only the first name with `!`. A mixed list such as `note_read,!note_write` is invalid. Tool names are case-sensitive and use 1 to 128 ASCII letters, digits, underscores, hyphens or dots. Profile names are case-insensitive. Unknown names in lists have no effect. Use an allow-list to keep new tools disabled by default.
+For a deny-list, prefix every name or only the first name with `!`. Remove empty items, including trailing commas, and mixed lists such as `note_read,!note_write` before upgrading. Both stop server startup in the environment or return HTTP 400 in a header. Tool names are case-sensitive and use 1 to 128 ASCII letters, digits, underscores, hyphens or dots. Profile names are case-insensitive. Unknown names in lists have no effect. Use an allow-list to keep new tools disabled by default.
 
 The `read` profile still exposes frontmatter as part of the raw Markdown returned by `note_read`. For structured frontmatter actions, use `full`, `core`, or an allow-list containing `frontmatter` (for example `OBSIDIAN_TOOLS=note_read,frontmatter`). Allowing `frontmatter` enables all three of its actions.
 

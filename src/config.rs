@@ -113,6 +113,59 @@ pub(crate) fn optional_env(name: &str) -> Result<Option<String>, String> {
     }
 }
 
+pub(crate) fn resolve_provider(explicit: Option<EmbeddingProvider>) -> EmbeddingProvider {
+    explicit.unwrap_or(
+        if cfg!(all(feature = "embeddings-api", not(feature = "embeddings"))) {
+            EmbeddingProvider::Api
+        } else {
+            EmbeddingProvider::Local
+        },
+    )
+}
+
+pub(crate) fn first_nonblank(
+    values: impl IntoIterator<Item = Result<Option<String>, String>>,
+) -> Result<Option<String>, String> {
+    for value in values {
+        if let Some(value) = value?
+            && !value.trim().is_empty()
+        {
+            return Ok(Some(value.trim().to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn api_model_from_env() -> Result<Option<String>, String> {
+    first_nonblank(
+        ["OBSIDIAN_EMBEDDING_API_MODEL", "OPENAI_MODEL"]
+            .into_iter()
+            .map(optional_env),
+    )
+}
+
+fn owner_model_from_env(name: &str, enabled: bool) -> Result<String, String> {
+    match optional_env(name) {
+        Ok(Some(model)) => return Ok(model),
+        // An API override supplies the outgoing model independently of
+        // the owner's local model name and daemon handshake identity.
+        Err(error)
+            if enabled
+                && (resolve_provider(EmbeddingProvider::from_env()?) != EmbeddingProvider::Api
+                    || api_model_from_env()?.is_none()) =>
+        {
+            return Err(error);
+        }
+        _ => {}
+    }
+    Ok(DEFAULT_MODEL_NAME.into())
+}
+
+/// Read the daemon's model before starting or launching it from the environment.
+pub fn daemon_model_from_env() -> Result<String, String> {
+    owner_model_from_env("OBSIDIAN_SEMANTIC_MODEL", true)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub vault_path: PathBuf,
@@ -461,8 +514,10 @@ impl Config {
             .unwrap_or_else(|_| "false".into())
             .eq_ignore_ascii_case("true");
 
-        let embeddings_model = std::env::var("OBSIDIAN_EMBEDDINGS_MODEL")
-            .unwrap_or_else(|_| DEFAULT_MODEL_NAME.into());
+        let embeddings_model = owner_model_from_env(
+            "OBSIDIAN_EMBEDDINGS_MODEL",
+            embeddings && cfg!(has_embeddings),
+        )?;
 
         let hybrid_alpha = std::env::var("OBSIDIAN_SEMANTIC_ALPHA")
             .ok()

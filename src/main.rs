@@ -59,6 +59,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("private memory authorization requires OBSIDIAN_SEMANTIC_MODE=local".into());
     }
     select_source_semantic_mode(&config, &mut semantic_runtime_config)?;
+    // Managed startup passes a string to the child, so check the original
+    // setting before it can be replaced by the passive configuration default.
+    if semantic_runtime_config.daemon_endpoint_override.is_none()
+        && (semantic_runtime_config.mode == SemanticMode::Daemon
+            || (semantic_runtime_config.mode == SemanticMode::Auto && config.watch))
+    {
+        obsidian_mcp::config::daemon_model_from_env()?;
+    }
     let memory_authorizer = memory_http::Authorizer::from_env()?;
     if memory_authorizer.is_some() && !config.http_host.is_loopback() {
         return Err("private memory HTTP reader must bind to loopback".into());

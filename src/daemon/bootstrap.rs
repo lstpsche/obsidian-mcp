@@ -1617,18 +1617,28 @@ mod tests {
             ),
             ("", "failed to download"),
         ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/test-secret?key=test-secret",
                 listener.local_addr().unwrap()
             );
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                crate::test_helpers::read_http_request_headers(&mut stream);
-                stream.write_all(response.as_bytes()).unwrap();
-            });
-            let error = download_and_install(&url, &destination).await.unwrap_err();
-            server.join().unwrap();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let mut stream = stream.into_std().unwrap();
+                    stream.set_nonblocking(false).unwrap();
+                    crate::test_helpers::read_http_request_headers(&mut stream);
+                    stream.write_all(response.as_bytes()).unwrap();
+                })
+                .await
+                .unwrap()
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(download_and_install(&url, &destination), server)
+            })
+            .await
+            .expect("download fixture timed out");
+            let error = result.unwrap_err();
             assert!(matches!(error, VaultError::DaemonUnavailable(_)));
             assert!(error.to_string().contains(expected), "{error}");
             assert!(!error.to_string().contains("test-secret"));

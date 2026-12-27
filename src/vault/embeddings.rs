@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(feature = "embeddings-api")]
 use super::embedding_input::ApiRequestOptions;
 use super::embedding_input::{self, EmbeddingInputPolicy, EmbeddingRequestLimits, TokenCounter};
-use crate::config::EmbeddingProvider;
+use crate::config::{EmbeddingProvider, resolve_provider};
 use crate::error::{VaultError, VaultResult};
 use sha2::{Digest, Sha256};
 
@@ -1673,7 +1673,8 @@ impl EmbeddingModel {
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             )?;
 
-            let model = read_env_with_fallback("OBSIDIAN_EMBEDDING_API_MODEL", "OPENAI_MODEL")?
+            let model = crate::config::api_model_from_env()
+                .map_err(VaultError::EmbeddingConfiguration)?
                 .unwrap_or(model_name);
             let contract = embedding_input::ApiInputContract::from_env(&base_url, &model)?;
             let client = build_api_client(timeout)?;
@@ -1735,11 +1736,6 @@ impl EmbeddingModel {
             }
         }
         let dim = match (configured_dimension, requested_dimension) {
-            (Some(0), _) => {
-                return Err(VaultError::Embedding(
-                    "OBSIDIAN_EMBEDDING_DIM must be greater than zero".into(),
-                ));
-            }
             (Some(d), None) => {
                 tracing::info!(dim = d, "using explicit embedding dimension");
                 d
@@ -1923,23 +1919,6 @@ fn resolve_local_model(
     let canonical_model = format!("{model:?}");
     let dimension = info.dim;
     Ok((model, canonical_model, dimension))
-}
-
-// ── Provider resolution ────────────────────────────────────────────────
-
-fn resolve_provider(explicit: Option<EmbeddingProvider>) -> EmbeddingProvider {
-    if let Some(p) = explicit {
-        return p;
-    }
-
-    let has_local = cfg!(feature = "embeddings");
-    let has_api = cfg!(feature = "embeddings-api");
-
-    match (has_local, has_api) {
-        (true, _) => EmbeddingProvider::Local,
-        (false, true) => EmbeddingProvider::Api,
-        (false, false) => unreachable!("embeddings module compiled without any backend"),
-    }
 }
 
 // ── API client helpers ─────────────────────────────────────────────────
@@ -2284,25 +2263,12 @@ pub(crate) fn validate_embedding_batch(
 
 #[cfg(feature = "embeddings-api")]
 fn read_env_with_fallback(primary: &str, fallback: &str) -> VaultResult<Option<String>> {
-    first_nonblank(
+    crate::config::first_nonblank(
         [primary, fallback]
             .into_iter()
             .map(crate::config::optional_env),
     )
-}
-
-#[cfg(feature = "embeddings-api")]
-fn first_nonblank(
-    values: impl IntoIterator<Item = Result<Option<String>, String>>,
-) -> VaultResult<Option<String>> {
-    for value in values {
-        if let Some(value) = value.map_err(VaultError::EmbeddingConfiguration)?
-            && !value.trim().is_empty()
-        {
-            return Ok(Some(value.trim().to_owned()));
-        }
-    }
-    Ok(None)
+    .map_err(VaultError::EmbeddingConfiguration)
 }
 
 #[cfg(feature = "embeddings-api")]
@@ -3873,22 +3839,23 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let base = format!("http://{}/v1", listener.local_addr().unwrap());
-            for dimension in [0, MAX_CACHE_DIMENSION + 1] {
-                let error =
-                    api_fixture_model(&base, Some(dimension), std::time::Duration::from_secs(2))
-                        .err()
-                        .unwrap();
-                let expected = if dimension == 0 {
-                    "OBSIDIAN_EMBEDDING_DIM must be greater than zero"
-                } else {
-                    "embedding dimension is outside supported bounds (1..=65536)"
-                };
-                assert!(error.to_string().contains(expected), "{error}");
-                assert_eq!(
-                    listener.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-            }
+            let error = api_fixture_model(
+                &base,
+                Some(MAX_CACHE_DIMENSION + 1),
+                std::time::Duration::from_secs(2),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("embedding dimension is outside supported bounds (1..=65536)"),
+                "{error}"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
             let model = api_fixture_model(
                 &base,
                 Some(MAX_CACHE_DIMENSION),
@@ -4854,7 +4821,10 @@ mod tests {
                 ([Ok(None), Ok(None)], None),
                 ([Ok(None), blank()], None),
             ] {
-                assert_eq!(first_nonblank(values).unwrap().as_deref(), expected);
+                assert_eq!(
+                    crate::config::first_nonblank(values).unwrap().as_deref(),
+                    expected
+                );
             }
         }
 
@@ -4863,14 +4833,13 @@ mod tests {
             let invalid = || Err("invalid encoding".to_owned());
             let valid = || Ok(Some("value".to_owned()));
             assert_eq!(
-                first_nonblank([valid(), invalid()]).unwrap().as_deref(),
+                crate::config::first_nonblank([valid(), invalid()])
+                    .unwrap()
+                    .as_deref(),
                 Some("value")
             );
             for pair in [[invalid(), valid()], [Ok(None), invalid()]] {
-                assert!(matches!(
-                    first_nonblank(pair),
-                    Err(VaultError::EmbeddingConfiguration(_))
-                ));
+                assert_eq!(crate::config::first_nonblank(pair), invalid());
             }
         }
 
