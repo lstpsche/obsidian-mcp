@@ -509,6 +509,49 @@ async fn remote_bulk_reads_preserve_aliases_spelling_order_and_limits() {
 }
 
 #[tokio::test]
+async fn remote_search_charges_selected_files_in_order_and_keeps_the_session() {
+    let server = RemoteMcp::start_configured(true, |_, vault, _| {
+        for (path, count) in [
+            ("a.md", 1),
+            ("b.md", 8192),
+            ("c.md", 8192),
+            ("z.md", 16_385),
+        ] {
+            std::fs::write(vault.join(path), "needle ".repeat(count)).unwrap();
+        }
+    })
+    .await;
+    server.ready().await;
+    let session = server.directory.path().join("source-session.pid");
+    let before = std::fs::read(&session).unwrap();
+    let mut args = json!({"pattern":"needle","context_length":0,"max_results":1});
+    let first = server.tool("search_regex", args.clone()).await;
+    assert_eq!(
+        first["result"]["structuredContent"]["results"][0]["path"],
+        "a.md"
+    );
+
+    // The first three files fit separately but exceed the combined limit.
+    // The fourth exceeds it alone and must never affect a shorter result.
+    args["max_results"] = json!(3);
+    let rejected = server.tool("search_regex", args.clone()).await;
+    assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+    args["max_matches_per_file"] = json!(1);
+    let selected = server.tool("search_regex", args).await;
+    let results = selected["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|hit| hit["matches"].as_array().unwrap().len() == 1)
+    );
+    assert_eq!(std::fs::read(&session).unwrap(), before);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_tool_outputs_cover_metadata_graph_bulk_reads_and_periodic_templates() {
     let server = RemoteMcp::start_configured(false, |_, vault, _| {
         std::fs::create_dir_all(vault.join(".obsidian")).unwrap();

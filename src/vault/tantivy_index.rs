@@ -1,17 +1,24 @@
 //! Tantivy BM25 full-text index: schema, indexing, and search.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, QueryParser, TermQuery};
-use tantivy::schema::{
-    Facet, Field, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TextFieldIndexing,
-    TextOptions, Value,
+use tantivy::collector::sort_key::{NaturalComparator, SortBySimilarityScore};
+use tantivy::collector::{SortKeyComputer, TopNComputer};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, EnableScoring, Occur, Query, QueryParser, TermQuery, TermSetQuery,
 };
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::schema::{
+    FAST, Facet, Field, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder,
+    TextFieldIndexing, TextOptions,
+};
+use tantivy::{
+    Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, SegmentReader, TantivyDocument, Term,
+    doc,
+};
 
 use super::frontmatter;
 use super::fs;
@@ -26,7 +33,7 @@ pub const FRONTMATTER_BOOST: f32 = 2.0;
 /// Pre-built Tantivy schema with cached field handles for fast document construction.
 pub struct TantivySchema {
     pub schema: Schema,
-    /// Vault-relative path (stored, not indexed — used as primary key).
+    /// Exact vault-relative path, used as the document key and to break score ties.
     pub f_path: Field,
     /// Note title / filename stem (stored, indexed with `en_stem`, high boost).
     pub f_title: Field,
@@ -43,12 +50,12 @@ pub struct TantivySchema {
 impl TantivySchema {
     /// Build the Tantivy schema for vault note indexing.
     ///
-    /// All indexed text fields use the built-in `en_stem` tokenizer (English stemmer)
-    /// with `WithFreqsAndPositions` to support phrase queries and proximity scoring.
+    /// Paths retain their raw spelling. Other text fields use `en_stem` with
+    /// `WithFreqsAndPositions` to support phrase queries and proximity scoring.
     pub fn build() -> Self {
         let mut builder = SchemaBuilder::new();
 
-        let f_path = builder.add_text_field("path", STRING | STORED);
+        let f_path = builder.add_text_field("path", STRING | STORED | FAST);
 
         let stemmed_indexing = TextFieldIndexing::default()
             .set_tokenizer("en_stem")
@@ -232,7 +239,7 @@ impl TantivyIndex {
     }
 
     /// Re-index a single file without committing.
-    /// Call [`flush`] after processing a batch of updates.
+    /// Call [`Self::flush`] after processing a batch of updates.
     pub fn reindex_file_batch(
         &self,
         vault_root: &Path,
@@ -268,7 +275,7 @@ impl TantivyIndex {
     }
 
     /// Remove a file from the index without committing.
-    /// Call [`flush`] after processing a batch of updates.
+    /// Call [`Self::flush`] after processing a batch of updates.
     pub fn remove_file_batch(&self, path: &Path) -> VaultResult<()> {
         let path_str = path.to_string_lossy();
 
@@ -308,7 +315,8 @@ impl TantivyIndex {
 
     /// BM25-ranked full-text search across title, headings, body, and frontmatter.
     ///
-    /// Returns `(path, score)` pairs sorted by descending BM25 relevance.
+    /// Returns `(path, score)` pairs by descending BM25 relevance, then
+    /// ascending path spelling for equal scores.
     pub fn search(&self, query: &str, top_k: usize) -> VaultResult<Vec<(PathBuf, f32)>> {
         self.search_for_paths(query, top_k, None)
     }
@@ -317,47 +325,89 @@ impl TantivyIndex {
         &self,
         query: &str,
         top_k: usize,
-        allowed_paths: Option<&std::collections::HashSet<OsString>>,
+        allowed_paths: Option<&HashSet<OsString>>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
 
         let parsed = self.parse_default_query(query)?;
+        self.ranked_paths(&self.reader.searcher(), parsed, top_k, allowed_paths)
+    }
+
+    fn ranked_paths(
+        &self,
+        searcher: &Searcher,
+        query: Box<dyn Query>,
+        top_k: usize,
+        allowed_paths: Option<&HashSet<OsString>>,
+    ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if top_k == 0 {
             return Ok(Vec::new());
         }
 
-        let searcher = self.reader.searcher();
-
-        let query: Box<dyn tantivy::query::Query> = if let Some(paths) = allowed_paths {
+        let query: Box<dyn Query> = if let Some(paths) = allowed_paths {
             let terms = paths
                 .iter()
                 .map(|path| Term::from_field_text(self.ts.f_path, &path.to_string_lossy()));
-            Box::new(tantivy::query::BooleanQuery::intersection(vec![
-                parsed,
-                Box::new(tantivy::query::TermSetQuery::new(terms)),
+            Box::new(BooleanQuery::intersection(vec![
+                query,
+                Box::new(TermSetQuery::new(terms)),
             ]))
         } else {
-            parsed
+            query
         };
-        let top_docs = searcher.search(&*query, &TopDocs::with_limit(top_k).order_by_score())?;
 
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let retrieved: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(path_str) = retrieved.get_first(self.ts.f_path).and_then(|v| v.as_str()) {
-                results.push((PathBuf::from(path_str), score));
+        // Document addresses change across rebuilds and edits. Break ties by
+        // path before each segment drops hits at the cutoff. Path ordinals
+        // preserve spelling order within one segment only.
+        let weight = query.weight(EnableScoring::enabled_from_searcher(searcher))?;
+        let limit = top_k.min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+        let path_name = self.ts.schema.get_field_name(self.ts.f_path);
+        let mut results = TopNComputer::new_with_comparator(limit, NaturalComparator);
+        for (segment, reader) in searcher.segment_readers().iter().enumerate() {
+            let paths = reader.fast_fields().str(path_name)?.ok_or_else(|| {
+                VaultError::Other("Tantivy segment is missing its path field".into())
+            })?;
+            let ords = paths.ords().clone();
+            let by_path = move |_: &SegmentReader| {
+                let ords = ords.clone();
+                move |doc| Reverse(ords.first(doc))
+            };
+            let mut winners = (SortBySimilarityScore, by_path).collect_segment_top_k(
+                limit.min(reader.num_docs() as usize),
+                &*weight,
+                reader,
+                segment as u32,
+            )?;
+
+            // Decode only the winning paths, in order, so a shared dictionary
+            // block is decompressed just once. Merge on full spellings.
+            winners.sort_unstable_by_key(|((_, Reverse(ord)), _)| *ord);
+            let ords = winners.iter().filter_map(|((_, Reverse(ord)), _)| *ord);
+            let mut spellings = Vec::with_capacity(winners.len());
+            let complete = paths.dictionary().sorted_ords_to_term_cb(ords, |bytes| {
+                spellings.push(String::from_utf8(bytes.to_vec()).map_err(std::io::Error::other)?);
+                Ok(())
+            })?;
+            if !complete || spellings.len() != winners.len() {
+                return Err(VaultError::Other("Tantivy hit is missing its path".into()));
+            }
+            for (((score, _), _), path) in winners.into_iter().zip(spellings) {
+                results.push((score, Reverse(path)), ());
             }
         }
-
-        Ok(results)
+        Ok(results
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| {
+                let (score, Reverse(path)) = hit.sort_key;
+                (PathBuf::from(path), score)
+            })
+            .collect())
     }
 
-    pub(crate) fn parse_default_query(
-        &self,
-        query: &str,
-    ) -> VaultResult<Box<dyn tantivy::query::Query>> {
+    pub(crate) fn parse_default_query(&self, query: &str) -> VaultResult<Box<dyn Query>> {
         let searcher = self.reader.searcher();
         let mut query_parser = QueryParser::for_index(
             searcher.index(),
@@ -402,7 +452,7 @@ impl TantivyIndex {
         top_k: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-        allowed_paths: Option<&std::collections::HashSet<OsString>>,
+        allowed_paths: Option<&HashSet<OsString>>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if query.is_empty() || top_k == 0 {
             return Ok(Vec::new());
@@ -444,7 +494,7 @@ impl TantivyIndex {
             ),
         };
 
-        let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
+        let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         if !text_fields.is_empty() {
             let field_list: Vec<Field> = text_fields.iter().map(|(f, _)| *f).collect();
@@ -477,34 +527,12 @@ impl TantivyIndex {
             return Ok(Vec::new());
         }
 
-        let final_query: Box<dyn tantivy::query::Query> = match subqueries.len() {
+        let final_query: Box<dyn Query> = match subqueries.len() {
             1 => subqueries.pop().expect("len checked above").1,
             _ => Box::new(BooleanQuery::new(subqueries)),
         };
 
-        let final_query: Box<dyn tantivy::query::Query> = if let Some(paths) = allowed_paths {
-            let terms = paths
-                .iter()
-                .map(|path| Term::from_field_text(self.ts.f_path, &path.to_string_lossy()));
-            Box::new(BooleanQuery::intersection(vec![
-                final_query,
-                Box::new(tantivy::query::TermSetQuery::new(terms)),
-            ]))
-        } else {
-            final_query
-        };
-        let top_docs =
-            searcher.search(&*final_query, &TopDocs::with_limit(top_k).order_by_score())?;
-
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let retrieved: TantivyDocument = searcher.doc(doc_address)?;
-            if let Some(path_str) = retrieved.get_first(self.ts.f_path).and_then(|v| v.as_str()) {
-                results.push((PathBuf::from(path_str), score));
-            }
-        }
-
-        Ok(results)
+        self.ranked_paths(&searcher, final_query, top_k, allowed_paths)
     }
 }
 
@@ -583,6 +611,7 @@ fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use crate::models::{FileStat, Heading};
+    use tantivy::collector::TopDocs;
 
     // ── schema tests ────────────────────────────────────────────────
 
@@ -602,12 +631,13 @@ mod tests {
     }
 
     #[test]
-    fn path_field_is_stored_and_string_indexed() {
+    fn path_field_is_stored_indexed_and_fast() {
         let ts = TantivySchema::build();
         let entry = ts.schema.get_field_entry(ts.f_path);
 
         assert!(entry.is_stored());
         assert!(entry.is_indexed());
+        assert!(entry.is_fast());
     }
 
     #[test]
@@ -745,6 +775,103 @@ mod tests {
     }
 
     #[test]
+    fn equal_scores_use_exact_paths_before_the_cutoff_across_commits() {
+        let index = TantivyIndex::empty().unwrap();
+        let mut paths: Vec<_> = (0..40).map(|i| format!("zgroup/{i:02}.md")).collect();
+        paths.extend(
+            [
+                "A-/Note.md",
+                "A/Note.md",
+                "Cafe\u{301}.md",
+                "Café.md",
+                "a/Note.md",
+            ]
+            .map(str::to_owned),
+        );
+        paths.sort_unstable();
+        let put = |path: &str, body: &str| {
+            let note = make_meta(path, "memo", &["planned"], &[]);
+            index
+                .replace_document(Path::new(path), &note, body)
+                .unwrap();
+        };
+        // The lexically first paths arrive last and span separate segments.
+        for batch in paths.rchunks(11) {
+            for path in batch.iter().rev() {
+                put(path, "quokka one");
+            }
+            index.flush().unwrap();
+        }
+
+        let check = |paths: &[String]| {
+            let allowed = paths
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(OsString::from)
+                .collect::<HashSet<_>>();
+            for scope in [None, Some(&allowed)] {
+                let expected = paths
+                    .iter()
+                    .filter(|path| scope.is_none_or(|set| set.contains(std::ffi::OsStr::new(path))))
+                    .take(5)
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
+                for (query, fuzzy, fields) in [
+                    ("quokka", false, None),
+                    ("quokkb", true, None),
+                    ("quokka", false, Some(&[SearchField::Body][..])),
+                    ("planned", false, Some(&[SearchField::Tags][..])),
+                ] {
+                    let hits = index
+                        .search_with_options_for_paths(query, 5, fuzzy, fields, scope)
+                        .unwrap();
+                    assert!(hits.windows(2).all(|pair| pair[0].1 == pair[1].1));
+                    assert_eq!(
+                        hits.into_iter().map(|(path, _)| path).collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        };
+        check(&paths);
+        put(&paths[0], "quokka two");
+        index.flush().unwrap();
+        check(&paths);
+        index.remove_file(Path::new(&paths[0])).unwrap();
+        check(&paths[1..]);
+    }
+
+    #[test]
+    fn relevance_precedes_path_and_retains_tantivy_scores() {
+        let index = TantivyIndex::empty().unwrap();
+        for (path, title) in [("A.md", "note"), ("B.md", "note"), ("Z.md", "quokka")] {
+            let note = make_meta(path, title, &[], &[]);
+            index
+                .replace_document(Path::new(path), &note, "quokka")
+                .unwrap();
+        }
+        index.flush().unwrap();
+        let query = index.parse_default_query("quokka").unwrap();
+        let scores = index
+            .reader
+            .searcher()
+            .search(&*query, &TopDocs::with_limit(3).order_by_score())
+            .unwrap();
+        assert_eq!(index.search("quokka", usize::MAX).unwrap().len(), 3);
+        let results = index.search("quokka", 2).unwrap();
+        assert!(scores[0].0 > scores[1].0);
+        assert_eq!(scores[1].0, scores[2].0);
+        assert_eq!(
+            results,
+            [
+                (PathBuf::from("Z.md"), scores[0].0),
+                (PathBuf::from("A.md"), scores[1].0)
+            ]
+        );
+    }
+
+    #[test]
     fn search_finds_by_title() {
         let (dir, notes) = setup_vault();
         let idx = TantivyIndex::build(dir.path(), &notes).unwrap();
@@ -852,7 +979,7 @@ mod tests {
     #[test]
     fn zero_limit_validates_text_query_before_short_circuiting() {
         let index = TantivyIndex::empty().unwrap();
-        let allowed = std::collections::HashSet::new();
+        let allowed = HashSet::new();
         assert!(index.search_for_paths("\"", 0, Some(&allowed)).is_err());
         assert!(
             index

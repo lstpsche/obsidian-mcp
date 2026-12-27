@@ -3,39 +3,94 @@
 #[cfg(any(has_embeddings, test))]
 use std::path::PathBuf;
 
+use crate::error::{VaultError, VaultResult};
 use crate::models::SearchMatch;
 
-/// Regex matches arrive in source order. Count each newline only once, including
-/// those inside the previous match. MCP context lengths and offsets use chars.
-pub(crate) fn find_matches(
-    content: &str,
-    regex: &regex::Regex,
-    context_len: usize,
-) -> Vec<SearchMatch> {
-    let mut lines = super::parser::LineCursor::new(content);
-    regex
-        .find_iter(content)
-        .map(|matched| {
-            let start = matched.start();
-            let line = lines.line_at(start);
-            let from = content[..start]
-                .char_indices()
-                .rev()
-                .nth(context_len)
-                .map_or(0, |(offset, ch)| offset + ch.len_utf8());
-            let to = content[matched.end()..]
-                .char_indices()
-                .nth(context_len)
-                .map_or(content.len(), |(offset, _)| matched.end() + offset);
-            let match_start = content[from..start].chars().count();
-            SearchMatch {
-                line,
-                context: content[from..to].to_owned(),
-                match_start,
-                match_end: match_start + matched.as_str().chars().count(),
+/// A query owns a fresh budget for each ranking and extraction attempt.
+#[derive(Clone, Copy)]
+pub(crate) struct SnippetBudget {
+    pub(super) context_len: usize,
+    max_matches_per_file: usize,
+    matches_left: usize,
+    bytes_left: usize,
+}
+
+impl SnippetBudget {
+    pub(crate) fn bounded(context_len: usize, max_matches_per_file: Option<usize>) -> Self {
+        Self {
+            context_len,
+            max_matches_per_file: max_matches_per_file.unwrap_or(usize::MAX),
+            matches_left: 16_384,
+            bytes_left: 4 * 1024 * 1024,
+        }
+    }
+
+    pub(super) fn unbounded(context_len: usize) -> Self {
+        Self {
+            context_len,
+            max_matches_per_file: usize::MAX,
+            matches_left: usize::MAX,
+            bytes_left: usize::MAX,
+        }
+    }
+
+    fn charge(&mut self, matches: usize, bytes: usize) -> VaultResult<()> {
+        for (resource, actual, limit) in [
+            (VaultError::SNIPPET_COUNT, matches, self.matches_left),
+            (VaultError::SNIPPET_BYTES, bytes, self.bytes_left),
+        ] {
+            if actual > limit {
+                return Err(VaultError::SemanticResourceLimit {
+                    resource: resource.to_owned(),
+                    actual,
+                    limit,
+                });
             }
-        })
-        .collect()
+        }
+        self.matches_left -= matches;
+        self.bytes_left -= bytes;
+        Ok(())
+    }
+
+    /// Workers use copies of the remaining budget. Charge only selected files
+    /// in result order, independent of when each worker finishes.
+    pub(super) fn include(&mut self, matches: &[SearchMatch]) -> VaultResult<()> {
+        self.charge(matches.len(), matches.iter().map(|m| m.context.len()).sum())
+    }
+
+    /// Regex matches arrive in source order. Count each newline only once, including
+    /// those inside the previous match. Context lengths and offsets use chars.
+    pub(super) fn find_matches(
+        &mut self,
+        content: &str,
+        regex: &regex::Regex,
+    ) -> VaultResult<Vec<SearchMatch>> {
+        let mut lines = super::parser::LineCursor::new(content);
+        regex
+            .find_iter(content)
+            .take(self.max_matches_per_file)
+            .map(|matched| {
+                let start = matched.start();
+                let from = content[..start]
+                    .char_indices()
+                    .rev()
+                    .nth(self.context_len)
+                    .map_or(0, |(offset, ch)| offset + ch.len_utf8());
+                let to = content[matched.end()..]
+                    .char_indices()
+                    .nth(self.context_len)
+                    .map_or(content.len(), |(offset, _)| matched.end() + offset);
+                self.charge(1, to - from)?;
+                let match_start = content[from..start].chars().count();
+                Ok(SearchMatch {
+                    line: lines.line_at(start),
+                    context: content[from..to].to_owned(),
+                    match_start,
+                    match_end: match_start + matched.as_str().chars().count(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// Build a case-insensitive regex matching any query word.
@@ -101,11 +156,29 @@ mod tests {
     fn match_context_counts_characters_on_both_sides() {
         let content = "x⚓安привет🌱Ωy";
         let re = regex::Regex::new("привет").unwrap();
-        let hits = find_matches(content, &re, 2);
+        let matches = |len| {
+            SnippetBudget::unbounded(len)
+                .find_matches(content, &re)
+                .unwrap()
+        };
+        let hits = matches(2);
         assert_eq!(hits[0].context, "⚓安привет🌱Ω");
         assert_eq!((hits[0].match_start, hits[0].match_end), (2, 8));
-        assert_eq!(find_matches(content, &re, 0)[0].context, "привет");
-        assert_eq!(find_matches(content, &re, usize::MAX)[0].context, content);
+        assert_eq!(matches(0)[0].context, "привет");
+        assert_eq!(matches(usize::MAX)[0].context, content);
+    }
+
+    #[test]
+    fn snippet_budget_counts_repeated_context_in_utf8_bytes() {
+        let regex = regex::Regex::new(".").unwrap();
+        let mut budget = SnippetBudget::bounded(1024, None);
+        // 1,024 overlapping snippets of 4,096 bytes each exactly fill the budget.
+        let hits = budget.find_matches(&"🌱".repeat(1024), &regex).unwrap();
+        assert_eq!(hits.len(), 1024);
+        assert!(matches!(
+            budget.find_matches("x", &regex),
+            Err(error) if error.is_search_result_limit()
+        ));
     }
 
     #[test]
@@ -113,7 +186,9 @@ mod tests {
         let source = "intro\r\nα\nβ\n\nα\nβ end\n";
         for pattern in [r"α\nβ", r"(?m)^", r"(?m)$", r"\n", "", r"\w+"] {
             let regex = regex::Regex::new(pattern).unwrap();
-            let hits = find_matches(source, &regex, 3);
+            let hits = SnippetBudget::unbounded(3)
+                .find_matches(source, &regex)
+                .unwrap();
             let expected: Vec<_> = regex.find_iter(source).collect();
             assert_eq!(hits.len(), expected.len());
             for (hit, matched) in hits.iter().zip(expected) {

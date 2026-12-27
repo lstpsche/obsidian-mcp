@@ -245,6 +245,14 @@ impl VaultError {
         }
     }
 
+    pub(crate) const SNIPPET_COUNT: &str = "search snippets";
+    pub(crate) const SNIPPET_BYTES: &str = "search context bytes";
+
+    pub(crate) fn is_search_result_limit(&self) -> bool {
+        matches!(self, Self::SemanticResourceLimit { resource, .. }
+            if matches!(resource.as_str(), Self::SNIPPET_COUNT | Self::SNIPPET_BYTES))
+    }
+
     pub(crate) fn is_not_found(&self) -> bool {
         matches!(self, Self::NoteNotFound(_) | Self::DirectoryNotFound(_))
             || matches!(self, Self::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
@@ -253,6 +261,12 @@ impl VaultError {
 
 impl From<VaultError> for rmcp::ErrorData {
     fn from(err: VaultError) -> Self {
+        if err.is_search_result_limit() {
+            return Self::invalid_params(
+                "Search result exceeds the snippet count or size limit. Narrow the search, set max_matches_per_file to 1, or reduce context_length or max_results.",
+                Some(serde_json::json!({"code": "search_result_limit"})),
+            );
+        }
         if let VaultError::Authorization(_) = &err {
             return Self::new(
                 ErrorCode::INTERNAL_ERROR,

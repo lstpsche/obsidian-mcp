@@ -1443,6 +1443,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repaired_search_gets_a_fresh_snippet_budget() {
+        let f = fixture(vec![directory("Shared", Role::Editor)], vec![]).await;
+        f.vault
+            .create_note(Path::new("Shared/a.md"), &"quokka ".repeat(8193), None)
+            .await
+            .unwrap();
+        let selected = f
+            .vault
+            .with_access(f.vault.access_client().unwrap().clone())
+            .unwrap();
+        let generation = f.vault.inner.index.read().unwrap().generation();
+        // The second file changes after indexing. Processing the first file
+        // twice against a shared budget would exceed the snippet limit.
+        std::fs::write(f.root.join("Shared/note.md"), "quokka").unwrap();
+        let budget = crate::vault::search_utils::SnippetBudget::bounded(0, None);
+        let hits = selected
+            .search_regex_with_limit("quokka", budget, 2)
+            .await
+            .unwrap();
+        assert!(f.vault.inner.index.read().unwrap().generation() > generation);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].matches.len(), 8193);
+        assert_eq!(hits[1].matches.len(), 1);
+    }
+
+    #[tokio::test]
     async fn lexical_queries_preserve_source_io_and_current_authorization_failures() {
         for tantivy in [false, true] {
             let f = fixture_with_tantivy(vec![directory("Shared", Role::Editor)], vec![], tantivy)

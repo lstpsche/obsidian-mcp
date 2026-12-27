@@ -611,6 +611,41 @@ async fn private_graph_resolves_only_against_visible_paths() {
 }
 
 #[tokio::test]
+async fn private_search_charges_only_visible_snippets() {
+    let reader = Reader::start_with_notes(false, |root| {
+        std::fs::write(
+            root.join(format!("Organize/Work/{BOB}/dense.md")),
+            content("dm", "UB", "private") + &"violet ".repeat(16_385),
+        )
+        .unwrap();
+    })
+    .await;
+    for (name, mut args) in [
+        ("search_text", json!({"query":"violet","context_length":1})),
+        (
+            "search_regex",
+            json!({"pattern":"violet","context_length":1}),
+        ),
+    ] {
+        let visible = reader.call("alice", name, args.clone()).await;
+        let hits = visible["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["matches"].as_array().unwrap().len(), 2);
+
+        let rejected = reader.call("bob", name, args.clone()).await;
+        assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+        assert!(!rejected.to_string().contains("dense.md"));
+        args["max_matches_per_file"] = json!(1);
+        let selected = reader.call("bob", name, args).await;
+        let matches = &selected["result"]["structuredContent"]["results"][0]["matches"];
+        assert_eq!(matches.as_array().unwrap().len(), 1);
+    }
+    reader.stop().await;
+}
+
+#[tokio::test]
 async fn private_lexical_scores_ignore_other_audiences() {
     let baseline = Reader::start().await;
     let expanded = Reader::start_with_notes(false, |root| {
