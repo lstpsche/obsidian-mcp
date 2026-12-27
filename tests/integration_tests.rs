@@ -878,7 +878,7 @@ mod vault_periodic {
     #[tokio::test]
     async fn create_periodic_note() {
         let (_tmp, vault) = copy_fixture_to_temp().await;
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let date = jiff::civil::Date::new(2026, 1, 15).unwrap();
         let path = vault
             .create_periodic_note(&NotePeriod::Daily, Some(date), None)
             .await

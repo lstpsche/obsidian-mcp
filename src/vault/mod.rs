@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use storage::{SourceStatus, Storage, native as source_work};
 
-use chrono::{Local, NaiveDate};
 use futures_util::{FutureExt, StreamExt, stream};
+use jiff::{ZonedDateTime, civil::Date};
 use notify_debouncer_mini::Debouncer;
 
 use crate::access::ReadScope;
@@ -1099,7 +1099,7 @@ impl Vault {
                             }
                             .into();
                             s.error = catalog_error;
-                            s.last_scan = Some(chrono::Utc::now());
+                            s.last_scan = Some(jiff::Timestamp::now());
                             if full {
                                 s.last_verification = s.last_scan
                             }
@@ -1611,7 +1611,7 @@ impl Vault {
     async fn expand_template(
         &self,
         template_path: &Path,
-        date: &NaiveDate,
+        date: &Date,
         title: &str,
     ) -> VaultResult<String> {
         let path = if self.is_remote() && path::logical_extension(template_path).is_none() {
@@ -1861,7 +1861,7 @@ impl Vault {
         }
         .map_err(|error| private_read_error(path, error))?;
         let metadata = frontmatter::parse_frontmatter(&content).map_err(|_| hidden())?;
-        if scope.expires_at <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+        if scope.expires_at <= jiff::Timestamp::now().as_millisecond() as f64 / 1000.0
             || !scope.allows_frontmatter(metadata.as_ref())
         {
             return Err(hidden());
@@ -2924,10 +2924,10 @@ impl Vault {
     pub async fn get_periodic_note(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> VaultResult<String> {
         let config = self.periodic_config(period).await?;
-        let date = date.unwrap_or_else(|| Local::now().date_naive());
+        let date = date.unwrap_or_else(|| ZonedDateTime::now().date());
         let path = periodic::periodic_note_path(&config, &date)?;
         self.read_note(&path).await
     }
@@ -2935,7 +2935,7 @@ impl Vault {
     pub async fn create_periodic_note(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
         content_override: Option<&str>,
     ) -> VaultResult<PathBuf> {
         let period = period.clone();
@@ -2951,11 +2951,11 @@ impl Vault {
     async fn create_periodic_note_inner(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
         content_override: Option<&str>,
     ) -> VaultResult<PathBuf> {
         let config = self.periodic_config(period).await?;
-        let date = date.unwrap_or_else(|| Local::now().date_naive());
+        let date = date.unwrap_or_else(|| ZonedDateTime::now().date());
         let path = periodic::periodic_note_path(&config, &date)?;
 
         let content = if let Some(custom) = content_override {
@@ -3936,7 +3936,7 @@ mod tests {
         assert!(!vault.watch_enabled());
         let before = vault.read_index().get_note(path).unwrap().clone();
         let mut verified_stat = before.stat.clone();
-        verified_stat.modified = Some(chrono::Utc::now() + chrono::Duration::seconds(5));
+        verified_stat.modified = Some(jiff::Timestamp::now() + std::time::Duration::from_secs(5));
         let raw = vault.read_note(path).await.unwrap();
         assert_eq!(
             vault
@@ -4647,7 +4647,7 @@ mod tests {
     ) {
         configure_periodic_template(root, period, template);
         let vault = Vault::open(&test_config(root)).await.unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let date = Date::new(2026, 1, 2).unwrap();
 
         let result = vault.create_periodic_note(period, Some(date), None).await;
 
@@ -4688,7 +4688,7 @@ mod tests {
             let (_directory, root, _canary) = periodic_template_fixture();
             configure_periodic_template(&root, &period, Path::new("Templates/missing"));
             let vault = Vault::open(&test_config(&root)).await.unwrap();
-            let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+            let date = Date::new(2026, 1, 2).unwrap();
 
             let note = vault
                 .create_periodic_note(&period, Some(date), None)
@@ -4733,7 +4733,7 @@ mod tests {
                 .unwrap();
                 configure_periodic_template(&root, &period, Path::new(template));
                 let vault = Vault::open(&test_config(&root)).await.unwrap();
-                let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+                let date = Date::new(2026, 1, 2).unwrap();
 
                 let note = vault
                     .create_periodic_note(&period, Some(date), None)
@@ -4759,7 +4759,7 @@ mod tests {
                 let native_match = root.join("templates/daily.md").is_file();
                 configure_periodic_template(&root, &period, Path::new(template));
                 let vault = Vault::open(&test_config(&root)).await.unwrap();
-                let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+                let date = Date::new(2026, 1, 2).unwrap();
 
                 let note = vault
                     .create_periodic_note(&period, Some(date), None)
@@ -4809,7 +4809,7 @@ mod tests {
             std::os::unix::fs::symlink("inside.md", root.join("Templates/linked.md")).unwrap();
             configure_periodic_template(&root, &period, Path::new("Templates/linked"));
             let vault = Vault::open(&test_config(&root)).await.unwrap();
-            let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+            let date = Date::new(2026, 1, 2).unwrap();
 
             let note = vault
                 .create_periodic_note(&period, Some(date), None)

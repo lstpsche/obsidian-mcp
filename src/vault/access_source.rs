@@ -133,7 +133,7 @@ impl Vault {
     fn project_access(&self) -> VaultResult<Arc<super::authorized_index::AuthorizedProjection>> {
         let client = self.require_access()?;
         let permit = client.permit()?;
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let readable_policies = permit
             .snapshot()
             .policy

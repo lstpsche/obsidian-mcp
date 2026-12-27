@@ -1766,7 +1766,7 @@ fn file_stat(attrs: &FileAttrs, path: &Path) -> VaultResult<FileStat> {
         created: None,
         modified: attrs
             .get_time()
-            .map(|(_, m)| chrono::DateTime::from(m.as_system_time())),
+            .and_then(|(_, m)| jiff::Timestamp::try_from(m.as_system_time()).ok()),
     })
 }
 

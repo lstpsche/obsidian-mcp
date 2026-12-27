@@ -41,7 +41,7 @@ impl ReadScope {
             .iter()
             .any(|s| !valid_id(s))
             || !self.expires_at.is_finite()
-            || self.expires_at <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+            || self.expires_at <= jiff::Timestamp::now().as_millisecond() as f64 / 1000.0
             || self.allowed_prefixes.is_empty()
             || self.allowed_prefixes.len() > 64
         {

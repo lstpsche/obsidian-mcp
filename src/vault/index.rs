@@ -1610,8 +1610,8 @@ mod tests {
         let before_stats = serde_json::to_value(index.stats()).unwrap();
         let updated_stat = FileStat {
             size: content.len() as u64 + 17,
-            created: Some(chrono::Utc::now()),
-            modified: Some(chrono::Utc::now()),
+            created: Some(jiff::Timestamp::now()),
+            modified: Some(jiff::Timestamp::now()),
         };
         assert!(
             index
