@@ -35,6 +35,31 @@ enum WriteMode {
     Create,
 }
 
+/// A write past RLIMIT_FSIZE can terminate the process with SIGXFSZ.
+/// Check before exclusive creation or truncation, using the open file for appends.
+#[cfg(unix)]
+fn check_file_size_limit(path: &Path, bytes: usize, append_to: Option<&File>) -> VaultResult<()> {
+    use rustix::process::{Resource, getrlimit};
+
+    if bytes != 0
+        && let Some(limit) = getrlimit(Resource::Fsize).current
+    {
+        let start = match append_to {
+            Some(file) => file.metadata()?.len(),
+            None => 0,
+        };
+        if bytes as u64 > limit.saturating_sub(start) {
+            return Err(VaultError::storage(
+                "write",
+                path.to_string_lossy(),
+                crate::error::StorageErrorKind::ResourceLimit,
+                "write would exceed the process file size limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn map_not_found(path: &Path) -> impl FnOnce(io::Error) -> VaultError + '_ {
     |e| match e.kind() {
         io::ErrorKind::NotFound => VaultError::NoteNotFound(path.to_owned()),
@@ -223,10 +248,17 @@ impl VaultRoot {
     }
 
     fn write_resolved(&self, path: &Path, content: &str, mode: WriteMode) -> VaultResult<()> {
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = match self.parent(path, false) {
+            Err(VaultError::NoteNotFound(_)) => {
+                #[cfg(unix)]
+                check_file_size_limit(path, content.len(), None)?;
+                self.parent(path, true)?
+            }
+            result => result?,
+        };
         let mut options = OpenOptions::new();
         options.write(true).append(mode == WriteMode::Append);
-        match parent.symlink_metadata(name) {
+        let creating = match parent.symlink_metadata(name) {
             Ok(metadata)
                 if self.content_is_restricted() && (is_link(&metadata) || !metadata.is_file()) =>
             {
@@ -246,12 +278,15 @@ impl VaultRoot {
                     path.display()
                 )));
             }
-            Ok(_) => (),
+            Ok(_) => false,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                options.create_new(true);
+                #[cfg(unix)]
+                check_file_size_limit(path, content.len(), None)?;
+                true
             }
             Err(e) => return Err(e.into()),
-        }
+        };
+        options.create_new(creating);
         let mut file =
             root::open_regular(&parent, name, path, options).map_err(|err| match err {
                 VaultError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -260,11 +295,28 @@ impl VaultRoot {
                 error => error,
             })?;
         self.check_content_file(&file, path)?;
-        if mode == WriteMode::Replace {
+        #[cfg(unix)]
+        if !creating {
+            check_file_size_limit(
+                path,
+                content.len(),
+                (mode == WriteMode::Append).then_some(&file),
+            )?;
+        }
+        if !creating && mode == WriteMode::Replace {
             file.set_len(0)?;
         }
-        file.write_all(content.as_bytes())?;
-        Ok(())
+        file.write_all(content.as_bytes()).map_err(|error| {
+            VaultError::storage(
+                "write",
+                path.to_string_lossy(),
+                crate::error::StorageErrorKind::Unavailable,
+                format!(
+                    "{error}. The file may contain a partial write. Inspect it before retrying."
+                ),
+            )
+            .with_mutation_outcome(crate::error::MutationOutcome::Unknown)
+        })
     }
 
     /// Unlink the selected entry; an in-vault alias never unlinks its target.

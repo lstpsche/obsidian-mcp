@@ -591,10 +591,10 @@ impl Vault {
                 })?,
                 None => lock.await,
             }?;
-            let retained = vault.clone();
-            let result = storage::with_source_deadline(deadline, operation(vault.clone())).await;
-            if let Err(error) = &result {
-                retained.reconcile_after_mutation_error(error);
+            let mut result =
+                storage::with_source_deadline(deadline, operation(vault.clone())).await;
+            if let Err(error) = &mut result {
+                vault.reconcile_after_mutation_error(error).await;
             }
             result
         });
@@ -620,9 +620,6 @@ impl Vault {
             )
             .with_mutation_outcome(crate::error::MutationOutcome::Committed);
         }
-        if !self.is_remote() {
-            return error;
-        }
         let kind = match &error {
             VaultError::Storage { kind, .. } => *kind,
             VaultError::FrontmatterParse { .. }
@@ -644,16 +641,33 @@ impl Vault {
         }
     }
 
-    fn reconcile_after_mutation_error(&self, error: &VaultError) {
-        if !self.is_remote()
+    async fn reconcile_after_mutation_error(&self, error: &mut VaultError) {
+        use crate::error::{MutationOutcome, StorageErrorKind};
+
+        let VaultError::Storage {
+            kind,
+            outcome,
+            path,
+            message,
+            ..
+        } = error
+        else {
+            return;
+        };
+        if !self.is_remote() {
+            // A native write carries the exact physical key opened for mutation.
+            // Refresh it under the same mutex, even when watching is disabled.
+            if *outcome == MutationOutcome::Unknown
+                && let Err(repair) = self.reindex(Path::new(path)).await
+            {
+                message.push_str(&format!(" Index refresh failed: {repair}"));
+            }
+            return;
+        }
+        if *kind == StorageErrorKind::IdentityChanged
             || !matches!(
-                error,
-                VaultError::Storage {
-                    kind,
-                    outcome: crate::error::MutationOutcome::Unknown
-                        | crate::error::MutationOutcome::Committed,
-                    ..
-                } if *kind != crate::error::StorageErrorKind::IdentityChanged
+                outcome,
+                MutationOutcome::Unknown | MutationOutcome::Committed
             )
         {
             return;
@@ -2067,8 +2081,7 @@ impl Vault {
         let append = content.to_owned();
         let (combined, expected) = source_work(move || {
             let expected = existing.as_ref().map(|raw| source::source_revision(raw));
-            let combined = existing.unwrap_or_default() + &append;
-            frontmatter::parse_frontmatter(&combined)?;
+            let combined = frontmatter::checked_append(existing.unwrap_or_default(), &append)?;
             Ok((combined, expected))
         })
         .await?;
@@ -2155,16 +2168,9 @@ impl Vault {
         let content = content.to_owned();
         let (new_content, expected) = source_work(move || {
             let expected = source::source_revision(&existing);
-            let new_content = match frontmatter::extract_raw_frontmatter(&existing) {
-                Some((_, body_start)) => {
-                    let mut result = String::with_capacity(existing.len() + content.len());
-                    result.push_str(&existing[..body_start]);
-                    result.push_str(&content);
-                    result.push_str(&existing[body_start..]);
-                    result
-                }
-                None => format!("{content}{existing}"),
-            };
+            let mut new_content = existing;
+            let start = frontmatter::checked_body_start(&new_content, &content)?;
+            new_content.insert_str(start, &content);
             frontmatter::parse_frontmatter(&new_content)?;
             Ok((new_content, expected))
         })
@@ -3714,6 +3720,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uncertain_native_write_refreshes_the_changed_key_without_a_watcher() {
+        use crate::error::{MutationOutcome, StorageErrorKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = Path::new("note.md");
+        std::fs::write(directory.path().join(path), "originalword").unwrap();
+        let vault = Vault::open(&tantivy_config(directory.path()))
+            .await
+            .unwrap();
+        assert!(!vault.watch_enabled());
+        for (partial, valid) in [
+            ("partialword".as_bytes(), true),
+            (b"partialword \xf0".as_slice(), false),
+        ] {
+            let file = directory.path().join(path);
+            let error = vault
+                .run_mutation(move |_| async move {
+                    // Model an I/O failure after a prefix reached the destination.
+                    std::fs::write(file, partial).unwrap();
+                    Err::<(), _>(
+                        VaultError::storage(
+                            "write",
+                            "note.md",
+                            StorageErrorKind::Unavailable,
+                            "short write",
+                        )
+                        .with_mutation_outcome(MutationOutcome::Unknown),
+                    )
+                })
+                .await
+                .unwrap_err();
+            let VaultError::Storage {
+                message, outcome, ..
+            } = error
+            else {
+                panic!("missing storage outcome");
+            };
+            assert_eq!(outcome, MutationOutcome::Unknown);
+            assert!(message.contains("short write"));
+            assert_eq!(message.contains("Index refresh failed"), !valid);
+            assert_eq!(std::fs::read(directory.path().join(path)).unwrap(), partial);
+            assert_eq!(vault.read_index().get_note(path).is_some(), valid);
+            assert!(
+                vault
+                    .search_text("originalword", 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                vault.search_text("partialword", 0).await.unwrap().len(),
+                usize::from(valid)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn committed_projection_errors_preserve_the_underlying_failure_kind() {
         use crate::error::{MutationOutcome, StorageErrorKind};
 
@@ -4338,14 +4401,14 @@ mod tests {
         assert!(vault.catalog_ready());
         assert_eq!(vault.source_status().unwrap().catalog_phase, "reconciling");
         assert_eq!(vault.search_by_tag("cached").unwrap().len(), 1);
-        let error = VaultError::storage(
+        let mut error = VaultError::storage(
             "replace",
             "note.md",
             crate::error::StorageErrorKind::Unavailable,
             "publication acknowledgment was lost",
         )
         .with_mutation_outcome(crate::error::MutationOutcome::Unknown);
-        vault.reconcile_after_mutation_error(&error);
+        vault.reconcile_after_mutation_error(&mut error).await;
         assert!(vault.inner.reconcile_needed.load(Ordering::Acquire));
         #[cfg(has_embeddings)]
         assert!(vault.require_semantic_catalog().is_err());
@@ -4360,14 +4423,16 @@ mod tests {
         // Consuming a repair request does not make the previous projection valid.
         vault.inner.reconcile_needed.store(false, Ordering::Release);
         assert!(vault.require_catalog().is_err());
-        let identity_error = VaultError::storage(
+        let mut identity_error = VaultError::storage(
             "replace",
             "note.md",
             crate::error::StorageErrorKind::IdentityChanged,
             "reopen required",
         )
         .with_mutation_outcome(crate::error::MutationOutcome::Unknown);
-        vault.reconcile_after_mutation_error(&identity_error);
+        vault
+            .reconcile_after_mutation_error(&mut identity_error)
+            .await;
         assert!(!vault.inner.reconcile_needed.load(Ordering::Acquire));
         // The background owner has not been polled; dropping the vault cancels
         // initialization without launching a connection to the fixture hostname.
@@ -4746,6 +4811,53 @@ mod tests {
 
         let content = vault.read_note(Path::new("log.md")).await.unwrap();
         assert_eq!(content, "line one\nline two\n");
+    }
+
+    #[tokio::test]
+    async fn inserts_keep_a_terminal_frontmatter_delimiter_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let path = Path::new("log.md");
+        for newline in ["\n", "\r\n"] {
+            let note = format!("---{newline}status: ready{newline}---");
+            vault.write_note(path, &note).await.unwrap();
+            for text in ["entry\n", " \n"] {
+                for result in [
+                    vault.prepend_note(path, text).await,
+                    vault.append_note(path, text).await,
+                ] {
+                    assert!(matches!(result, Err(VaultError::InvalidSourceRange(_))));
+                }
+            }
+            vault.prepend_note(path, "").await.unwrap();
+            vault.append_note(path, "").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), note);
+
+            let text = format!("{newline}記録");
+            vault.prepend_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+            vault.write_note(path, &note).await.unwrap();
+            vault.append_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+        }
+
+        for note in [
+            "",
+            "---",
+            "body\n---",
+            "---\nx: 1\n---\n",
+            "---\nx: 1\n---\nbody\n---",
+        ] {
+            vault.write_note(path, note).await.unwrap();
+            vault.append_note(path, "raw").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), format!("{note}raw"));
+        }
     }
 
     #[tokio::test]

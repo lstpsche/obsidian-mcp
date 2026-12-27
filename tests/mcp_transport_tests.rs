@@ -725,6 +725,56 @@ async fn exchange_stdio(mut command: Command, messages: &[Value], pipelined: boo
 
 #[cfg(unix)]
 #[tokio::test]
+async fn file_size_limit_rejects_writes_before_the_destination_changes() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    let vault = temporary_vault();
+    let mut command = server_command(&vault);
+    let mut limit = getrlimit(Resource::Fsize);
+    limit.current = Some(4096);
+    // SAFETY: only setrlimit runs between fork and exec in the test child.
+    unsafe {
+        command.pre_exec(move || setrlimit(Resource::Fsize, limit).map_err(Into::into));
+    }
+
+    let fits = "é".repeat(2048);
+    let oversized = format!("{fits}x");
+    let call = |id, name, path, content| {
+        modern_stdio_request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": {"path": path, "content": content}}),
+        )
+    };
+    let requests = [
+        call(1, "note_write", "note.md", &oversized),
+        call(2, "note_create", "pending/group/large.md", &oversized),
+        call(3, "note_insert", "note.md", &fits),
+        call(4, "note_write", "exact.md", &fits),
+    ];
+    let responses = exchange_stdio(command, &requests, false).await;
+    for id in 1..=3 {
+        let response = stdio_response(&responses, id);
+        assert_eq!(
+            response["error"]["data"]["kind"], "resource_limit",
+            "{response}"
+        );
+        assert_eq!(response["error"]["data"]["outcome"], "not_dispatched");
+    }
+    assert!(stdio_response(&responses, 4).get("result").is_some());
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("note.md")).unwrap(),
+        NOTE
+    );
+    assert!(!vault.path().join("pending").exists());
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("exact.md")).unwrap(),
+        fits
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn wide_vaults_list_addressable_notes_with_bounded_directory_handles() {
     use rustix::process::{Resource, getrlimit, setrlimit};
     let vault = temporary_vault();

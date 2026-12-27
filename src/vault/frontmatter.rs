@@ -1,5 +1,8 @@
 //! YAML frontmatter parsing, serialization, and field-level manipulation.
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde_yaml::{Mapping, Value as YamlValue};
+
 use crate::error::{VaultError, VaultResult};
 
 /// Extract raw frontmatter string from markdown content.
@@ -39,6 +42,33 @@ pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
     }
 }
 
+/// Both insert positions meet the delimiter when a note ends at its closing
+/// `---` without a line break. Keep the same CR handling as the delimiter parser.
+pub(super) fn checked_body_start(content: &str, inserted: &str) -> VaultResult<usize> {
+    let Some((_, start)) = extract_raw_frontmatter(content) else {
+        return Ok(0);
+    };
+    if start == content.len() && !content.ends_with('\n') {
+        let next = inserted.trim_start_matches('\r');
+        if !next.is_empty() && !next.starts_with('\n') {
+            return Err(VaultError::InvalidSourceRange(
+                "Start inserted content with a line break to keep the closing frontmatter delimiter on its own line.".into(),
+            ));
+        }
+    }
+    Ok(start)
+}
+
+/// Validate the complete result before either a native append or a remote rewrite.
+pub(super) fn checked_append(mut content: String, suffix: &str) -> VaultResult<String> {
+    if !content.ends_with('\n') {
+        checked_body_start(&content, suffix)?;
+    }
+    content.push_str(suffix);
+    parse_frontmatter(&content)?;
+    Ok(content)
+}
+
 /// Get the body content (everything after frontmatter).
 pub fn get_body(content: &str) -> &str {
     match extract_raw_frontmatter(content) {
@@ -62,8 +92,7 @@ pub fn parse_frontmatter(content: &str) -> VaultResult<Option<serde_json::Value>
         return Ok(Some(serde_json::Value::Object(serde_json::Map::new())));
     }
 
-    let value: serde_json::Value = serde_yaml::from_str(yaml_str)
-        .map_err(|e| VaultError::Other(format!("Frontmatter YAML parse error: {e}")))?;
+    let value: serde_json::Value = serde_yaml::from_str(yaml_str).map_err(yaml_parse_error)?;
 
     match &value {
         serde_json::Value::Object(_) => Ok(Some(value)),
@@ -121,6 +150,68 @@ pub fn extract_aliases(frontmatter: &serde_json::Value) -> Vec<String> {
     extract_string_list(frontmatter, "aliases")
 }
 
+fn yaml_parse_error(error: serde_yaml::Error) -> VaultError {
+    VaultError::Other(format!("Frontmatter YAML parse error: {error}"))
+}
+
+pub(super) fn yaml_write_error(error: serde_yaml::Error) -> VaultError {
+    VaultError::Other(format!("Cannot serialize frontmatter: {error}"))
+}
+
+/// Read names as strings, just like the JSON view, but keep YAML values.
+/// A JSON round trip would turn nonfinite numbers into literal nulls.
+pub(super) fn editable_frontmatter(content: &str) -> serde_yaml::Result<Option<(Mapping, &str)>> {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Mapping;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a YAML mapping with unique property names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Mapping, A::Error> {
+            let mut fields = Mapping::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(key.as_str()) {
+                    return Err(de::Error::custom("duplicate frontmatter property name"));
+                }
+                fields.insert(YamlValue::String(key), map.next_value()?);
+            }
+            Ok(fields)
+        }
+    }
+
+    let Some((raw, body_start)) = extract_raw_frontmatter(content) else {
+        return Ok(None);
+    };
+    let fields = if raw.trim().is_empty() {
+        Mapping::new()
+    } else {
+        serde_yaml::Deserializer::from_str(raw).deserialize_map(Fields)?
+    };
+    Ok(Some((fields, &content[body_start..])))
+}
+
+// YAML serialization can collapse distinct nested names in the JSON view.
+// For example, an unquoted False becomes false beside an existing 'false'.
+fn has_string_keys(value: &YamlValue) -> bool {
+    match value {
+        YamlValue::Mapping(map) => map.iter().all(|(k, v)| k.is_string() && has_string_keys(v)),
+        YamlValue::Sequence(items) => items.iter().all(has_string_keys),
+        _ => true,
+    }
+}
+
+pub(super) fn render_edited_content(fields: &Mapping, body: &str) -> VaultResult<String> {
+    if !fields.values().all(has_string_keys) {
+        return Err(VaultError::Other(
+            "Quote non-string keys in nested YAML mappings before editing frontmatter".into(),
+        ));
+    }
+    let yaml = serde_yaml::to_string(fields).map_err(yaml_write_error)?;
+    Ok(format!("---\n{yaml}---\n{body}"))
+}
+
 /// Set a field in frontmatter. If frontmatter doesn't exist, creates it.
 /// Returns the modified full file content.
 pub fn set_frontmatter_field(
@@ -128,42 +219,35 @@ pub fn set_frontmatter_field(
     key: &str,
     value: serde_json::Value,
 ) -> VaultResult<String> {
-    let body = get_body(content);
-
-    let mut fm = parse_frontmatter(content)?
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-
-    fm.as_object_mut()
-        .ok_or_else(|| VaultError::Other("Frontmatter is not a YAML mapping".into()))?
-        .insert(key.to_string(), value);
-
-    Ok(rebuild_content(Some(&fm), body))
+    let (mut fields, body) = editable_frontmatter(content)
+        .map_err(yaml_parse_error)?
+        .unwrap_or_else(|| (Mapping::new(), content));
+    fields.insert(
+        YamlValue::String(key.to_owned()),
+        serde_yaml::to_value(value).map_err(yaml_write_error)?,
+    );
+    render_edited_content(&fields, body)
 }
 
 /// Remove a field from frontmatter. Returns the modified full file content.
 /// Returns content unchanged if field doesn't exist or no frontmatter.
 pub fn remove_frontmatter_field(content: &str, key: &str) -> VaultResult<String> {
-    let mut fm = match parse_frontmatter(content)? {
-        Some(fm) => fm,
-        None => return Ok(content.to_string()),
+    let Some((mut fields, body)) = editable_frontmatter(content).map_err(yaml_parse_error)? else {
+        return Ok(content.to_string());
     };
-
-    let map = fm
-        .as_object_mut()
-        .ok_or_else(|| VaultError::Other("Frontmatter is not a YAML mapping".into()))?;
-
-    if !map.contains_key(key) {
+    if fields.shift_remove(key).is_none() {
         return Ok(content.to_string());
     }
 
-    map.remove(key);
-
-    let body = get_body(content);
-
-    if map.is_empty() {
+    if fields.is_empty() {
+        // Removing the delimiters must not turn a leading Markdown fragment
+        // into a new set of properties.
+        if extract_raw_frontmatter(body).is_some() {
+            return Ok(format!("---\n---\n{body}"));
+        }
         Ok(body.to_string())
     } else {
-        Ok(rebuild_content(Some(&fm), body))
+        render_edited_content(&fields, body)
     }
 }
 
@@ -401,6 +485,41 @@ mod tests {
         assert_eq!(fm["title"], json!("New"));
     }
 
+    #[test]
+    fn edits_keep_nonfinite_yaml_numbers_despite_their_null_json_view() {
+        let content = "---\nstatus: old\nlimits: [.inf, -.inf, .NaN, null]\n---\nbody\r\n";
+        assert_eq!(
+            parse_frontmatter(content).unwrap().unwrap()["limits"],
+            json!([null, null, null, null])
+        );
+        for result in [
+            set_frontmatter_field(content, "status", json!("new")).unwrap(),
+            remove_frontmatter_field(content, "status").unwrap(),
+        ] {
+            let (raw, _) = extract_raw_frontmatter(&result).unwrap();
+            let yaml: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+            let limits = &yaml["limits"];
+            assert_eq!(limits[0].as_f64(), Some(f64::INFINITY));
+            assert_eq!(limits[1].as_f64(), Some(f64::NEG_INFINITY));
+            assert!(limits[2].as_f64().unwrap().is_nan());
+            assert!(limits[3].is_null());
+            assert_eq!(get_body(&result), "body\r\n");
+        }
+    }
+
+    #[test]
+    fn edits_reject_duplicate_properties_and_ambiguous_nested_keys() {
+        for fields in [
+            "owner: old\nowner: new",
+            "2026: year\n'2026': age",
+            "nested: [{False: Feb, 'false': June}]",
+        ] {
+            let content = format!("---\nstatus: old\n{fields}\n---\nbody");
+            assert!(set_frontmatter_field(&content, "status", json!("new")).is_err());
+            assert!(remove_frontmatter_field(&content, "status").is_err());
+        }
+    }
+
     // ── remove_frontmatter_field ─────────────────────────────────────
 
     #[test]
@@ -426,6 +545,15 @@ mod tests {
         let result = remove_frontmatter_field(content, "tags").unwrap();
         assert_eq!(result, "body");
         assert!(parse_frontmatter(&result).unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_the_last_field_does_not_promote_body_text_to_properties() {
+        let body = "---\r\nrole: example\r\n---\r\nUnrelated text\r\n";
+        let content = format!("---\r\nstatus: old\r\n---\r\n{body}");
+        let result = remove_frontmatter_field(&content, "status").unwrap();
+        assert_eq!(get_body(&result), body);
+        assert_eq!(parse_frontmatter(&result).unwrap(), Some(json!({})));
     }
 
     #[test]

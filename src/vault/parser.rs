@@ -44,6 +44,8 @@ static BLOCK_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub(crate) struct HeadingPos {
     pub(crate) level: u8,
+    /// True for headings nested in a list item or block quote.
+    pub(crate) in_container: bool,
     pub(crate) text: String,
     pub(crate) line: usize,
     pub(crate) offset: usize,
@@ -338,6 +340,7 @@ fn extract_structure(
     let mut block_depth = 0usize;
     let mut block_start = 0usize;
     let mut block_kind = "other";
+    let mut container_depth = 0usize;
     let mut in_heading = false;
     let mut current_level = 0u8;
     let mut current_text = String::new();
@@ -395,6 +398,8 @@ fn extract_structure(
             }
         }
         match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => container_depth -= 1,
             Event::Start(Tag::Heading { level, .. }) => {
                 in_heading = true;
                 current_level = heading_level_to_u8(level);
@@ -419,6 +424,7 @@ fn extract_structure(
                 }
                 headings.push(HeadingPos {
                     level: current_level,
+                    in_container: container_depth != 0,
                     text: current_text.clone(),
                     line: current_line,
                     offset: current_offset,
@@ -495,30 +501,19 @@ fn markdown_block_kind(tag: &Tag<'_>) -> &'static str {
     }
 }
 
-/// Extract top-level YAML frontmatter keys, delegating to
-/// [`frontmatter::extract_raw_frontmatter`] for the actual delimiter parsing.
+/// Use the editor's ordered property names. An invalid mapping leaves the
+/// other patch targets available.
 fn extract_frontmatter_keys(content: &str) -> Vec<String> {
-    let (yaml_str, _) = match frontmatter::extract_raw_frontmatter(content) {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-
-    if yaml_str.trim().is_empty() {
+    let Ok(Some((fields, _))) = frontmatter::editable_frontmatter(content) else {
         return Vec::new();
-    }
-
-    let value: serde_yaml::Value = match serde_yaml::from_str(yaml_str) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
     };
-
-    match value {
-        serde_yaml::Value::Mapping(map) => map
-            .keys()
-            .filter_map(|k| k.as_str().map(String::from))
-            .collect(),
-        _ => Vec::new(),
-    }
+    fields
+        .into_keys()
+        .filter_map(|key| match key {
+            serde_yaml::Value::String(name) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,6 +1253,11 @@ Some C content.
         let content = "\
 ---
 tags: [rust]
+2026: Jan
+True: x
+true: y
+null: z
+終: last
 date: 2026-03-19
 ---
 
@@ -1273,8 +1273,25 @@ More text ^ref2
 
         assert_eq!(map.headings, vec!["# Introduction", "## Details"]);
         assert_eq!(map.block_refs, vec!["ref1", "ref2"]);
-        assert!(map.frontmatter_fields.contains(&"tags".to_string()));
-        assert!(map.frontmatter_fields.contains(&"date".to_string()));
+        assert_eq!(
+            map.frontmatter_fields,
+            ["tags", "2026", "True", "true", "null", "終", "date"]
+        );
+    }
+
+    #[test]
+    fn document_map_keeps_body_targets_without_invalid_properties() {
+        for yaml in [
+            "alpha: 1\nalpha: 2",
+            "2026: Jan\n'2026': Feb\nkept: yes",
+            "name: [one, two",
+            "- list\n- items",
+        ] {
+            let map = build_document_map(&format!("---\n{yaml}\n---\n# Main\nText ^entry\n"));
+            assert!(map.frontmatter_fields.is_empty(), "{yaml}");
+            assert_eq!(map.headings, ["# Main"]);
+            assert_eq!(map.block_refs, ["entry"]);
+        }
     }
 
     #[test]

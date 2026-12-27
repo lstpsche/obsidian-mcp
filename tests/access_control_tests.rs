@@ -620,6 +620,36 @@ async fn mixed_tools_and_direct_calls_preserve_reader_authority() {
 }
 
 #[tokio::test]
+async fn editor_inserts_reject_a_joined_frontmatter_delimiter() {
+    let fixture = AccessFixture::new();
+    let path = "Shared/draft.md";
+    let header = "---\ntags: [work]\n---";
+    std::fs::write(fixture.vault.join(path), header).unwrap();
+    let server = Server::start_fixture(fixture, true).await;
+    for position in ["beginning", "end"] {
+        let response = server
+            .call(
+                "editor",
+                "note_insert",
+                json!({"path":path,"position":position,"content":"entry"}),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("line break")
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(server.fixture.vault.join(path)).unwrap(),
+        header
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn editors_share_permitted_mutations_and_cannot_cross_denials() {
     let server = Server::start().await;
     for client in ["editor", "assistant"] {

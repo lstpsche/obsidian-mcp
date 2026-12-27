@@ -472,7 +472,7 @@ impl ObsidianMcp {
         name = "note_patch",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Patch a specific section of a note by targeting a heading, block reference, or frontmatter field. Supports append, prepend, and replace operations. Heading targets use bare text such as \"Log\"; ATX marker-prefixed targets such as \"## Log\" are also accepted."
+        description = "Append, prepend or replace content at a unique heading, block ID or frontmatter field. Use heading text such as \"Log\", \"## Log\" or \"February::Log\". Headings inside quotes and lists cannot be patched."
     )]
     async fn note_patch(
         &self,
@@ -575,7 +575,7 @@ impl ObsidianMcp {
         name = "note_inspect",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         output_schema = schema_for_output::<metadata::NoteInspectOutput>(),
-        description = "Inspect a note. Views: \"metadata\" (default) returns tags, headings, outgoing links, block refs, backlinks count, frontmatter, and file stats. \"targets\" lists patchable headings with Markdown level markers, block refs, and frontmatter fields (use before note_patch)."
+        description = "Inspect a note. Views: \"metadata\" (default) returns tags, headings, outgoing links, block refs, backlinks count, frontmatter, and file stats. \"targets\" lists candidate headings with Markdown level markers, block refs, and frontmatter fields (use before note_patch)."
     )]
     async fn note_inspect(
         &self,

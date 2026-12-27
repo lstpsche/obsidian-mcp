@@ -5,16 +5,13 @@ use std::sync::LazyLock;
 
 use super::fs::VaultRoot;
 use super::path::{VaultPath, logical_join};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::format::{Parsed, StrftimeItems, parse};
+use chrono::{Local, NaiveDate, Weekday};
 use regex::Regex;
 use serde::Deserialize;
 
 use crate::error::{VaultError, VaultResult};
 use crate::models::{NotePeriod, PeriodicNoteConfig};
-
-/// Placeholder injected for the Moment.js `Q` (quarter) token,
-/// which has no chrono equivalent. Resolved by `format_date`.
-const QUARTER_PLACEHOLDER: &str = "\x01Q\x01";
 
 // ── Internal deserialization types ─────────────────────────────────────
 
@@ -126,12 +123,12 @@ const TOKEN_MAP: &[(&str, &str)] = &[
     ("E", "%u"),
     ("H", "%-H"),
     ("M", "%-m"),
-    ("Q", QUARTER_PLACEHOLDER),
+    ("Q", "%q"),
     ("S", ""),
     ("W", "%V"),
     ("X", "%s"),
     ("Z", "%:z"),
-    ("a", "%p"),
+    ("a", "%P"),
     ("d", "%w"),
     ("e", "%w"),
     ("h", "%-I"),
@@ -143,8 +140,6 @@ const TOKEN_MAP: &[(&str, &str)] = &[
 /// Convert a Moment.js date format string to a chrono format string.
 ///
 /// Handles `[literal]` escaping and longest-token-first replacement.
-/// The quarter token `Q` becomes [`QUARTER_PLACEHOLDER`], resolved later
-/// by [`format_date`].
 fn momentjs_to_chrono(moment_format: &str) -> String {
     let mut literals: Vec<String> = Vec::new();
     let mut preprocessed = String::with_capacity(moment_format.len());
@@ -205,23 +200,15 @@ fn momentjs_to_chrono(moment_format: &str) -> String {
 }
 
 /// Format a `NaiveDate` using a Moment.js format string.
-/// Converts to chrono internally and resolves the quarter placeholder.
 fn format_date(date: &NaiveDate, moment_format: &str) -> VaultResult<String> {
-    let chrono_fmt = momentjs_to_chrono(moment_format);
     let mut formatted = String::new();
-    std::fmt::write(&mut formatted, format_args!("{}", date.format(&chrono_fmt))).map_err(
-        |source| VaultError::InvalidDateFormat {
+    date.format(&momentjs_to_chrono(moment_format))
+        .write_to(&mut formatted)
+        .map_err(|source| VaultError::InvalidDateFormat {
             format: moment_format.into(),
             source,
-        },
-    )?;
-
-    if formatted.contains(QUARTER_PLACEHOLDER) {
-        let quarter = (date.month() - 1) / 3 + 1;
-        Ok(formatted.replace(QUARTER_PLACEHOLDER, &quarter.to_string()))
-    } else {
-        Ok(formatted)
-    }
+        })?;
+    Ok(formatted)
 }
 
 // ── Config reading ─────────────────────────────────────────────────────
@@ -381,7 +368,6 @@ pub(super) fn filter_recent_paths(
 ) -> VaultResult<Vec<PathBuf>> {
     let folder = VaultPath::parse(config.folder.as_deref().unwrap_or(""))?;
     let format = momentjs_to_chrono(&config.format);
-    let quarter = format.contains(QUARTER_PLACEHOLDER);
     let mut dated = Vec::new();
     for path in paths {
         let text = path
@@ -397,7 +383,7 @@ pub(super) fn filter_recent_paths(
         let Some(stem) = relative.strip_suffix(".md") else {
             continue;
         };
-        if let Some(date) = try_parse_date(stem, &format, quarter) {
+        if let Some(date) = try_parse_date(stem, &format) {
             dated.push((date, path))
         }
     }
@@ -451,7 +437,6 @@ pub(super) fn list_rooted(
         Err(error) => return Err(error),
     };
     let chrono_fmt = momentjs_to_chrono(&config.format);
-    let has_quarter = chrono_fmt.contains(QUARTER_PLACEHOLDER);
     let mut dated_paths = Vec::new();
     root.visit_entries(
         &directory,
@@ -467,7 +452,7 @@ pub(super) fn list_rooted(
                 let text = stem
                     .to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/");
-                if let Some(date) = try_parse_date(&text, &chrono_fmt, has_quarter) {
+                if let Some(date) = try_parse_date(&text, &chrono_fmt) {
                     dated_paths.push((date, folder.join(relative)));
                 }
             }
@@ -480,97 +465,58 @@ pub(super) fn list_rooted(
     Ok(dated_paths.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Try to parse a filename stem into a `NaiveDate`.
-///
-/// Attempts several strategies to handle daily (full date), weekly (ISO week),
-/// monthly (year-month), and yearly (year only) formats.
-fn try_parse_date(stem: &str, chrono_fmt: &str, has_quarter: bool) -> Option<NaiveDate> {
-    if has_quarter {
-        return try_parse_quarter_date(stem, chrono_fmt);
+/// Parse the full relative stem, including any date fields in parent folders.
+fn try_parse_date(stem: &str, chrono_fmt: &str) -> Option<NaiveDate> {
+    let mut parsed = Parsed::new();
+    parse(&mut parsed, stem, StrftimeItems::new(chrono_fmt)).ok()?;
+
+    // Preserve the existing 20xx interpretation of YY in quarter names.
+    let quarter = parsed.quarter();
+    if quarter.is_some() && parsed.year().is_none() && parsed.year_mod_100().is_some() {
+        parsed.set_year_div_100(20).ok()?;
     }
 
-    if let Ok(date) = NaiveDate::parse_from_str(stem, chrono_fmt) {
-        return Some(date);
-    }
-
-    // ISO week without day-of-week: append Monday
-    if chrono_fmt.contains("%G") || chrono_fmt.contains("%V") {
-        let with_dow = format!("{stem}-1");
-        let fmt_with_dow = format!("{chrono_fmt}-%u");
-        if let Ok(date) = NaiveDate::parse_from_str(&with_dow, &fmt_with_dow) {
-            return Some(date);
-        }
-    }
-
-    // Monthly: append day-01
+    // Resolve a complete calendar or ISO date before supplying calendar defaults.
+    // Chrono checks the quarter against whichever date is chosen.
+    let date = if let Ok(date) = parsed.to_naive_date() {
+        date
+    } else if parsed.isoyear().is_some() && parsed.isoweek().is_some() && parsed.weekday().is_none()
     {
-        let with_day = format!("{stem}-01");
-        let fmt_with_day = format!("{chrono_fmt}-%d");
-        if let Ok(date) = NaiveDate::parse_from_str(&with_day, &fmt_with_day) {
-            return Some(date);
+        // A week can span two calendar folders. Use the first day that
+        // agrees with all the fields in this path.
+        use Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+        [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+            .into_iter()
+            .find_map(|day| {
+                let mut week = parsed.clone();
+                week.set_weekday(day).ok()?;
+                week.to_naive_date().ok()
+            })?
+    } else {
+        // Partial quarter names can include a day. Month and year names sort
+        // by the first day of the period.
+        if quarter.is_none() || parsed.day().is_none() {
+            parsed.set_day(1).ok()?;
         }
-    }
-
-    // Yearly: append month-01 and day-01
-    {
-        let with_md = format!("{stem}-01-01");
-        let fmt_with_md = format!("{chrono_fmt}-%m-%d");
-        if let Ok(date) = NaiveDate::parse_from_str(&with_md, &fmt_with_md) {
-            return Some(date);
+        if parsed.month().is_none() {
+            let month = quarter.map_or(1, |q| 1 + (q - 1) * 3);
+            parsed.set_month(i64::from(month)).ok()?;
         }
+        parsed.to_naive_date().ok()?
+    };
+    if quarter.is_some() {
+        // Numeric parsing accepts short years. Keep the configured field widths.
+        let mut canonical = String::new();
+        date.format(chrono_fmt).write_to(&mut canonical).ok()?;
+        return (canonical == stem).then_some(date);
     }
-
-    None
-}
-
-/// Parse dates from filenames that contain the quarter token.
-/// Extracts year and quarter via regex, then reconstructs a `NaiveDate`
-/// using the first day of the quarter.
-fn try_parse_quarter_date(stem: &str, chrono_fmt: &str) -> Option<NaiveDate> {
-    let with_markers = chrono_fmt
-        .replace(QUARTER_PLACEHOLDER, "<<Q>>")
-        .replace("%Y", "<<Y4>>")
-        .replace("%y", "<<Y2>>");
-
-    let escaped = regex::escape(&with_markers)
-        .replace("<<Q>>", r"(\d)")
-        .replace("<<Y4>>", r"(\d{4})")
-        .replace("<<Y2>>", r"(\d{2})");
-
-    let re = Regex::new(&format!("^{escaped}$")).ok()?;
-    let caps = re.captures(stem)?;
-
-    let mut capture_info: Vec<(usize, char)> = Vec::new();
-    for (marker, kind) in [("<<Y4>>", '4'), ("<<Y2>>", '2'), ("<<Q>>", 'Q')] {
-        if let Some(pos) = with_markers.find(marker) {
-            capture_info.push((pos, kind));
-        }
-    }
-    capture_info.sort_by_key(|&(pos, _)| pos);
-
-    let mut year: Option<i32> = None;
-    let mut quarter: Option<u32> = None;
-
-    for (i, &(_, kind)) in capture_info.iter().enumerate() {
-        let val = caps.get(i + 1)?.as_str();
-        match kind {
-            '4' => year = val.parse().ok(),
-            '2' => year = val.parse::<i32>().ok().map(|y| 2000 + y),
-            'Q' => quarter = val.parse().ok(),
-            _ => {}
-        }
-    }
-
-    let y = year?;
-    let q = quarter.filter(|&q| (1..=4).contains(&q))?;
-    let month = (q - 1) * 3 + 1;
-    NaiveDate::from_ymd_opt(y, month, 1)
+    Some(date)
 }
 
 // ── Template expansion ─────────────────────────────────────────────────
 
 /// Read a template file and expand template variables:
-/// `{{date}}`, `{{date:FORMAT}}`, `{{title}}`, `{{time}}`.
+/// `{{date}}`, `{{date:FORMAT}}`, `{{title}}`, `{{time}}`, `{{time:FORMAT}}`.
 ///
 /// If `template_path` has no file extension, `.md` is appended automatically.
 pub fn expand_template(
@@ -597,28 +543,38 @@ pub(super) fn expand_rooted(
     expand_template_string(&content, date, title)
 }
 
-static DATE_FORMAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{date:([^}]+)\}\}").unwrap());
+static TEMPLATE_FORMAT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{(date|time):([^}]+)\}\}").expect("valid template format regex")
+});
 
 pub(super) fn expand_template_string(
     content: &str,
     date: &NaiveDate,
     title: &str,
 ) -> VaultResult<String> {
+    let now = Local::now();
     let mut result = String::with_capacity(content.len());
     let mut cursor = 0;
-    for captures in DATE_FORMAT_RE.captures_iter(content) {
+    for captures in TEMPLATE_FORMAT_RE.captures_iter(content) {
         let matched = captures
             .get(0)
             .expect("regex capture always has a full match");
         result.push_str(&content[cursor..matched.start()]);
-        result.push_str(&format_date(date, &captures[1])?);
+        if &captures[1] == "time" {
+            now.format(&momentjs_to_chrono(&captures[2]))
+                .write_to(&mut result)
+                .map_err(|error| {
+                    VaultError::Other(format!("time template formatting failed: {error}"))
+                })?;
+        } else {
+            result.push_str(&format_date(date, &captures[2])?);
+        }
         cursor = matched.end();
     }
     result.push_str(&content[cursor..]);
     let result = result.replace("{{title}}", title);
     let result = result.replace("{{date}}", &format_date(date, "YYYY-MM-DD")?);
-    Ok(result.replace("{{time}}", &Local::now().format("%H:%M").to_string()))
+    Ok(result.replace("{{time}}", &now.format("%H:%M").to_string()))
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -653,9 +609,7 @@ mod tests {
 
     #[test]
     fn momentjs_quarter_format() {
-        let result = momentjs_to_chrono("YYYY-[Q]Q");
-        assert!(result.starts_with("%Y-Q"));
-        assert!(result.contains(QUARTER_PLACEHOLDER));
+        assert_eq!(momentjs_to_chrono("YYYY-[Q]Q"), "%Y-Q%q");
     }
 
     #[test]
@@ -1163,6 +1117,91 @@ mod tests {
     }
 
     #[test]
+    fn quarter_lists_check_repeated_and_escaped_fields() {
+        for (format, first, second, mismatched) in [
+            (
+                "YYYY/YYYY-[Q]Q",
+                "Q/2025/2025-Q4.md",
+                "Q/2026/2026-Q1.md",
+                "Q/2025/2026-Q1.md",
+            ),
+            (
+                "YYYY-[Q]Q/YYYY",
+                "Q/2025-Q4/2025.md",
+                "Q/2026-Q1/2026.md",
+                "Q/2025-Q4/2026.md",
+            ),
+            (
+                "[100%] YYYY-[Q]Q",
+                "Q/100% 2025-Q4.md",
+                "Q/100% 2026-Q1.md",
+                "Q/100%% 2026-Q1.md",
+            ),
+            (
+                "YYYY/[Q]Q/YYYY-MM-DD",
+                "Q/2026/Q1/2026-03-01.md",
+                "Q/2026/Q1/2026-03-15.md",
+                "Q/2026/Q2/2026-03-15.md",
+            ),
+            (
+                "[Q]Q/GGGG-[W]WW-E",
+                "Q/Q2/2026-W15-5.md",
+                "Q/Q2/2026-W16-3.md",
+                "Q/Q1/2026-W15-5.md",
+            ),
+            (
+                "[Q]Q/GGGG-[W]WW",
+                "Q/Q4/2020-W53.md",
+                "Q/Q1/2020-W53.md",
+                "Q/Q2/2020-W53.md",
+            ),
+            (
+                "YYYY-MM/GGGG-[W]WW",
+                "Q/2020-12/2020-W53.md",
+                "Q/2021-01/2020-W53.md",
+                "Q/2021-02/2020-W53.md",
+            ),
+        ] {
+            let config = PeriodicNoteConfig {
+                format: format.into(),
+                folder: Some("Q".into()),
+                template: None,
+            };
+            let tmp = TempDir::new().unwrap();
+            let paths = [first, mismatched, second].map(PathBuf::from);
+            for path in &paths {
+                let file = tmp.path().join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "").unwrap();
+            }
+            let expected = [second, first].map(PathBuf::from);
+            assert_eq!(
+                list_recent_periodic_notes(tmp.path(), &config, 10).unwrap(),
+                expected
+            );
+            assert_eq!(
+                filter_recent_paths(&config, paths.into(), 10).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn short_quarter_years_sort_in_the_same_century() {
+        let config = PeriodicNoteConfig {
+            format: "YY-[Q]Q".into(),
+            folder: None,
+            template: None,
+        };
+        let paths = ["69-Q4.md", "70-Q1.md", "2026-Q1.md", "1-Q1.md"].map(PathBuf::from);
+        let expected = ["70-Q1.md", "69-Q4.md"].map(PathBuf::from);
+        assert_eq!(
+            filter_recent_paths(&config, paths.into(), 10).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn list_yearly() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("Yearly");
@@ -1352,6 +1391,27 @@ mod tests {
     }
 
     #[test]
+    fn template_custom_times_share_the_local_clock() {
+        let date = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let text = expand_template_string(
+            concat!(
+                "{{date}}|{{time}}|{{time:[100%] HH:mm:ss}}|{{time:YYYY-MM-DD}}",
+                "|{{time:hh:mm A}}|{{time:hh:mm a}}",
+            ),
+            &date,
+            "",
+        )
+        .unwrap();
+        let fields: Vec<_> = text.split('|').collect();
+        assert_eq!(fields[0], "2024-02-29");
+        let time = chrono::NaiveTime::parse_from_str(fields[2], "100%% %H:%M:%S").unwrap();
+        assert_eq!(fields[1], time.format("%H:%M").to_string());
+        assert!(NaiveDate::parse_from_str(fields[3], "%Y-%m-%d").is_ok());
+        assert_eq!(fields[4], time.format("%I:%M %p").to_string());
+        assert_eq!(fields[5], fields[4].to_ascii_lowercase());
+    }
+
+    #[test]
     fn template_combined_variables() {
         let d = NaiveDate::from_ymd_opt(2026, 3, 19).unwrap();
         let result = expand_template_string(
@@ -1387,17 +1447,31 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── try_parse_quarter_date ─────────────────────────────────────────
+    // ── try_parse_date ─────────────────────────────────────────────────
+
+    #[test]
+    fn iso_week_names_sort_by_monday_across_year_boundaries() {
+        let format = momentjs_to_chrono("GGGG-[W]WW");
+        assert_eq!(
+            try_parse_date("2020-W53", &format),
+            NaiveDate::from_ymd_opt(2020, 12, 28)
+        );
+        assert_eq!(
+            try_parse_date("2021-W01", &format),
+            NaiveDate::from_ymd_opt(2021, 1, 4)
+        );
+        assert!(try_parse_date("2021-W53", &format).is_none());
+    }
 
     #[test]
     fn parse_quarter_date_standard() {
         let chrono_fmt = momentjs_to_chrono("YYYY-[Q]Q");
         assert_eq!(
-            try_parse_quarter_date("2026-Q1", &chrono_fmt),
+            try_parse_date("2026-Q1", &chrono_fmt),
             NaiveDate::from_ymd_opt(2026, 1, 1)
         );
         assert_eq!(
-            try_parse_quarter_date("2025-Q4", &chrono_fmt),
+            try_parse_date("2025-Q4", &chrono_fmt),
             NaiveDate::from_ymd_opt(2025, 10, 1)
         );
     }
@@ -1405,9 +1479,9 @@ mod tests {
     #[test]
     fn parse_quarter_date_invalid() {
         let chrono_fmt = momentjs_to_chrono("YYYY-[Q]Q");
-        assert!(try_parse_quarter_date("2026-Q5", &chrono_fmt).is_none());
-        assert!(try_parse_quarter_date("2026-Q0", &chrono_fmt).is_none());
-        assert!(try_parse_quarter_date("not-a-date", &chrono_fmt).is_none());
+        assert!(try_parse_date("2026-Q5", &chrono_fmt).is_none());
+        assert!(try_parse_date("2026-Q0", &chrono_fmt).is_none());
+        assert!(try_parse_date("not-a-date", &chrono_fmt).is_none());
     }
 
     #[test]

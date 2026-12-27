@@ -158,7 +158,7 @@ pub struct VaultStats {
     pub excluded_notes: usize,
 }
 
-/// Available PATCH targets in a note.
+/// Candidate patch targets in a note. Names may repeat.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DocumentMap {
     /// e.g. `["# Heading 1", "## Sub"]`
