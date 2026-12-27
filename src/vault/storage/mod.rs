@@ -163,9 +163,11 @@ pub struct SourceStatus {
     pub availability: String,
     pub catalog_phase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<chrono::DateTime<chrono::Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub last_scan: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_verification: Option<chrono::DateTime<chrono::Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub last_verification: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

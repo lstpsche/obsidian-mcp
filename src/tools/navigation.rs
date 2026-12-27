@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rmcp::model::{CallToolResult, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,9 +38,11 @@ pub(super) struct VaultListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    created: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    created: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    modified: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    modified: Option<Timestamp>,
 }
 
 #[derive(Serialize, JsonSchema)]

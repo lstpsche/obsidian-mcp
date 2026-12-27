@@ -138,8 +138,10 @@ fn file_times(
 ) -> FileStat {
     FileStat {
         size,
-        created: created.ok().map(chrono::DateTime::<chrono::Utc>::from),
-        modified: modified.ok().map(chrono::DateTime::<chrono::Utc>::from),
+        created: created.ok().and_then(|t| jiff::Timestamp::try_from(t).ok()),
+        modified: modified
+            .ok()
+            .and_then(|t| jiff::Timestamp::try_from(t).ok()),
     }
 }
 

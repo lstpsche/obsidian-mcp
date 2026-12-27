@@ -294,7 +294,7 @@ impl CacheCleanup {
             // and fixed-leaf unlink, never directory enumeration or later names.
             self.store.with_snapshot(|snapshot| {
                 if observed_policy != snapshot.content_hash {
-                    let now = chrono::Utc::now().timestamp();
+                    let now = jiff::Timestamp::now().as_second();
                     eligible = snapshot
                         .policy
                         .clients

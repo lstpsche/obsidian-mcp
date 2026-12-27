@@ -195,10 +195,27 @@ impl Arguments {
         let Some(value) = self.text("expires-at")? else {
             return Ok(None);
         };
-        let expiry = chrono::DateTime::parse_from_rfc3339(value)
-            .map_err(|_| "--expires-at must be an RFC 3339 date, such as 2027-01-01T00:00:00Z")?
-            .timestamp();
-        if expiry <= chrono::Utc::now().timestamp() {
+        // Jiff also accepts abbreviated times, short offsets and zone annotations.
+        // Credentials require RFC 3339 and store only whole seconds.
+        const INVALID: &str = "--expires-at must be an RFC 3339 date, such as 2027-01-01T00:00:00Z";
+        let parts = regex::Regex::new(
+            r"\A([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?([Zz]|[+−-][0-9]{2}:[0-9]{2})\z",
+        )
+        .map_err(|error| error.to_string())?
+        .captures(value)
+        .ok_or(INVALID)?;
+        // A four-digit local year can extend past Jiff's Timestamp range
+        // after applying the UTC offset. Keep the whole civil range here.
+        let value = format!("{}{}", &parts[1], parts[2].replace('−', "-"));
+        let parsed = jiff::fmt::temporal::Pieces::parse(&value).map_err(|_| INVALID)?;
+        let offset = parsed.to_numeric_offset().ok_or(INVALID)?.seconds();
+        if offset.abs() >= 86_400 {
+            return Err(INVALID.into());
+        }
+        let local = jiff::civil::DateTime::from_parts(parsed.date(), parsed.time().ok_or(INVALID)?);
+        let epoch = jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0);
+        let expiry = local.duration_since(epoch).as_secs() - i64::from(offset);
+        if expiry <= jiff::Timestamp::now().as_second() {
             return Err("--expires-at must be in the future".into());
         }
         Ok(Some(expiry))
@@ -1748,7 +1765,7 @@ fn credential_status(credential: &Credential) -> &'static str {
         "revoked"
     } else if credential
         .expires_at
-        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp())
+        .is_some_and(|expiry| expiry <= jiff::Timestamp::now().as_second())
     {
         "expired"
     } else {
@@ -1807,7 +1824,7 @@ fn new_id(prefix: &str) -> Result<String, String> {
 }
 
 fn default_token_path(profile: &Path, name: &str) -> PathBuf {
-    let suffix = chrono::Utc::now().timestamp_micros();
+    let suffix = jiff::Timestamp::now().as_microsecond();
     profile
         .parent()
         .unwrap_or(Path::new("/"))

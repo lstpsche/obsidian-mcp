@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VaultError, VaultResult};
@@ -145,7 +144,7 @@ pub fn save_atomic(path: &Path, manifest: &RuntimeManifest) -> VaultResult<()> {
 }
 
 pub fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 #[cfg(test)]

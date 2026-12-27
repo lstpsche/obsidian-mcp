@@ -1,6 +1,6 @@
 //! Periodic note tool — unified handler for daily, weekly, monthly, quarterly, yearly notes.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rmcp::model::{CallToolResult, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::models::NotePeriod;
 use crate::vault::Vault;
 
-fn parse_date(date_str: &str) -> Result<NaiveDate, rmcp::ErrorData> {
-    NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| {
+fn parse_date(date_str: &str) -> Result<Date, rmcp::ErrorData> {
+    Date::strptime("%Y-%m-%d", date_str).map_err(|_| {
         rmcp::ErrorData::new(
             ErrorCode::INVALID_PARAMS,
             format!("Invalid date '{date_str}'; expected YYYY-MM-DD"),
@@ -160,6 +160,20 @@ mod tests {
             r#"{"format":"YYYY-MM-DD","folder":"Daily"}"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn periodic_dates_require_a_complete_valid_calendar_day() {
+        assert_eq!(
+            parse_date("2024-02-29").unwrap(),
+            jiff::civil::date(2024, 2, 29)
+        );
+        for invalid in ["2023-02-29", "2024-04-31", "2024-01", "2024-01-01T10:00:00"] {
+            assert_eq!(
+                parse_date(invalid).unwrap_err().code,
+                ErrorCode::INVALID_PARAMS
+            );
+        }
     }
 
     #[tokio::test]

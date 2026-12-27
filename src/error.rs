@@ -123,10 +123,7 @@ pub enum VaultError {
     },
 
     #[error("Invalid date format '{format}' for a date without a time: {source}")]
-    InvalidDateFormat {
-        format: String,
-        source: std::fmt::Error,
-    },
+    InvalidDateFormat { format: String, source: jiff::Error },
 
     #[error("Watcher error: {0}")]
     Watcher(String),

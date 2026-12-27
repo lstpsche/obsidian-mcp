@@ -126,7 +126,7 @@ In nested mappings, quote keys that YAML would treat as numbers, Booleans or nul
 
 `wikilinks` resolves targets against the indexed Markdown notes visible to the caller. A `broken` result means the target did not resolve to one such note. An ambiguous name, a skipped note or an existing attachment can all appear here. For example, check `![[Diagram.canvas]]` with `vault_list` and `{"glob":"*.canvas","recursive":true}` before suggesting a repair. A resolved note can still lack the linked heading or block.
 
-`periodic` reads Obsidian's daily-notes and Periodic Notes plugin configuration, including date formats, folders and templates.
+`periodic` reads Obsidian's daily-notes and Periodic Notes plugin configuration, including date formats, folders and templates. Pass `date` as `YYYY-MM-DD`, for example `2026-04-03`.
 
 Use `YYYY/[Q]Q/YYYY-MM-DD` to group daily notes by year and quarter. With the folder `Journal`, `2026-04-03` goes to `Journal/2026/Q2/2026-04-03.md`. The list uses the dates in the configured paths and returns the newest first.
 
@@ -174,6 +174,8 @@ Tools advertise read-only, destructive, idempotent and open-world annotations. M
 
 ## Behavior details
 
+- File and scan timestamps use RFC 3339 in UTC. Fractional seconds can omit trailing zeros. Compare the parsed instants if the representation matters.
+- Periodic listings skip paths that do not match the calendar format. Use four digits for `YYYY`. Expanded years such as `+002026`, offsets such as `+26:00` and out-of-range Unix timestamps can drop out of the list after upgrading. You can still read these files by path.
 - Cooperating servers use native writer locks for existing local notes. On Unix, updating these notes requires a filesystem that supports advisory locks. A busy file returns `storage_error` with `kind: "conflict"` and `outcome: "not_dispatched"`. A note that changed during an edit can return `source_changed`. Read it again before editing. Concurrent creation, moves, deletion, external editors and sync tools can still interfere. A later `note_write` can replace the whole note.
 - Local edits write to the opened file in place. Unix file size limits are checked before creation or truncation. Other I/O failures can leave a partial note. When `error.data.outcome` is `unknown`, inspect the destination before retrying. When it is `committed`, the change reached the filesystem but the index update failed. Do not repeat the edit.
 - Listings and indexes expose paths that MCP clients can address. On Unix, discovery skips a filename containing a literal backslash and logs its path. A real note at the corresponding directory path keeps its own identity.

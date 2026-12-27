@@ -825,7 +825,7 @@ fn lock_name(name: &std::ffi::OsStr) -> OsString {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 fn credential_live(credential: &Credential) -> bool {
     !credential.revoked && credential.expires_at.is_none_or(|expiry| expiry > now())

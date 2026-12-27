@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -97,8 +97,10 @@ pub struct NoteMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FileStat {
     pub size: u64,
-    pub created: Option<DateTime<Utc>>,
-    pub modified: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub created: Option<Timestamp>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub modified: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

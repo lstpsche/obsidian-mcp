@@ -376,6 +376,55 @@ fn dry_run_and_revision_conflict_do_not_publish_permissions_or_tokens() {
 }
 
 #[test]
+fn credential_expiration_requires_rfc3339_and_stores_utc_seconds() {
+    let fixture = Fixture::new();
+    fixture.initialize();
+    fixture.add("reader", false);
+    let preview = |expiry: &str| {
+        fixture
+            .command()
+            .args([
+                "token",
+                "create",
+                "reader",
+                "--dry-run",
+                "--json",
+                "--expires-at",
+                expiry,
+            ])
+            .output()
+            .unwrap()
+    };
+    for expiry in [
+        "2100-01-01T00:00:00Z",
+        "2100-01-01t00:00:00.1234567891z",
+        "2099-12-31 23:00:00-01:00",
+        "2099-12-31T23:00:00−01:00",
+    ] {
+        assert_eq!(success(preview(expiry))["expires_at"], 4_102_444_800_i64);
+    }
+    assert_eq!(
+        success(preview("9999-12-31T23:59:59Z"))["expires_at"],
+        253_402_300_799_i64
+    );
+    for invalid in [
+        "2100-02-29T00:00:00Z",
+        "2100-01-01T00:00Z",
+        "2100-01-01T00:00:00",
+        "2100-01-01T00:00:00+01",
+        "2100-01-01T00:00:00+24:00",
+        "2100-01-01T00:00:00Z[UTC]",
+    ] {
+        let output = preview(invalid);
+        assert!(!output.status.success(), "{invalid}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("RFC 3339"));
+    }
+    let past = preview("2000-01-01T00:00:00Z");
+    assert!(!past.status.success());
+    assert!(String::from_utf8_lossy(&past.stderr).contains("in the future"));
+}
+
+#[test]
 fn credentials_overlap_until_exact_revocation_without_secret_output() {
     let fixture = Fixture::new();
     fixture.initialize();
