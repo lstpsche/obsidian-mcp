@@ -1051,6 +1051,14 @@ mod tests {
                 ..Default::default()
             },
             SearchTextParams {
+                query: "body:*".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private OR path:(* OR job)^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
                 query: "private OR (*^2)".into(),
                 fuzzy: Some(true),
                 ..Default::default()

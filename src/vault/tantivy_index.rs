@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use tantivy::collector::sort_key::{NaturalComparator, SortBySimilarityScore};
 use tantivy::collector::{SortKeyComputer, TopNComputer};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, EnableScoring, Occur, Query,
-    QueryParser, QueryParserError, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query, QueryParser,
+    QueryParserError, Scorer, TermQuery, TermSetQuery, Weight,
 };
 use tantivy::query_grammar::{self, UserInputAst};
 use tantivy::schema::{
@@ -18,8 +18,8 @@ use tantivy::schema::{
     TextFieldIndexing, TextOptions,
 };
 use tantivy::{
-    Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, SegmentReader, TantivyDocument, Term,
-    doc,
+    DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher, SegmentReader,
+    TantivyDocument, Term, doc,
 };
 
 use super::frontmatter;
@@ -32,21 +32,19 @@ pub const HEADINGS_BOOST: f32 = 3.0;
 pub const TAGS_BOOST: f32 = 4.0;
 pub const FRONTMATTER_BOOST: f32 = 2.0;
 
-// In Tantivy 0.26 a misplaced word-initial '*' can become a fieldless
-// existence check and panic. Probe with the strict grammar.
+// Reject malformed wildcards before Tantivy can turn a fieldless
+// existence check into a match-all clause. Probe with the strict grammar.
 // The lenient parser interprets paths like /ready* as incomplete regexes.
 fn invalid_wildcard(input: &str) -> bool {
     use query_grammar::{Delimiter, UserInputLeaf};
 
-    fn invalid_term(ast: &UserInputAst) -> bool {
+    fn any_leaf(ast: &UserInputAst, test: fn(&UserInputLeaf) -> bool) -> bool {
         match ast {
-            UserInputAst::Clause(children) => children.iter().any(|(_, child)| invalid_term(child)),
-            UserInputAst::Boost(child, _) => invalid_term(child),
-            UserInputAst::Leaf(inner) => matches!(
-                inner.as_ref(),
-                UserInputLeaf::Literal(lit)
-                    if lit.delimiter == Delimiter::None && lit.phrase.starts_with("*?")
-            ),
+            UserInputAst::Clause(children) => {
+                children.iter().any(|(_, child)| any_leaf(child, test))
+            }
+            UserInputAst::Boost(child, _) => any_leaf(child, test),
+            UserInputAst::Leaf(inner) => test(inner),
         }
     }
 
@@ -76,17 +74,78 @@ fn invalid_wildcard(input: &str) -> bool {
     if probe.is_empty() {
         return false;
     }
+    // Field existence queries need a fast field. Keep them unsupported for
+    // all fields, including path, which is fast only for internal sorting.
+    if input.contains(':')
+        && let Ok(ast) = query_grammar::parse_query(input)
+        && any_leaf(&ast, |leaf| matches!(leaf, UserInputLeaf::Exists { .. }))
+    {
+        return true;
+    }
     probe.push_str(&input[start..]);
     match query_grammar::parse_query(&probe) {
-        Ok(ast) => invalid_term(&ast),
+        Ok(ast) => any_leaf(&ast, |leaf| {
+            matches!(
+                leaf,
+                UserInputLeaf::Literal(lit)
+                    if lit.delimiter == Delimiter::None && lit.phrase.starts_with("*?")
+            )
+        }),
         Err(_) => true,
     }
 }
 
-// Tantivy 0.26 asks exclusion scorers about candidates before their first
-// matching document. PhraseScorer assumes a forward seek even in that case.
-// Excluded scores never contribute to ranking. ConstScoreQuery uses the
-// checked DocSet seek and leaves all positive scores intact.
+// Tantivy can check an exclusion before its first matching document.
+// The 0.27 constant-score wrapper forwards seek_danger to the phrase scorer,
+// which requires forward seeks. Use DocSet's default seek_danger instead:
+// it checks the current document before seeking and never moves backwards.
+#[derive(Clone, Debug)]
+struct Exclusion<T>(T);
+
+impl Query for Exclusion<Arc<dyn Query>> {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(Exclusion(self.0.weight(scoring)?)))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.0.query_terms(visitor);
+    }
+}
+
+impl Weight for Exclusion<Box<dyn Weight>> {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(Box::new(Exclusion(self.0.scorer(reader, boost)?)))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        self.0.explain(reader, doc)
+    }
+}
+
+impl DocSet for Exclusion<Box<dyn Scorer>> {
+    fn advance(&mut self) -> DocId {
+        self.0.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.0.seek(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.0.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.0.size_hint()
+    }
+}
+
+impl Scorer for Exclusion<Box<dyn Scorer>> {
+    fn score(&mut self) -> Score {
+        self.0.score()
+    }
+}
+
 fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dyn Query>> {
     fn uses_positions(query: &dyn Query) -> bool {
         let mut positions = false;
@@ -142,7 +201,7 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
                     };
                     if op == Occur::MustNot && uses_positions(child.as_ref()) {
                         *guarded = true;
-                        child = Box::new(ConstScoreQuery::new(child, 0.0));
+                        child = Box::new(Exclusion(Arc::from(child)));
                     }
                     children.push((op, child));
                 }
@@ -201,6 +260,9 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
 }
 
 /// Pre-built Tantivy schema with cached field handles for fast document construction.
+///
+/// Rust callers that use these fields or convert Tantivy errors directly
+/// must use the same Tantivy minor version as this crate (0.27).
 pub struct TantivySchema {
     pub schema: Schema,
     /// Exact vault-relative path, used as the document key and to break score ties.
@@ -554,16 +616,19 @@ impl TantivyIndex {
             // Decode only the winning paths, in order, so a shared dictionary
             // block is decompressed just once. Merge on full spellings.
             winners.sort_unstable_by_key(|((_, Reverse(ord)), _)| *ord);
-            let ords = winners.iter().filter_map(|((_, Reverse(ord)), _)| *ord);
+            let ords: Vec<_> = winners
+                .iter()
+                .filter_map(|((_, Reverse(ord)), _)| *ord)
+                .collect();
             let mut spellings = Vec::with_capacity(winners.len());
-            let complete = paths.dictionary().sorted_ords_to_term_cb(ords, |bytes| {
-                spellings.push(String::from_utf8(bytes.to_vec()).map_err(std::io::Error::other)?);
-                Ok(())
+            let complete = paths.dictionary().sorted_ords_to_term_cb(&ords, |bytes| {
+                spellings.push(bytes.to_vec());
             })?;
             if !complete || spellings.len() != winners.len() {
                 return Err(VaultError::Other("Tantivy hit is missing its path".into()));
             }
-            for (((score, _), _), path) in winners.into_iter().zip(spellings) {
+            for (((score, _), _), bytes) in winners.into_iter().zip(spellings) {
+                let path = String::from_utf8(bytes).map_err(std::io::Error::other)?;
                 results.push((score, Reverse(path)), ());
             }
         }

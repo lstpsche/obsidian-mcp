@@ -57,6 +57,7 @@ Inspection includes headings inside lists, block quotes and callouts. Patching o
 For a question such as “Why doesn't my cache expire?”, try `{"query":"cache expire","context_length":0,"max_results":5}` and read the best matches. Indexed search interprets punctuation such as apostrophes, parentheses and colons as part of the query syntax. For an exact string, escape regex characters and use `search_regex`.
 
 `search_text` uses an in-memory [Tantivy](https://github.com/quickwit-oss/tantivy) index, built at startup and kept current as files change.
+Tantivy 0.27 changes how English words are stemmed. For example, a search for `organizational` can now also find `organization` and `organize`.
 
 - **Stemming:** "deploy" matches "deployment", "deployed" and "deploying".
 - **Field boosts:** title 5x, tags 4x, headings 3x, frontmatter 2x, body 1x.
