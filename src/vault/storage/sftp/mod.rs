@@ -3513,6 +3513,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_write_hides_remote_revisions_on_a_publication_conflict() {
+        use crate::tools::notes::{NoteWriteParams, note_write};
+        use crate::vault::{Vault, storage::Storage};
+
+        let config = crate::test_helpers::test_config(Path::new("sftp://fixture/vault"));
+        let vault = Vault::open(&config).await.unwrap();
+        vault
+            .background
+            .worker
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .abort();
+        let (storage, files, server) = fake_storage(Fault::Conflict).await;
+        assert!(
+            vault
+                .inner
+                .source
+                .set(Storage::Sftp(Arc::new(storage)))
+                .is_ok()
+        );
+
+        let error = note_write(
+            &vault,
+            NoteWriteParams {
+                path: "note.md".into(),
+                content: "replacement".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"code":"source_changed"}))
+        );
+        let files = files.lock().unwrap();
+        assert_eq!(files.target, b"external edit");
+        assert_eq!(files.renames, 0);
+        assert!(files.temporary.is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn limited_search_does_not_open_a_large_surplus_remote_note() {
+        use crate::vault::{Vault, search_utils::SnippetBudget, storage::Storage};
+
+        let directory = tempfile::tempdir().unwrap();
+        let large = "cafe\u{301}.md";
+        std::fs::write(directory.path().join("note.md"), "old").unwrap();
+        std::fs::write(
+            directory.path().join(large),
+            "x".repeat(CHUNK_BYTES as usize + 1),
+        )
+        .unwrap();
+        let config = crate::test_helpers::test_config(directory.path());
+        let vault = Vault::open(&config).await.unwrap();
+        let (storage, files, server) = fake_storage(Fault::UnicodeDestination).await;
+        let source = Storage::Sftp(Arc::new(storage));
+        let hits = vault
+            .search_source_matches(
+                &source,
+                vec!["note.md".into(), large.into()],
+                regex::Regex::new("old").unwrap(),
+                SnippetBudget::bounded(10, None),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, Path::new("note.md"));
+        assert_eq!(files.lock().unwrap().read_paths, ["/vault/note.md"]);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn failed_publication_preserves_destination_and_cleanup_ownership() {
         for fault in [
             Fault::NoPosix,

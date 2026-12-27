@@ -433,7 +433,8 @@ pub async fn note_create(vault: &Vault, params: NoteCreateParams) -> Result<Stri
 pub async fn note_write(vault: &Vault, params: NoteWriteParams) -> Result<String, ErrorData> {
     vault
         .write_note(Path::new(&params.path), &params.content)
-        .await?;
+        .await
+        .map_err(super::edit_error)?;
     Ok(format!("Written to: {}", params.path))
 }
 

@@ -4212,7 +4212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_regex_scans_skip_vanished_candidates_without_watching() {
+    async fn ordinary_search_skips_missing_or_nonregular_candidates() {
         for ranked in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             std::fs::write(directory.path().join("a.md"), "needle vanished").unwrap();
@@ -4224,30 +4224,40 @@ mod tests {
             assert!(!vault.is_scoped());
             std::fs::remove_file(directory.path().join("a.md")).unwrap();
 
-            for hits in [
-                vault.search_regex("needle", 40).await.unwrap(),
-                vault
-                    .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
-                    .await
-                    .unwrap(),
-            ] {
+            let assert_skipped = async || {
+                for hits in [
+                    vault.search_regex("needle", 40).await.unwrap(),
+                    vault
+                        .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
+                        .await
+                        .unwrap(),
+                ] {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                if ranked {
+                    let hits = vault.search_text("vanished", 40).await.unwrap();
+                    assert_eq!(hits[0].path, Path::new("a.md"));
+                    assert!(hits[0].score.is_some());
+                    assert!(hits[0].matches.is_empty());
+                } else {
+                    let hits = vault.search_text("needle", 40).await.unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                let index = vault.read_index();
+                assert!(index.get_note(Path::new("a.md")).is_some());
+                let hits = index.search_text(directory.path(), "needle", 40).unwrap();
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].path, Path::new("z.md"));
+            };
+            assert_skipped().await;
+            #[cfg(unix)]
+            {
+                let _socket =
+                    std::os::unix::net::UnixListener::bind(directory.path().join("a.md")).unwrap();
+                assert_skipped().await;
             }
-            if ranked {
-                let hits = vault.search_text("vanished", 40).await.unwrap();
-                assert_eq!(hits[0].path, Path::new("a.md"));
-                assert!(hits[0].matches.is_empty());
-            } else {
-                let hits = vault.search_text("needle", 40).await.unwrap();
-                assert_eq!(hits.len(), 1);
-                assert_eq!(hits[0].path, Path::new("z.md"));
-            }
-            let index = vault.read_index();
-            assert!(index.get_note(Path::new("a.md")).is_some());
-            let hits = index.search_text(directory.path(), "needle", 40).unwrap();
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].path, Path::new("z.md"));
         }
     }
 

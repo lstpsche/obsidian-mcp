@@ -472,7 +472,7 @@ pub(super) fn open_regular(
     }
     let file = parent
         .open_with(name, &options)
-        .map_err(|e| open_error(parent, name, relative, e))?
+        .map_err(|e| open_error(parent, name, relative, e, true))?
         .into_std();
     let metadata = file.metadata()?;
     if !metadata.is_file() || std_is_reparse(&metadata) {
@@ -513,7 +513,7 @@ fn std_is_reparse(_metadata: &std::fs::Metadata) -> bool {
 fn open_child_dir(parent: &Dir, name: &OsStr, relative: &Path) -> VaultResult<Dir> {
     let dir = parent
         .open_dir_nofollow(name)
-        .map_err(|e| open_error(parent, name, relative, e))?;
+        .map_err(|e| open_error(parent, name, relative, e, false))?;
     #[cfg(windows)]
     if is_link(&dir.dir_metadata()?) {
         return Err(VaultError::InvalidPath(format!(
@@ -524,18 +524,29 @@ fn open_child_dir(parent: &Dir, name: &OsStr, relative: &Path) -> VaultResult<Di
     Ok(dir)
 }
 
-fn open_error(parent: &Dir, name: &OsStr, path: &Path, error: io::Error) -> VaultError {
+fn open_error(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    error: io::Error,
+    require_file: bool,
+) -> VaultError {
     #[cfg(unix)]
     let loop_error = error.raw_os_error() == Some(libc::ELOOP);
     #[cfg(not(unix))]
     let loop_error = false;
-    if loop_error
-        || parent
-            .symlink_metadata(name)
-            .is_ok_and(|meta| is_link(&meta))
-    {
+    let metadata = parent.symlink_metadata(name);
+    if loop_error || metadata.as_ref().is_ok_and(is_link) {
         return VaultError::InvalidPath(format!(
             "unexpected symlink in physical path: {}",
+            path.display()
+        ));
+    }
+    // Some entries (e.g. Unix sockets) cannot be opened for a handle check.
+    // Keep the original I/O error unless the type mismatch is confirmed.
+    if require_file && metadata.is_ok_and(|meta| !meta.is_file()) {
+        return VaultError::InvalidPath(format!(
+            "expected a regular vault file: {}",
             path.display()
         ));
     }

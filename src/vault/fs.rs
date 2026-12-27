@@ -113,7 +113,7 @@ pub(super) fn is_missing_entry(error: &VaultError) -> bool {
 }
 
 /// Only for no-follow opens or stats of a previously validated native name.
-/// An invalid physical path means a component became a symlink or reparse point;
+/// An invalid physical path means a component changed type or became a link;
 /// restricted roots conceal that native failure as a hidden denial. Do not use
 /// this classifier for errors from client policy or credential checks.
 pub(super) fn skip_changed_entry(error: &VaultError) -> bool {
