@@ -827,9 +827,9 @@ impl ServerHandler for ObsidianMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         let client = self.request_client(&context)?;
-        let router = match &client {
-            Some(client) => self.authorized_router(client, &context).await?,
-            None => self.tool_router.clone(),
+        let tools = match &client {
+            Some(client) => self.authorized_router(client, &context).await?.list_all(),
+            None => self.tool_router.list_all(),
         };
         let modern = context
             .protocol_version()
@@ -845,11 +845,11 @@ impl ServerHandler for ObsidianMcp {
         };
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: router.list_all(),
+            tools,
             meta: None,
             next_cursor: None,
             ttl_ms: modern.then_some(0),
-            cache_scope: modern.then_some(if client.is_some() || self.vault.is_scoped() {
+            cache_scope: modern.then_some(if self.vault.is_scoped() {
                 rmcp::model::CacheScope::Private
             } else {
                 rmcp::model::CacheScope::Public

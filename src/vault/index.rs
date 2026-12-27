@@ -20,30 +20,60 @@ use super::path::{logical_file_name, logical_file_stem, logical_separators};
 /// A directory stays present until its last tracked descendant is removed.
 #[derive(Default)]
 pub(super) struct WatchPaths {
-    spellings: std::collections::BTreeMap<(PathBuf, PathBuf), usize>,
+    spellings: std::collections::BTreeMap<(String, PathBuf), usize>,
 }
 
 impl WatchPaths {
-    fn folded(path: &Path) -> PathBuf {
-        super::path::canonical_unicode_key(&path.to_string_lossy())
-            .to_uppercase()
-            .into()
+    fn from_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        // Count shared folders on borrowed names before allocating and sorting
+        // their keys. Repeated insertion would fold every ancestor per file.
+        let mut counts = HashMap::with_capacity(paths.size_hint().0);
+        for prefix in paths.flat_map(Self::prefixes) {
+            *counts.entry(prefix.as_os_str()).or_default() += 1;
+        }
+        Self {
+            spellings: counts
+                .into_iter()
+                .map(|(path, count)| (Self::key(Path::new(path)), count))
+                .collect(),
+        }
     }
 
-    fn prefixes(path: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-        path.ancestors()
-            .take_while(|p| !p.as_os_str().is_empty())
-            .map(|p| (Self::folded(p), p.to_owned()))
+    fn folded(path: &Path) -> String {
+        let path = logical_separators(path);
+        let text = path.to_string_lossy();
+        if text.is_empty() {
+            return String::new();
+        }
+        // The trailing separator keeps each subtree contiguous in byte order
+        // and prevents "Archive/" from matching "Archives/".
+        let mut key = String::with_capacity(text.len() + 1);
+        key.push_str(&text);
+        key.push('/');
+        if key.is_ascii() {
+            key.make_ascii_uppercase();
+            key
+        } else {
+            super::path::canonical_unicode_key(&key).to_uppercase()
+        }
+    }
+
+    fn prefixes(path: &Path) -> impl Iterator<Item = &Path> {
+        path.ancestors().take_while(|p| !p.as_os_str().is_empty())
+    }
+
+    fn key(path: &Path) -> (String, PathBuf) {
+        (Self::folded(path), path.to_owned())
     }
 
     fn insert(&mut self, path: &Path) {
-        for key in Self::prefixes(path) {
+        for key in Self::prefixes(path).map(Self::key) {
             *self.spellings.entry(key).or_default() += 1;
         }
     }
 
     fn remove(&mut self, path: &Path) {
-        for key in Self::prefixes(path) {
+        for key in Self::prefixes(path).map(Self::key) {
             if let std::collections::btree_map::Entry::Occupied(mut entry) =
                 self.spellings.entry(key)
             {
@@ -443,17 +473,17 @@ impl VaultIndex {
     /// readable source, while resolution, backlinks and statistics use only this
     /// snapshot's namespace. Hidden targets never influence classification.
     pub(crate) fn from_authorized_snapshot(
-        snapshot: &AuthorizedSnapshot,
+        snapshot: AuthorizedSnapshot,
         contents: Arc<HashMap<OsString, Arc<str>>>,
     ) -> Self {
-        let mut view = Self::for_source(Arc::clone(&snapshot.exclude));
+        let mut view = Self::for_source(snapshot.exclude);
         view.generation = snapshot.generation;
-        view.filesystem = snapshot.filesystem.clone();
-        view.notes = snapshot.notes.clone();
-        view.source_revisions = snapshot.revisions.clone();
-        view.attachments = snapshot.attachments.clone();
+        view.filesystem = snapshot.filesystem;
+        view.notes = snapshot.notes;
+        view.source_revisions = snapshot.revisions;
+        view.attachments = snapshot.attachments;
         view.attachment_bytes = view.attachments.values().sum();
-        view.excluded_note_paths = snapshot.excluded.clone();
+        view.excluded_note_paths = snapshot.excluded;
         for (path, metadata) in &view.notes {
             for tag in &metadata.tags {
                 view.tags
@@ -905,13 +935,36 @@ impl VaultIndex {
     }
 
     pub(super) fn watch_paths(&self) -> &WatchPaths {
-        self.watch_paths.get_or_init(|| {
-            let mut paths = WatchPaths::default();
-            for path in self.tracked_paths() {
-                paths.insert(path);
+        self.watch_paths
+            .get_or_init(|| WatchPaths::from_paths(self.tracked_paths()))
+    }
+
+    /// A native edit can observe a renamed file before its watcher event.
+    /// A folded match alone cannot distinguish a rename from two real files.
+    pub(super) fn previous_file_spelling(
+        &self,
+        filesystem: &fs::VaultRoot,
+        actual: &Path,
+    ) -> VaultResult<Option<PathBuf>> {
+        if filesystem.content_is_restricted() || self.tracks(actual) {
+            return Ok(None);
+        }
+        for previous in self.watch_paths().matching(actual, false) {
+            if previous.parent() != actual.parent() || !self.tracks(previous) {
+                continue;
             }
-            paths
-        })
+            // Resolve the entry without following a replacement symlink. After
+            // a move or delete the previous name can already be absent.
+            let stale = match filesystem.resolve_entry(previous, false) {
+                Ok(name) => name == actual,
+                Err(VaultError::NoteNotFound(_)) => true,
+                Err(error) => return Err(error),
+            };
+            if stale {
+                return Ok(Some(previous.clone()));
+            }
+        }
+        Ok(None)
     }
 
     fn track_watch_path(&mut self, path: &Path) {
@@ -2745,16 +2798,47 @@ mod tests {
     }
 
     #[test]
+    fn tracked_or_restricted_edits_do_not_probe_other_spellings() {
+        let dir = TempDir::new().unwrap();
+        let filesystem = fs::VaultRoot::open(dir.path()).unwrap();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        stdfs::write(dir.path().join(old), "#original").unwrap();
+        let mut index = VaultIndex::empty();
+        index.reindex_file(dir.path(), old).unwrap();
+        assert_eq!(
+            index.previous_file_spelling(&filesystem, old).unwrap(),
+            None
+        );
+
+        stdfs::rename(dir.path().join(old), dir.path().join(actual)).unwrap();
+        let restricted = filesystem.restricted_content();
+        assert_eq!(
+            index.previous_file_spelling(&restricted, actual).unwrap(),
+            None
+        );
+        assert!(index.watch_paths.get().is_none());
+    }
+
+    #[test]
     fn watched_prefixes_keep_distinct_native_names_until_their_last_file_is_removed() {
-        let mut paths = WatchPaths::default();
         let first = Path::new("Café/one.md");
         let second = Path::new("Café/two.png");
         let alternate = Path::new("Cafe\u{301}/three.md");
         let other = Path::new("Cafés/unrelated.md");
-        for path in [first, second, alternate, other] {
-            paths.insert(path);
+        let adjacent = Path::new("Café-2026/other.md");
+        let entries = [first, second, alternate, other, adjacent];
+        let mut inserted = WatchPaths::default();
+        for path in entries {
+            inserted.insert(path);
         }
+        let mut paths = WatchPaths::from_paths(entries.into_iter());
+        assert_eq!(paths.spellings, inserted.spellings);
+        assert_eq!(paths.matching(Path::new(""), true).count(), 9);
+
         let folder = Path::new("CAFÉ");
+        let native = folder.join("one.md");
+        assert_eq!(paths.matching(&native, false).collect::<Vec<_>>(), [first]);
         assert_eq!(paths.matching(folder, false).count(), 2);
         assert_eq!(paths.matching(folder, true).count(), 5);
         paths.remove(first);
