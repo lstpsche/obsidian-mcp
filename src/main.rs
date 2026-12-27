@@ -36,13 +36,20 @@ tokio::task_local! {
 const AUTO_WATCH_DISABLED: &str =
     "automatic semantic daemon startup is disabled when OBSIDIAN_WATCH is false";
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(code) = handle_cli_flags().await {
-        std::process::exit(code);
-    }
+struct Startup {
+    config: Config,
+    semantic_runtime_config: SemanticRuntimeConfig,
+    access: Option<access_startup::ConfiguredAccess>,
+    memory_authorizer: Option<memory_http::Authorizer>,
+    http: Option<StreamableHttpServerConfig>,
+}
 
-    let (args, access_options) = access_startup::AccessOptions::parse(std::env::args_os().skip(1))?;
+/// Launchers and foreground servers validate the same settings before
+/// replacing a listener or initializing any source indexes or inference.
+fn load_startup(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Startup, Box<dyn std::error::Error>> {
+    let (args, access_options) = access_startup::AccessOptions::parse(args)?;
     let cli = parse_cli_args(args.into_iter())?;
     let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
     let mut config = Config::load_for_mode(&cli, semantic_runtime_config.mode)?;
@@ -71,6 +78,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if memory_authorizer.is_some() && !config.http_host.is_loopback() {
         return Err("private memory HTTP reader must bind to loopback".into());
     }
+    let http = match config.transport {
+        Transport::Stdio => None,
+        Transport::Http => Some(http_server_config(access.is_some())?),
+    };
+    Ok(Startup {
+        config,
+        semantic_runtime_config,
+        access,
+        memory_authorizer,
+        http,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = handle_cli_flags().await {
+        std::process::exit(code);
+    }
+
+    let Startup {
+        config,
+        semantic_runtime_config,
+        access,
+        memory_authorizer,
+        http,
+    } = load_startup(std::env::args_os().skip(1))?;
 
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(&config.log_level))
@@ -117,8 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let disabled_tools = config.tool_filter.disabled_tools();
 
-    match config.transport {
-        Transport::Stdio => {
+    match http {
+        None => {
             let vault = match access.as_ref().and_then(|access| access.client.clone()) {
                 Some(client) => {
                     tokio::task::spawn_blocking(move || vault.with_access(client)).await??
@@ -131,10 +164,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
             server.waiting().await?;
         }
-        Transport::Http => {
+        Some(mcp_config) => {
             serve_http(
                 vault,
-                config.hybrid_alpha,
+                mcp_config,
                 semantic_runtime,
                 disabled_tools,
                 &config,
@@ -188,7 +221,7 @@ fn http_server_config(enforce_origin: bool) -> Result<StreamableHttpServerConfig
 
 async fn serve_http(
     vault: Vault,
-    hybrid_alpha: f32,
+    mcp_config: StreamableHttpServerConfig,
     semantic_runtime: SemanticRuntime,
     server_disabled: HashSet<String>,
     config: &Config,
@@ -200,7 +233,7 @@ async fn serve_http(
         session::local::LocalSessionManager, tower::StreamableHttpService,
     };
 
-    let mcp_config = http_server_config(access_store.is_some())?;
+    let hybrid_alpha = config.hybrid_alpha;
     let memory_required = memory_authorizer.is_some();
     let health_vault = vault.clone();
     let access_required = access_store.is_some();
@@ -632,13 +665,14 @@ fn print_help() {
          USAGE:\n    \
              {name} [OPTIONS] [VAULT_PATH]          Run with stdio transport (default)\n    \
              {name} --http [OPTIONS] [VAULT_PATH]   Run with Streamable HTTP transport\n    \
-             {name} serve [OPTIONS] [VAULT_PATH]    Start HTTP server in background\n    \
+             {name} serve [OPTIONS] [VAULT_PATH]    Start or replace HTTP server in background\n    \
              {name} stop [--host ADDR] [--port PORT]              Stop a running HTTP server\n    \
-             {name} restart [OPTIONS] [VAULT_PATH]  Restart HTTP server (stop + serve)\n    \
+             {name} restart [OPTIONS] [VAULT_PATH]  Same as serve\n    \
              {name} upgrade [--dry-run]             Safely upgrade Cargo-installed binaries\n    \
              {name} access setup VAULT_PATH         Set up optional authenticated clients\n\
          \n\
-         The 'serve' and 'restart' commands daemonize and log to a platform-specific file:\n    \
+         'serve' and 'restart' replace this installation's server at the selected address,\n\
+         even for a different vault. Use a separate port for each vault. Log files:\n    \
              macOS:   ~/Library/Logs/obsidian-mcp.log\n    \
              Linux:   $XDG_STATE_HOME/obsidian-mcp/obsidian-mcp.log\n    \
              Windows: %LOCALAPPDATA%/obsidian-mcp/obsidian-mcp.log\n\
@@ -864,15 +898,11 @@ async fn run_windows_upgrade_helper() -> i32 {
     }
 }
 
-/// Resolve the HTTP bind endpoint without requiring a vault path.
-fn resolve_endpoint_from_args() -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
+    // Stopping a server only needs its endpoint, even if its vault is gone.
     let (args, _) = access_startup::AccessOptions::parse(std::env::args_os().skip(2))?;
     let cli = parse_cli_args(args.into_iter())?;
-    obsidian_mcp::config::resolve_http_endpoint(&cli).map_err(Into::into)
-}
-
-fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = resolve_endpoint_from_args()?;
+    let endpoint = obsidian_mcp::config::resolve_http_endpoint(&cli)?;
     if http_process::stop(endpoint, &std::env::current_exe()?)? {
         println!("server on {endpoint} stopped");
     } else {
@@ -885,28 +915,33 @@ fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
 /// Replace a running instance of this installation at the requested bind address.
 fn daemonize() -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--http").args(std::env::args_os().skip(2));
 
-    let endpoint = resolve_endpoint_from_args()?;
+    let startup = load_startup(cmd.get_args().map(std::ffi::OsStr::to_owned))?;
+    let config = &startup.config;
+    let endpoint = std::net::SocketAddr::new(config.http_host, config.http_port);
     if endpoint.port() == 0 {
         return Err(
             "serve and restart require a fixed port; use --http for an ephemeral port".into(),
         );
     }
-    http_process::stop(endpoint, &exe)?;
+    Vault::validate_startup(config, startup.access.is_some())
+        .map_err(|error| format!("cannot prepare vault: {error}"))?;
+    drop(startup);
 
     let log_file = daemon_log_path()?;
     if let Some(parent) = log_file.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot prepare HTTP log directory: {error}"))?;
     }
     let stderr_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_file)?;
+        .open(&log_file)
+        .map_err(|error| format!("cannot open HTTP log file: {error}"))?;
 
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--http")
-        .args(std::env::args_os().skip(2))
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
 
@@ -938,6 +973,7 @@ fn daemonize() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    http_process::stop(endpoint, &exe)?;
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     if let Err(reason) = wait_for_http_child(&mut child, endpoint) {

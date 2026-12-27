@@ -9,7 +9,7 @@
 
 An HTTP server shares one filesystem watcher, one BM25 index and one embedding coordinator across all connected clients. Separate stdio processes each build their own.
 
-Each process serves one vault. To expose several vaults, run one server entry per vault, with distinct ports for HTTP.
+Each process serves one vault. Give each vault a distinct client entry name and, for HTTP, a distinct port. To share the same vault and index, connect each client to the running HTTP URL.
 
 ## stdio
 
@@ -17,7 +17,7 @@ Each process serves one vault. To expose several vaults, run one server entry pe
 obsidian-mcp /path/to/vault
 ```
 
-The vault can also be supplied through `OBSIDIAN_VAULT_PATH`. A positional argument takes precedence.
+The vault can also be supplied through `OBSIDIAN_VAULT_PATH`. A positional argument takes precedence and preserves leading and trailing spaces. The server trims the environment value and paths wrapped in literal matching quotes by a client.
 
 After connecting, ask your client to call `vault_info`. Check `vault_path`, `total_notes` and `excluded_notes`. Restricted clients can omit the path.
 
@@ -74,7 +74,7 @@ Any other MCP client can launch the same command and arguments.
 # Foreground: development, or under a process manager
 obsidian-mcp --http /path/to/vault
 
-# Background: daemonizes, then the parent exits
+# Background, replacing this installation's server at the same address
 obsidian-mcp serve /path/to/vault
 ```
 
@@ -174,7 +174,7 @@ This example relies on the cluster for authentication. Verify that the reader ca
 ### Managing a background server
 
 ```sh
-obsidian-mcp serve /path/to/vault    # Start in the background
+obsidian-mcp serve /path/to/vault    # Start or replace the background server
 obsidian-mcp stop                    # Stop the server on the default port
 obsidian-mcp stop --port 9000        # Stop the server on a specific port
 obsidian-mcp restart /path/to/vault  # Stop, then start (picks up a new binary)
@@ -186,7 +186,9 @@ obsidian-mcp restart /path/to/vault  # Stop, then start (picks up a new binary)
 - **Linux:** `$XDG_STATE_HOME/obsidian-mcp/obsidian-mcp.log`, or `~/.local/state/obsidian-mcp/obsidian-mcp.log` when `XDG_STATE_HOME` is unset
 - **Windows:** `%LOCALAPPDATA%/obsidian-mcp/obsidian-mcp.log`
 
-`serve` and `restart` require a fixed port. They verify that the new child owns a healthy listener, polling `/health` for up to 15 seconds, before reporting success. Startup errors include the log path.
+`serve` and `restart` both replace this installation's server at the selected address, even when it serves a different vault. Both require a fixed port. To keep the current server running, choose another port for the new vault, for example `obsidian-mcp serve --port 9000 /path/to/other-vault`.
+
+Before stopping the existing server, the launcher checks the startup settings, log file and any embedding batch size needed to open the source. For a local vault, it checks the directory and existing exclusion rules. For SFTP, it checks intervals and exclusion patterns without connecting to the remote host. A later startup failure can leave the address without a server. The launcher checks that the new child owns the listener and polls `/health` for up to 15 seconds before reporting success. A child startup error includes the log path.
 
 `stop`, `serve` and `restart` target the exact bind address. A missing or invalid `--host` or `--port` value stops the command before listener discovery. The commands verify that the listener belongs to this installation before stopping its process. An unrelated listener, or a supervisor that starts a replacement, must be handled through its owner. On Linux these commands use `lsof` for listener discovery and a kernel PID file descriptor for signaling.
 

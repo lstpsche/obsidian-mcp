@@ -241,6 +241,74 @@ async fn invalid_settings_refuse_startup_without_echoing_values() {
 }
 
 #[tokio::test]
+async fn rejected_replacements_leave_the_current_vault_running() {
+    let mut server = HttpServer::start("read").await;
+    let port = reqwest::Url::parse(&server.url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let candidate = temporary_vault();
+    let root = candidate.path();
+    let missing = root.join("missing");
+    let file = root.join("note.md");
+    let bad_ignore = temporary_vault();
+    let portable = bad_ignore.path().join(".obsidian-mcp");
+    std::fs::create_dir(&portable).unwrap();
+    std::fs::write(portable.join("ignore"), "[invalid\n").unwrap();
+    let bad_exclusion = ("OBSIDIAN_EXCLUDE_PATHS", "[invalid");
+    let remote = Some(std::path::Path::new("sftp://127.0.0.1:1/notes"));
+    let bad_interval = ("OBSIDIAN_SFTP_POLL_INTERVAL_SECS", "0");
+    #[cfg(has_embeddings)]
+    let use_embeddings = ("OBSIDIAN_EMBEDDINGS", "true");
+    let bad_filter = ("OBSIDIAN_TOOLS", "note_read,!note_write");
+    let bad_host = ("OBSIDIAN_HTTP_ALLOWED_HOSTS", "*");
+    let stdio_token = ("OBSIDIAN_ACCESS_TOKEN_FILE", "unused");
+    for (command, vault, home, settings) in [
+        ("serve", None, root, None),
+        ("restart", Some(missing.as_path()), root, None),
+        ("serve", Some(root), file.as_path(), None),
+        ("restart", Some(root), root, Some(bad_filter)),
+        ("serve", Some(root), root, Some(bad_host)),
+        ("restart", Some(root), root, Some(stdio_token)),
+        ("serve", Some(root), root, Some(bad_exclusion)),
+        ("restart", Some(bad_ignore.path()), root, None),
+        // A bad log directory prevents even a faulty preflight from starting SSH.
+        ("restart", remote, file.as_path(), Some(bad_interval)),
+        #[cfg(has_embeddings)]
+        ("serve", remote, file.as_path(), Some(use_embeddings)),
+        #[cfg(has_embeddings)]
+        ("serve", Some(root), root, Some(use_embeddings)),
+    ] {
+        let mut launcher = http_listening::isolated_command(env!("CARGO_BIN_EXE_obsidian-mcp"));
+        launcher
+            .args([command, "--host", "127.0.0.1", "--port", &port])
+            .args(vault)
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", home)
+            .env("LOCALAPPDATA", home)
+            .env("OBSIDIAN_SEMANTIC_MODE", "local")
+            .env("OBSIDIAN_EMBEDDING_BATCH_SIZE", "0")
+            .envs(settings);
+        let output = launcher.output().await.unwrap();
+        assert!(!output.status.success(), "{launcher:?}");
+        assert!(server.child.try_wait().unwrap().is_none(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("[invalid"));
+        if settings == Some(bad_interval) {
+            assert!(error.contains(bad_interval.0), "{error}");
+        }
+        #[cfg(has_embeddings)]
+        if settings == Some(use_embeddings) {
+            assert!(error.contains("OBSIDIAN_EMBEDDING_BATCH_SIZE"), "{error}");
+        }
+        assert!(!root.join(".obsidian-mcp").exists());
+    }
+    server.initialize("read").await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn invalid_lifecycle_options_leave_the_configured_listener_running() {
     let mut server = HttpServer::start("read").await;
     let endpoint = reqwest::Url::parse(&server.url).unwrap();
@@ -1476,6 +1544,8 @@ async fn serve_and_restart_replace_the_selected_http_instance() {
             .env("LOCALAPPDATA", log_home.path())
             .env("OBSIDIAN_WATCH", "false")
             .env("OBSIDIAN_EMBEDDINGS", "false")
+            .env("OBSIDIAN_EMBEDDING_BATCH_SIZE", "0")
+            .env("OBSIDIAN_EXCLUDE_PATHS", "Archive/")
             .env("OBSIDIAN_SEMANTIC_MODE", "local")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

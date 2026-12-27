@@ -113,6 +113,8 @@ The server combines the following rules to exclude paths from indexing, search, 
 - The optional `ignore` file in the vault's [machine data directory](#machine-data) when it is separate from the vault.
 - `OBSIDIAN_EXCLUDE_PATHS`, comma-separated globs for this server only.
 
+Use UTF-8 for both ignore files. The server skips a single byte order mark at the start of each file.
+
 Restart after changing an ignore file. Unreadable or invalid exclusions produce an error before indexing. Excluded files can still appear in `vault_list` and clients with permission can read them by path. Use [client permissions](access-control.md) to restrict access.
 
 ## Machine data
