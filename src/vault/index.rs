@@ -963,12 +963,17 @@ impl VaultIndex {
         }
         // A missing spelling can resolve to a different live Unicode sibling.
         // Check the actual names in one pass without resolving or following links.
-        let dir = filesystem.open_dir_exact(parent)?;
-        for entry in fs::dir_entries(&dir)? {
-            missing.remove(entry?.file_name().as_os_str());
-            if missing.is_empty() {
-                break;
+        match filesystem.open_dir_exact(parent) {
+            Ok(dir) => {
+                for entry in fs::dir_entries(&dir)? {
+                    missing.remove(entry?.file_name().as_os_str());
+                    if missing.is_empty() {
+                        break;
+                    }
+                }
             }
+            Err(error) if fs::is_missing_entry(&error) => (),
+            Err(error) => return Err(error),
         }
         Ok(missing.into_values().cloned().collect())
     }

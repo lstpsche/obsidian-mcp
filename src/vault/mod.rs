@@ -5165,6 +5165,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_retires_the_prior_spelling_if_the_parent_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Menu/Café.md");
+        let actual = Path::new("Menu/café.md");
+        std::fs::create_dir(root.join("Menu")).unwrap();
+        std::fs::write(root.join(old), "coffeebean").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        assert!(vault.read_index().tracks(old));
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+        std::fs::remove_file(root.join(actual)).unwrap();
+        std::fs::remove_dir(root.join("Menu")).unwrap();
+
+        vault.reindex_source_local(actual).unwrap();
+        assert!(vault.read_index().notes().is_empty());
+        let lexical = vault.tantivy().unwrap();
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn append_preserves_distinct_native_spellings() {
         for (original, other) in [
             ("Café.md", "Cafe\u{301}.md"),
