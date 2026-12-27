@@ -2187,9 +2187,7 @@ impl Vault {
         let content = content.to_owned();
         let frontmatter = frontmatter.cloned();
         self.run_mutation(move |vault| async move {
-            vault
-                .create_note_inner(&path, &content, frontmatter.as_ref())
-                .await
+            vault.create_note_inner(&path, content, frontmatter).await
         })
         .await
     }
@@ -2197,10 +2195,10 @@ impl Vault {
     async fn create_note_inner(
         &self,
         path: &Path,
-        content: &str,
-        frontmatter: Option<&serde_json::Value>,
+        mut content: String,
+        frontmatter: Option<serde_json::Value>,
     ) -> VaultResult<()> {
-        if let Some(value) = frontmatter
+        if let Some(value) = &frontmatter
             && !value.is_object()
         {
             return Err(VaultError::InvalidFrontmatter {
@@ -2208,10 +2206,12 @@ impl Vault {
                 actual: frontmatter::json_type_name(value),
             });
         }
-        let body = content.to_owned();
-        let frontmatter = frontmatter.cloned();
         let full_content = source_work(move || {
-            let content = frontmatter::rebuild_content(frontmatter.as_ref(), &body);
+            if let Some(fields) = frontmatter {
+                let header = frontmatter::rebuild_content(Some(&fields), "");
+                let (bom, _) = frontmatter::split_bom(&content);
+                content.insert_str(bom.len(), &header);
+            }
             frontmatter::parse_frontmatter(&content)?;
             Ok(content)
         })
@@ -5543,6 +5543,35 @@ mod tests {
         let content = vault.read_note(Path::new("fm.md")).await.unwrap();
         assert!(content.starts_with("---\n"));
         assert!(content.contains("Body\n"));
+    }
+
+    #[tokio::test]
+    async fn vault_create_note_inserts_properties_after_one_leading_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let fields = serde_json::json!({"key": "val"});
+        let empty = serde_json::json!({});
+        let text = "\u{feff}# Title\n";
+        for (name, input, data, expected) in [
+            (
+                "signed.md",
+                text,
+                Some(&fields),
+                "\u{feff}---\nkey: val\n---\n# Title\n",
+            ),
+            ("empty.md", text, Some(&empty), text),
+            ("raw.md", text, None, text),
+            (
+                "double.md",
+                "\u{feff}\u{feff}text",
+                Some(&fields),
+                "\u{feff}---\nkey: val\n---\n\u{feff}text",
+            ),
+        ] {
+            let path = Path::new(name);
+            vault.create_note(path, input, data).await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), expected);
+        }
     }
 
     #[tokio::test]

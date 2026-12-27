@@ -265,15 +265,12 @@ pub fn remove_frontmatter_field(content: &str, key: &str) -> VaultResult<String>
     }
 }
 
-/// Rebuild full file content from frontmatter value + body.
+/// Prepend properties to a verbatim body. A leading U+FEFF here is body text.
 pub fn rebuild_content(frontmatter: Option<&serde_json::Value>, body: &str) -> String {
     match frontmatter {
         Some(fm) if fm.as_object().is_some_and(|m| !m.is_empty()) => {
             match serde_yaml::to_string(fm) {
-                Ok(yaml) => {
-                    let (bom, markdown) = split_bom(body);
-                    format!("{bom}---\n{yaml}---\n{markdown}")
-                }
+                Ok(yaml) => format!("---\n{yaml}---\n{body}"),
                 Err(e) => {
                     tracing::warn!("Failed to serialize frontmatter, dropping it: {e}");
                     body.to_string()
@@ -331,7 +328,6 @@ mod tests {
         assert_eq!(get_body("\u{feff}\u{feff}text"), "\u{feff}text");
         let added = set_frontmatter_field(content, "key", json!("val")).unwrap();
         assert_eq!(added, "\u{feff}---\nkey: val\n---\n# Title\n");
-        assert_eq!(rebuild_content(Some(&json!({"key":"val"})), content), added);
         assert_eq!(
             checked_body_start(content, "text\n").unwrap(),
             '\u{feff}'.len_utf8()
@@ -653,13 +649,17 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_body_exactly() {
-        let body = "\n# Heading\n\nSome text with **bold** and `code`.\n\n- list item\n";
-        let content = format!("---\ntags:\n- rust\n---\n{body}");
-
-        let fm = parse_frontmatter(&content).unwrap().unwrap();
-        let rebuilt = rebuild_content(Some(&fm), get_body(&content));
-
-        assert_eq!(get_body(&rebuilt), body);
+        for body in [
+            "\n# Heading\n\nSome text with **bold** and `code`.\n\n- list item\n",
+            "\u{feff}text",
+            "\u{feff}# Heading\n",
+        ] {
+            let content = format!("---\ntags:\n- rust\n---\n{body}");
+            let fm = parse_frontmatter(&content).unwrap().unwrap();
+            let rebuilt = rebuild_content(Some(&fm), get_body(&content));
+            assert!(rebuilt.starts_with("---\n"));
+            assert_eq!(get_body(&rebuilt), body);
+        }
     }
 
     #[test]
