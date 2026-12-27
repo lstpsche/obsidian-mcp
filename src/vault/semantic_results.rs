@@ -867,6 +867,31 @@ mod tests {
     }
 
     #[test]
+    fn oversized_literal_sets_reject_highlighting_but_keep_semantic_evidence() {
+        let suffix = "s".repeat(220);
+        let query = (0..512)
+            .map(|i| format!("{i:05}{suffix}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = super::super::search_utils::compile_ranked_query_regex(
+            &query,
+            Some(&[crate::models::SearchField::Tags]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            VaultError::InvalidRegex {
+                source: regex::Error::CompiledTooBig(_),
+                ..
+            }
+        ));
+        assert!(error.lexical_input_hint().unwrap().contains("Shorten"));
+        let start = "界".repeat(PREVIEW_CHARS);
+        let text = format!("{start} 00000{suffix}");
+        assert_eq!(preview_text(&text, &query), start);
+    }
+
+    #[test]
     fn previews_prefer_distinct_terms_and_break_ties_by_proximity_then_source_order() {
         let gap = "界".repeat(350);
         let repeated = "насос НАСОС Насос ".repeat(100);

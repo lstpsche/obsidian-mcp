@@ -94,49 +94,89 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
         positions
     }
 
+    // Keep only the outer group open. Tantivy flattens matching positive
+    // groups before it trims empty clauses. Even an empty negation can
+    // keep the surrounding terms together and affect the order of addition.
+    enum Part {
+        Query(Box<dyn Query>),
+        Group(Vec<(Occur, Box<dyn Query>)>),
+    }
+
+    impl Part {
+        fn finish(self) -> Box<dyn Query> {
+            match self {
+                Self::Query(q) => q,
+                Self::Group(mut children) => {
+                    children.retain(|(_, q)| !q.is::<EmptyQuery>());
+                    if children.is_empty() {
+                        Box::new(EmptyQuery)
+                    } else {
+                        Box::new(BooleanQuery::new(children))
+                    }
+                }
+            }
+        }
+    }
+
     fn build(
         parser: &QueryParser,
         ast: UserInputAst,
         simplify: bool,
         guarded: &mut bool,
-    ) -> tantivy::Result<Box<dyn Query>> {
+    ) -> tantivy::Result<Part> {
         match ast {
             UserInputAst::Clause(clauses) => {
                 let mut children = Vec::with_capacity(clauses.len());
                 for (occur, clause) in clauses {
-                    let mut child = build(parser, clause, simplify, guarded)?;
-                    if child.is::<EmptyQuery>() {
-                        continue;
-                    }
                     let op = occur.unwrap_or(Occur::Should);
+                    let mut child = match build(parser, clause, simplify, guarded)? {
+                        Part::Group(group)
+                            if simplify
+                                && op != Occur::MustNot
+                                && group.iter().all(|(inner, _)| *inner == op) =>
+                        {
+                            children.extend(group);
+                            continue;
+                        }
+                        part => part.finish(),
+                    };
                     if op == Occur::MustNot && uses_positions(child.as_ref()) {
                         *guarded = true;
                         child = Box::new(ConstScoreQuery::new(child, 0.0));
                     }
-                    // Match LogicalAst::simplify. Positive groups with the same
-                    // operator are flattened, including default-field expansions.
-                    // The order of floating-point additions affects close scores.
-                    if simplify
-                        && op != Occur::MustNot
-                        && let Some(group) = child.downcast_ref::<BooleanQuery>()
-                        && group.clauses().iter().all(|(inner, _)| *inner == op)
-                    {
-                        children.extend(group.clauses().iter().map(|(_, q)| (op, q.box_clone())));
-                        continue;
-                    }
                     children.push((op, child));
                 }
-                if children.is_empty() {
-                    return Ok(Box::new(EmptyQuery));
-                }
-                Ok(Box::new(BooleanQuery::new(children)))
+                Ok(Part::Group(children))
             }
-            // Tantivy never simplifies the clauses inside a boost.
-            UserInputAst::Boost(child, boost) => Ok(Box::new(BoostQuery::new(
-                build(parser, *child, false, guarded)?,
-                boost.into_inner() as f32,
-            ))),
-            leaf => Ok(parser.build_query_from_user_input_ast(leaf)?),
+            UserInputAst::Boost(child, boost) => {
+                // Tantivy discards unit boosts at score precision, then
+                // simplifies clauses only outside the remaining boosts.
+                let boost = boost.into_inner() as f32;
+                if (boost - 1.0).abs() < f32::EPSILON {
+                    return build(parser, *child, simplify, guarded);
+                }
+                Ok(Part::Query(Box::new(BoostQuery::new(
+                    build(parser, *child, false, guarded)?.finish(),
+                    boost,
+                ))))
+            }
+            leaf => {
+                // A single literal can expand into a group of default fields.
+                let query = parser.build_query_from_user_input_ast(leaf)?;
+                if query.is::<EmptyQuery>() {
+                    return Ok(Part::Group(Vec::new()));
+                }
+                if let Some(group) = query.downcast_ref::<BooleanQuery>() {
+                    return Ok(Part::Group(
+                        group
+                            .clauses()
+                            .iter()
+                            .map(|(op, q)| (*op, q.box_clone()))
+                            .collect(),
+                    ));
+                }
+                Ok(Part::Query(query))
+            }
         }
     }
 
@@ -157,7 +197,7 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
     // Keep native scoring if only positive clauses require positions.
     let mut guarded = false;
     let filtered = build(parser, ast, true, &mut guarded)?;
-    Ok(if guarded { filtered } else { query })
+    Ok(if guarded { filtered.finish() } else { query })
 }
 
 /// Pre-built Tantivy schema with cached field handles for fast document construction.
@@ -1145,6 +1185,9 @@ mod tests {
             "banana apple",
             "apple banana orange",
             "(apple banana)^2",
+            r#"+apple +""^1.00000001"#,
+            r#"apple (banana apple +"!")"#,
+            r#"apple (banana apple -"")"#,
         ] {
             let expected = index.search(input, 10).unwrap();
             assert_eq!(expected.len(), 5);
