@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crate::error::{VaultError, VaultResult};
-use crate::models::SearchMatch;
+use crate::models::{SearchField, SearchMatch};
 
 /// A query owns a fresh budget for each ranking and extraction attempt.
 #[derive(Clone, Copy)]
@@ -93,19 +93,61 @@ impl SnippetBudget {
     }
 }
 
-/// Build a case-insensitive regex matching any query word.
-///
-/// Returns `None` for empty queries.
-pub(crate) fn compile_query_word_regex(query: &str) -> Option<regex::Regex> {
-    let pattern: String = query
-        .split_whitespace()
+/// Match only positive literals, in query order. The ranking query has already
+/// been validated. Reuse its grammar so escaped and quoted text stays intact.
+pub(super) fn compile_ranked_query_regex(
+    query: &str,
+    fields: Option<&[SearchField]>,
+) -> VaultResult<Option<regex::Regex>> {
+    use tantivy::query_grammar::{Occur, UserInputAst, UserInputLeaf, parse_query};
+
+    // Tags alone are whitespace-separated facets and bypass the text parser.
+    if fields.is_some_and(|fs| fs.iter().all(|f| matches!(f, SearchField::Tags))) {
+        return compile_literal_regex(query.split_whitespace());
+    }
+
+    let ast = parse_query(query).map_err(|_| {
+        tantivy::TantivyError::InvalidArgument("Invalid indexed search expression".into())
+    })?;
+    let mut pending = vec![ast];
+    let mut literals = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            UserInputAst::Clause(children) => {
+                for (occur, child) in children.into_iter().rev() {
+                    if occur != Some(Occur::MustNot) {
+                        pending.push(child);
+                    }
+                }
+            }
+            UserInputAst::Boost(child, _) => pending.push(*child),
+            UserInputAst::Leaf(leaf) => match *leaf {
+                UserInputLeaf::Literal(literal) => literals.push(literal.phrase),
+                UserInputLeaf::Set { elements, .. } => literals.extend(elements),
+                _ => {}
+            },
+        }
+    }
+    compile_literal_regex(literals.iter().map(String::as_str))
+}
+
+pub(super) fn compile_literal_regex<'a>(
+    terms: impl Iterator<Item = &'a str>,
+) -> VaultResult<Option<regex::Regex>> {
+    let pattern = terms
+        .filter(|text| !text.trim().is_empty())
         .map(regex::escape)
         .collect::<Vec<_>>()
         .join("|");
     if pattern.is_empty() {
-        return None;
+        return Ok(None);
     }
-    regex::Regex::new(&format!("(?i){pattern}")).ok()
+    regex::Regex::new(&format!("(?i){pattern}"))
+        .map(Some)
+        .map_err(|source| VaultError::InvalidRegex {
+            pattern: "search literals".into(),
+            source,
+        })
 }
 
 /// Min-max normalize BM25 scores to `[0, 1]`.
@@ -151,6 +193,42 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn ranked_snippets_match_positive_literals_in_source_order() {
+        let text = "and or not badger 🪶 Rose   display, rose display, \"Delta\" [3]";
+        let words = &["Rose", "display", "rose", "display"][..];
+        for (query, expected) in [
+            ("rose display", words),
+            ("rose AND display", words),
+            ("+display +rose", words),
+            ("(body:rose OR display)^2 -(bad OR x)", words),
+            ("body:IN [rose display]", words),
+            ("display NOT bad", &["display", "display"]),
+            ("and", &["and"]),
+            (r#""AND""#, &["and"]),
+            (r#"body:"rose display""#, &["rose display"]),
+            ("'rose   display'", &["Rose   display"]),
+            (r#""\"Delta\" [3]""#, &["\"Delta\" [3]"]),
+            (r#"rose OR "" OR " ""#, &["Rose", "rose"]),
+        ] {
+            let re = compile_ranked_query_regex(query, None).unwrap().unwrap();
+            let found: Vec<_> = re.find_iter(text).map(|m| m.as_str()).collect();
+            assert_eq!(found, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn ranked_snippets_distinguish_syntax_from_facet_text() {
+        for query in ["*", "* -bad", "body:[a TO z]"] {
+            assert!(compile_ranked_query_regex(query, None).unwrap().is_none());
+        }
+        assert!(compile_ranked_query_regex("AND", None).is_err());
+        let tags = compile_ranked_query_regex("AND", Some(&[SearchField::Tags]))
+            .unwrap()
+            .unwrap();
+        assert!(tags.is_match("#and"));
+    }
 
     #[test]
     fn match_context_counts_characters_on_both_sides() {

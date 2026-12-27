@@ -2973,7 +2973,7 @@ impl Vault {
     /// Two-phase Tantivy search: BM25 ranking then context extraction.
     ///
     /// 1. Rank: Tantivy returns top-K `(path, score)` via BM25.
-    /// 2. Context: For each hit, read the file and locate query words with a
+    /// 2. Context: For each hit, read the file and locate positive literals with a
     ///    case-insensitive regex to produce `SearchMatch` snippets.
     ///
     /// If the query matched only through stemming (no literal occurrence of
@@ -2996,7 +2996,7 @@ impl Vault {
         let search_query = query.to_owned();
         let fields = fields.map(<[SearchField]>::to_vec);
         let vault = self.clone();
-        let (hits, sources) = source_work(move || {
+        let (hits, sources, word_re) = source_work(move || {
             let index = vault.is_scoped().then(|| vault.read_index());
             let audience = match &index {
                 Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index()?),
@@ -3027,13 +3027,15 @@ impl Vault {
                     .collect::<VaultResult<HashMap<_, _>>>()?,
                 None => HashMap::new(),
             };
-            Ok((hits, sources))
+            let word_re = if snippets.context_len > 0 && !hits.is_empty() {
+                search_utils::compile_ranked_query_regex(&search_query, fields.as_deref())?
+            } else {
+                None
+            };
+            Ok((hits, sources, word_re))
         })
         .await?;
 
-        let word_re = (snippets.context_len > 0 && !hits.is_empty())
-            .then(|| search_utils::compile_query_word_regex(query))
-            .flatten();
         if self.is_scoped() {
             let vault = self.clone();
             return source_work(move || {

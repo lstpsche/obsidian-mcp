@@ -188,6 +188,8 @@ Supported resource ceilings, cache reuse and retry behavior are specified in [Se
 
 `evidence.range` is the primary source span; the title, headings and bounded same-block overlap included as embedding context do not widen it. A fitting multi-topic note has note-level evidence, because its single vector cannot identify a winning section.
 
+A snippet includes the complete evidence span when it fits in 300 characters. For longer spans, the preview favors close groups of distinct query terms. If the lines containing the selected group fit together, the preview includes them in full. This choice affects only the snippet.
+
 A snippet can omit rules or exceptions elsewhere in the note. To read more, pass the result's `source_revision` and `evidence.section_range` (or `evidence.range`) to `note_read`, or list headings with `note_inspect`; see [Expanding search results](tools.md#expanding-search-results). `include_content: true` returns the complete raw note instead of a snippet.
 
 The server checks the current file against the indexed revision before returning content. If the note changed or cannot be read, the result stays in the list with `source_status: "changed"` or `"unavailable"`, a typed `context_error`, and no content. Old offsets are never applied to newer text, so last-known-good scores can remain available while their context needs a refresh. With watching disabled, external edits require an explicit refresh or a service restart; status inspection does not start one.
