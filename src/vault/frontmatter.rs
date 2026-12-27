@@ -42,6 +42,33 @@ pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
     }
 }
 
+/// Both insert positions meet the delimiter when a note ends at its closing
+/// `---` without a line break. Keep the same CR handling as the delimiter parser.
+pub(super) fn checked_body_start(content: &str, inserted: &str) -> VaultResult<usize> {
+    let Some((_, start)) = extract_raw_frontmatter(content) else {
+        return Ok(0);
+    };
+    if start == content.len() && !content.ends_with('\n') {
+        let next = inserted.trim_start_matches('\r');
+        if !next.is_empty() && !next.starts_with('\n') {
+            return Err(VaultError::InvalidSourceRange(
+                "Start inserted content with a line break to keep the closing frontmatter delimiter on its own line.".into(),
+            ));
+        }
+    }
+    Ok(start)
+}
+
+/// Validate the complete result before either a native append or a remote rewrite.
+pub(super) fn checked_append(mut content: String, suffix: &str) -> VaultResult<String> {
+    if !content.ends_with('\n') {
+        checked_body_start(&content, suffix)?;
+    }
+    content.push_str(suffix);
+    parse_frontmatter(&content)?;
+    Ok(content)
+}
+
 /// Get the body content (everything after frontmatter).
 pub fn get_body(content: &str) -> &str {
     match extract_raw_frontmatter(content) {

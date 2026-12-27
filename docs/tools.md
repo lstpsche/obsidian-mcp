@@ -28,7 +28,9 @@ All paths are relative to the vault root and use `/` separators.
 
 `note_read_many` preserves explicit path order, or uses sorted directory order. Directory reads are non-recursive by default. It inspects 20 files and returns up to 65,536 content bytes by default, with hard caps of 100 files and 262,144 content bytes. `max_bytes` counts only the UTF-8 bytes of returned note content. The response includes `notes`, bounded `skipped` details (at most 100), the total `skipped_count`, and `content_bytes`. Oversized notes are skipped, even when first, and can be read individually with `note_read`. The typed result is emitted as both `structuredContent` and compatibility JSON text.
 
-For `note_patch`, use heading text such as `"Log"` or a heading from `note_inspect` such as `"## Log"`. To distinguish repeated headings, use a path such as `"February::Log"`. Each name must be unique within its parent section. The server rejects ambiguous heading targets. A literal heading such as `"job::enqueue"` works if the same target does not also identify a nested section. Block edits use the first matching block ID outside code and frontmatter. Give each block a unique ID.
+For `note_insert`, include any line breaks you want to add. If a note ends at the closing frontmatter `---` without a final newline, start the inserted text with a line break so the delimiter stays on its own line.
+
+For `note_patch`, use heading text such as `"Log"` or a heading from `note_inspect` such as `"## Log"`. To distinguish repeated headings, use a path such as `"February::Log"`. Each name must be unique within its parent section. A name must identify the same section whether the leading `#` marks are part of the name or heading syntax. If `"## Log"` is ambiguous between `# ## Log` and `## Log`, use `"# ## Log"` for the first section or `"Log"` for the second. A literal heading such as `"job::enqueue"` works if the same target does not also identify a nested section. Block edits use the first matching block ID outside code and frontmatter. Give each block a unique ID.
 
 Inspection includes headings inside lists, block quotes and callouts. Patching one of those headings, or appending to or replacing a section that ends inside one of those blocks, also returns an error.
 
@@ -79,7 +81,9 @@ By default, both tools include all available snippets. A call can return up to 1
 
 Frontmatter edits use a pair of unindented `---` lines at the start of the note. An indented `---` inside a multiline value belongs to that value. Field edits serialize the YAML again, which can change formatting and remove comments. Removing the last field keeps empty delimiters if the body would otherwise become frontmatter.
 
-Property names are strings, including names such as `2026`. Use unique names. In nested mappings, quote keys that YAML would treat as numbers, Booleans or null. Edits reject duplicate names and nested non-string keys before writing. JSON reads show nonfinite YAML numbers such as `.inf` as `null`. Editing a different field preserves those numbers in the file.
+Property names are strings, including names such as `2026`. The `targets` view of `note_inspect` lists them in source order. If the mapping is invalid or property names repeat, inspection still lists headings and block IDs but leaves the property list empty.
+
+In nested mappings, quote keys that YAML would treat as numbers, Booleans or null. Edits reject duplicate names and nested non-string keys before writing. JSON reads show nonfinite YAML numbers such as `.inf` as `null`. Editing a different field preserves those numbers in the file.
 
 ## Graph and periodic notes
 
@@ -94,7 +98,7 @@ For example, set the daily note format to `YYYY/[Q]Q/YYYY-MM-DD` to group notes 
 
 Templates can use `{{title}}`, `{{date}}`, `{{date:YYYY-MM-DD}}`, `{{time}}` and `{{time:HH:mm:ss}}`. Date variables use the requested day, which defaults to the server's local day. Time variables use the server's current local clock, including when you create a note for another day. Supply `content` to skip the template.
 
-The server supports a subset of Moment.js formats. Use `GGGG-[W]WW` for ISO week numbers across year boundaries. The default `gggg-[W]ww` also follows ISO weeks here, which can differ from Obsidian's locale settings. Check existing filenames if you use short tokens. The server writes four digits for `GG` and `gg`, and two for `W` and `w`.
+The server supports a subset of Moment.js formats. Use `GGGG-[W]WW` for ISO week numbers across year boundaries. For a week without a weekday, the list sorts by Monday or the first day that matches the calendar folders in the path. The default `gggg-[W]ww` also follows ISO weeks here, which can differ from Obsidian's locale settings. Check existing filenames if you use short tokens. The server writes four digits for `GG` and `gg`, and two for `W` and `w`.
 
 ## Utility
 

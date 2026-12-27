@@ -248,7 +248,14 @@ impl VaultRoot {
     }
 
     fn write_resolved(&self, path: &Path, content: &str, mode: WriteMode) -> VaultResult<()> {
-        let (parent, name) = self.parent(path, true)?;
+        let (parent, name) = match self.parent(path, false) {
+            Err(VaultError::NoteNotFound(_)) => {
+                #[cfg(unix)]
+                check_file_size_limit(path, content.len(), None)?;
+                self.parent(path, true)?
+            }
+            result => result?,
+        };
         let mut options = OpenOptions::new();
         options.write(true).append(mode == WriteMode::Append);
         let creating = match parent.symlink_metadata(name) {

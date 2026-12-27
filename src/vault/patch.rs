@@ -90,31 +90,28 @@ fn heading_section<'s>(
     let mut scope = 0..headings.len();
 
     for segment in segments {
-        let matches = |candidate: &str| {
-            let mut candidates = scope.clone().filter(|&index| {
-                let heading = &headings[index];
-                let raw = content[heading.offset..heading.end].lines().next();
-                let raw_text = raw.and_then(parse_heading).map(|(_, text)| text);
-                heading.text.eq_ignore_ascii_case(candidate)
-                    || raw_text.is_some_and(|text| text.eq_ignore_ascii_case(candidate))
-            });
-            let first = candidates.next();
-            if first.is_some() && candidates.next().is_some() {
-                return Err(VaultError::InvalidSourceRange(
-                    "ambiguous heading, specify a unique Parent::Child path".into(),
-                ));
-            }
-            Ok(first)
-        };
         let trimmed = segment.trim();
         let normalized = normalize_heading_target_segment(trimmed);
-        let mut heading = matches(trimmed)?;
-        if heading.is_none() && normalized != trimmed {
-            heading = matches(normalized)?;
-        }
-        let Some(index) = heading else {
+        let matches = |text: &str| {
+            text.eq_ignore_ascii_case(trimmed)
+                || (normalized != trimmed && text.eq_ignore_ascii_case(normalized))
+        };
+        let mut candidates = scope.clone().filter(|&index| {
+            let heading = &headings[index];
+            let raw = content[heading.offset..heading.end].lines().next();
+            matches(&heading.text)
+                || raw
+                    .and_then(parse_heading)
+                    .is_some_and(|(_, text)| matches(text))
+        });
+        let Some(index) = candidates.next() else {
             return Ok(None);
         };
+        if candidates.next().is_some() {
+            return Err(VaultError::InvalidSourceRange(
+                "ambiguous heading, specify a unique Parent::Child path".into(),
+            ));
+        }
         let heading = &headings[index];
         if heading.in_container {
             return Err(VaultError::InvalidSourceRange(
@@ -635,15 +632,20 @@ Final thoughts.
     }
 
     #[test]
-    fn heading_hash_text_matches_raw_before_normalized_fallback() {
+    fn heading_hash_text_requires_an_unambiguous_name() {
         let content =
             "# Hash Heading\nWrong target.\n\n# # Hash Heading\nRight target.\n\n# After\n";
-        let r = req(
+        let mut r = req(
             PatchOperation::Append,
             PatchTargetType::Heading,
             "# Hash Heading",
             "Appended.",
         );
+        assert!(matches!(
+            apply_patch(content, &r, p()),
+            Err(VaultError::InvalidSourceRange(_))
+        ));
+        r.target = "# # Hash Heading".into();
         let result = apply_patch(content, &r, p()).unwrap();
         let wrong_idx = result.find("Wrong target.").unwrap();
         let right_idx = result.find("Right target.").unwrap();
@@ -652,6 +654,34 @@ Final thoughts.
         assert!(wrong_idx < right_idx);
         assert!(right_idx < appended_idx);
         assert!(appended_idx < after_idx);
+    }
+
+    #[test]
+    fn heading_marker_cannot_select_another_section() {
+        for (content, prefix) in [
+            ("# ## Log\nA\n## Log\nB\n", ""),
+            ("# Parent\n## ## Log\nA\n### Log\nB\n", "Parent::"),
+        ] {
+            let replace = |target| {
+                let r = req(
+                    PatchOperation::Replace,
+                    PatchTargetType::Heading,
+                    &format!("{prefix}{target}"),
+                    "C",
+                );
+                apply_patch(content, &r, p())
+            };
+            assert!(matches!(
+                replace("## Log"),
+                Err(VaultError::InvalidSourceRange(_))
+            ));
+            let inner = replace("Log").unwrap();
+            assert!(inner.contains("\nA\n"));
+            assert!(!inner.contains("\nB\n"));
+            let outer = replace("# ## Log").unwrap();
+            assert!(!outer.contains("\nA\n"));
+            assert!(!outer.contains("\nB\n"));
+        }
     }
 
     // ---- Block: prepend ----

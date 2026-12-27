@@ -2081,8 +2081,7 @@ impl Vault {
         let append = content.to_owned();
         let (combined, expected) = source_work(move || {
             let expected = existing.as_ref().map(|raw| source::source_revision(raw));
-            let combined = existing.unwrap_or_default() + &append;
-            frontmatter::parse_frontmatter(&combined)?;
+            let combined = frontmatter::checked_append(existing.unwrap_or_default(), &append)?;
             Ok((combined, expected))
         })
         .await?;
@@ -2169,16 +2168,9 @@ impl Vault {
         let content = content.to_owned();
         let (new_content, expected) = source_work(move || {
             let expected = source::source_revision(&existing);
-            let new_content = match frontmatter::extract_raw_frontmatter(&existing) {
-                Some((_, body_start)) => {
-                    let mut result = String::with_capacity(existing.len() + content.len());
-                    result.push_str(&existing[..body_start]);
-                    result.push_str(&content);
-                    result.push_str(&existing[body_start..]);
-                    result
-                }
-                None => format!("{content}{existing}"),
-            };
+            let mut new_content = existing;
+            let start = frontmatter::checked_body_start(&new_content, &content)?;
+            new_content.insert_str(start, &content);
             frontmatter::parse_frontmatter(&new_content)?;
             Ok((new_content, expected))
         })
@@ -4819,6 +4811,53 @@ mod tests {
 
         let content = vault.read_note(Path::new("log.md")).await.unwrap();
         assert_eq!(content, "line one\nline two\n");
+    }
+
+    #[tokio::test]
+    async fn inserts_keep_a_terminal_frontmatter_delimiter_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let path = Path::new("log.md");
+        for newline in ["\n", "\r\n"] {
+            let note = format!("---{newline}status: ready{newline}---");
+            vault.write_note(path, &note).await.unwrap();
+            for text in ["entry\n", " \n"] {
+                for result in [
+                    vault.prepend_note(path, text).await,
+                    vault.append_note(path, text).await,
+                ] {
+                    assert!(matches!(result, Err(VaultError::InvalidSourceRange(_))));
+                }
+            }
+            vault.prepend_note(path, "").await.unwrap();
+            vault.append_note(path, "").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), note);
+
+            let text = format!("{newline}記録");
+            vault.prepend_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+            vault.write_note(path, &note).await.unwrap();
+            vault.append_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+        }
+
+        for note in [
+            "",
+            "---",
+            "body\n---",
+            "---\nx: 1\n---\n",
+            "---\nx: 1\n---\nbody\n---",
+        ] {
+            vault.write_note(path, note).await.unwrap();
+            vault.append_note(path, "raw").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), format!("{note}raw"));
+        }
     }
 
     #[tokio::test]

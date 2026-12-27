@@ -470,44 +470,47 @@ fn try_parse_date(stem: &str, chrono_fmt: &str) -> Option<NaiveDate> {
     let mut parsed = Parsed::new();
     parse(&mut parsed, stem, StrftimeItems::new(chrono_fmt)).ok()?;
 
-    if let Some(quarter) = parsed.quarter() {
-        // Preserve the existing 20xx interpretation of YY in quarter names.
-        if parsed.year().is_none() && parsed.year_mod_100().is_some() {
-            parsed.set_year_div_100(20).ok()?;
-        }
-        // Chrono validates the quarter against the resolved date. Supply only
-        // missing fields so that daily notes retain their chronological order.
-        if parsed.month().is_none() {
-            parsed.set_month(i64::from(1 + (quarter - 1) * 3)).ok()?;
-        }
-        if parsed.day().is_none() {
+    // Preserve the existing 20xx interpretation of YY in quarter names.
+    let quarter = parsed.quarter();
+    if quarter.is_some() && parsed.year().is_none() && parsed.year_mod_100().is_some() {
+        parsed.set_year_div_100(20).ok()?;
+    }
+
+    // Resolve a complete calendar or ISO date before supplying calendar defaults.
+    // Chrono checks the quarter against whichever date is chosen.
+    let date = if let Ok(date) = parsed.to_naive_date() {
+        date
+    } else if parsed.isoyear().is_some() && parsed.isoweek().is_some() && parsed.weekday().is_none()
+    {
+        // A week can span two calendar folders. Use the first day that
+        // agrees with all the fields in this path.
+        use Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+        [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+            .into_iter()
+            .find_map(|day| {
+                let mut week = parsed.clone();
+                week.set_weekday(day).ok()?;
+                week.to_naive_date().ok()
+            })?
+    } else {
+        // Partial quarter names can include a day. Month and year names sort
+        // by the first day of the period.
+        if quarter.is_none() || parsed.day().is_none() {
             parsed.set_day(1).ok()?;
         }
-        let date = parsed.to_naive_date().ok()?;
+        if parsed.month().is_none() {
+            let month = quarter.map_or(1, |q| 1 + (q - 1) * 3);
+            parsed.set_month(i64::from(month)).ok()?;
+        }
+        parsed.to_naive_date().ok()?
+    };
+    if quarter.is_some() {
         // Numeric parsing accepts short years. Keep the configured field widths.
         let mut canonical = String::new();
         date.format(chrono_fmt).write_to(&mut canonical).ok()?;
         return (canonical == stem).then_some(date);
     }
-
-    if let Ok(date) = parsed.to_naive_date() {
-        return Some(date);
-    }
-    // ISO week names without a weekday sort by Monday.
-    if parsed.isoweek().is_some() && parsed.weekday().is_none() {
-        let mut week = parsed.clone();
-        week.set_weekday(Weekday::Mon).ok()?;
-        if let Ok(date) = week.to_naive_date() {
-            return Some(date);
-        }
-    }
-
-    // Month and year names sort by the first day of the period.
-    parsed.set_day(1).ok()?;
-    if parsed.month().is_none() {
-        parsed.set_month(1).ok()?;
-    }
-    parsed.to_naive_date().ok()
+    Some(date)
 }
 
 // ── Template expansion ─────────────────────────────────────────────────
@@ -1139,6 +1142,24 @@ mod tests {
                 "Q/2026/Q1/2026-03-01.md",
                 "Q/2026/Q1/2026-03-15.md",
                 "Q/2026/Q2/2026-03-15.md",
+            ),
+            (
+                "[Q]Q/GGGG-[W]WW-E",
+                "Q/Q2/2026-W15-5.md",
+                "Q/Q2/2026-W16-3.md",
+                "Q/Q1/2026-W15-5.md",
+            ),
+            (
+                "[Q]Q/GGGG-[W]WW",
+                "Q/Q4/2020-W53.md",
+                "Q/Q1/2020-W53.md",
+                "Q/Q2/2020-W53.md",
+            ),
+            (
+                "YYYY-MM/GGGG-[W]WW",
+                "Q/2020-12/2020-W53.md",
+                "Q/2021-01/2020-W53.md",
+                "Q/2021-02/2020-W53.md",
             ),
         ] {
             let config = PeriodicNoteConfig {

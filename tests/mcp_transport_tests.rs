@@ -748,7 +748,7 @@ async fn file_size_limit_rejects_writes_before_the_destination_changes() {
     };
     let requests = [
         call(1, "note_write", "note.md", &oversized),
-        call(2, "note_create", "large.md", &oversized),
+        call(2, "note_create", "pending/group/large.md", &oversized),
         call(3, "note_insert", "note.md", &fits),
         call(4, "note_write", "exact.md", &fits),
     ];
@@ -766,7 +766,7 @@ async fn file_size_limit_rejects_writes_before_the_destination_changes() {
         std::fs::read_to_string(vault.path().join("note.md")).unwrap(),
         NOTE
     );
-    assert!(!vault.path().join("large.md").exists());
+    assert!(!vault.path().join("pending").exists());
     assert_eq!(
         std::fs::read_to_string(vault.path().join("exact.md")).unwrap(),
         fits

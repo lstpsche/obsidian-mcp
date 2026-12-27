@@ -259,6 +259,27 @@ exit 1
 }
 
 #[tokio::test]
+async fn remote_append_preserves_a_terminal_frontmatter_delimiter() {
+    let header = "---\r\ntags: [work]\r\n---";
+    let server = RemoteMcp::start_configured(false, |_, vault, _| {
+        std::fs::write(vault.join("draft.md"), header).unwrap();
+    })
+    .await;
+    server.ready().await;
+    let append = |text| server.tool("note_insert", json!({"path":"draft.md","content":text}));
+    let rejected = append("entry").await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    let file = server.vault.join("draft.md");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), header);
+    assert_success(&append("\r\nentry").await);
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        format!("{header}\r\nentry")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_reads_search_and_mutations_keep_generated_data_local() {
     let server = RemoteMcp::start(false).await;
     let read = server.tool("note_read", json!({"path":"note.md"})).await;
