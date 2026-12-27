@@ -44,7 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (args, access_options) = access_startup::AccessOptions::parse(std::env::args_os().skip(1))?;
     let cli = parse_cli_args(args.into_iter())?;
-    let mut config = Config::load(&cli)?;
+    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
+    let mut config = Config::load_for_mode(&cli, semantic_runtime_config.mode)?;
     let private_memory = std::env::var_os("OBSIDIAN_MEMORY_AUTHORIZER_URL").is_some()
         || std::env::var_os("OBSIDIAN_MEMORY_KEY_FILE").is_some();
     if private_memory && matches!(config.transport, Transport::Stdio) {
@@ -53,7 +54,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if private_memory && config.sftp_location()?.is_some() {
         return Err("private memory authorization requires a local vault source".into());
     }
-    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
     let access = access_options.configure(&mut config, &mut semantic_runtime_config)?;
     if private_memory && semantic_runtime_config.mode != SemanticMode::Local {
         return Err("private memory authorization requires OBSIDIAN_SEMANTIC_MODE=local".into());

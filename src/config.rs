@@ -477,6 +477,12 @@ impl Config {
     /// Priority for vault path: CLI positional arg > `OBSIDIAN_VAULT_PATH` env var.
     /// Priority for transport: `--http` flag > `OBSIDIAN_TRANSPORT` env var > default (stdio).
     pub fn load(cli: &CliArgs) -> Result<Self, String> {
+        Self::load_for_mode(cli, SemanticMode::Local)
+    }
+
+    /// Load server settings for a selected owner. Automatic mode can still
+    /// start the local model if the daemon becomes unavailable.
+    pub fn load_for_mode(cli: &CliArgs, mode: SemanticMode) -> Result<Self, String> {
         let vault_path = cli
             .vault_path
             .clone()
@@ -516,7 +522,7 @@ impl Config {
 
         let embeddings_model = owner_model_from_env(
             "OBSIDIAN_EMBEDDINGS_MODEL",
-            embeddings && cfg!(has_embeddings),
+            embeddings && cfg!(has_embeddings) && mode != SemanticMode::Daemon,
         )?;
 
         let hybrid_alpha = std::env::var("OBSIDIAN_SEMANTIC_ALPHA")
