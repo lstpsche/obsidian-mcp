@@ -17,9 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(feature = "embeddings-api")]
 use super::embedding_input::ApiRequestOptions;
 use super::embedding_input::{self, EmbeddingInputPolicy, EmbeddingRequestLimits, TokenCounter};
-use crate::config::EmbeddingProvider;
+use crate::config::{EmbeddingProvider, resolve_provider};
 use crate::error::{VaultError, VaultResult};
 use sha2::{Digest, Sha256};
+
+#[cfg(feature = "embeddings-api")]
+mod api_response;
 
 const CACHE_MAGIC: [u8; 8] = *b"OBSMCPEM";
 const CACHE_SCHEMA_VERSION: u16 = 2;
@@ -1310,6 +1313,7 @@ enum EmbeddingPurpose {
 struct ApiEmbeddingRequest {
     texts: Vec<String>,
     purpose: EmbeddingPurpose,
+    expected_dimension: Option<usize>,
     owner_live: Option<Arc<AtomicBool>>,
     authorization: Option<EmbeddingAuthorization>,
     retry_deadline: Option<std::time::Instant>,
@@ -1370,6 +1374,8 @@ impl ApiEmbeddingClient {
                             ApiEmbeddingBody::new(&model, &texts, &options, request.purpose),
                             ApiRequestPolicy {
                                 retry_deadline: request.retry_deadline,
+                                request_timeout: Some(timeout),
+                                expected_dimension: request.expected_dimension,
                                 owner_live: request.owner_live.as_ref(),
                                 authorization: request.authorization.as_ref(),
                             },
@@ -1399,13 +1405,14 @@ impl ApiEmbeddingClient {
 
     #[cfg(test)]
     fn embed_batch(&self, texts: &[&str]) -> VaultResult<Vec<Vec<f32>>> {
-        self.request(texts, EmbeddingPurpose::Document, None, None)
+        self.request(texts, EmbeddingPurpose::Document, None, None, None)
     }
 
     fn request(
         &self,
         texts: &[&str],
         purpose: EmbeddingPurpose,
+        expected_dimension: Option<usize>,
         owner_live: Option<&Arc<AtomicBool>>,
         authorization: Option<&EmbeddingAuthorization>,
     ) -> VaultResult<Vec<Vec<f32>>> {
@@ -1419,6 +1426,7 @@ impl ApiEmbeddingClient {
         let mut request = ApiEmbeddingRequest {
             texts: texts.iter().map(|text| (*text).to_string()).collect(),
             purpose,
+            expected_dimension,
             owner_live: owner_live.cloned(),
             authorization: authorization.cloned(),
             retry_deadline,
@@ -1572,7 +1580,7 @@ impl EmbeddingModel {
             }
             #[cfg(feature = "embeddings-api")]
             EmbeddingBackend::Api(client) => {
-                client.request(texts, _purpose, owner_live, authorization)?
+                client.request(texts, _purpose, Some(self.dim), owner_live, authorization)?
             }
         };
         validate_embedding_batch(vectors, texts.len(), self.dim)
@@ -1645,25 +1653,28 @@ impl EmbeddingModel {
         let model_name = model_name.to_owned();
         let timeout =
             crate::config::embedding_api_timeout_from_env().map_err(VaultError::Embedding)?;
+        let configured_dimension = crate::config::optional_env("OBSIDIAN_EMBEDDING_DIM")
+            .map_err(VaultError::EmbeddingConfiguration)?;
+        let configured_dimension = parse_api_dimension(configured_dimension.as_deref())?;
 
         tokio::task::spawn_blocking(move || {
             let api_key = zeroize::Zeroizing::new(
-                read_env_with_fallback("OBSIDIAN_EMBEDDING_API_KEY", "OPENAI_API_KEY").ok_or_else(
-                    || {
+                read_env_with_fallback("OBSIDIAN_EMBEDDING_API_KEY", "OPENAI_API_KEY")?
+                    .ok_or_else(|| {
                         VaultError::Embedding(
                             "API key required: set OBSIDIAN_EMBEDDING_API_KEY or OPENAI_API_KEY"
                                 .into(),
                         )
-                    },
-                )?,
+                    })?,
             );
 
             let base_url = embedding_input::normalize_api_base(
-                &read_env_with_fallback("OBSIDIAN_EMBEDDING_API_BASE", "OPENAI_BASE_URL")
+                &read_env_with_fallback("OBSIDIAN_EMBEDDING_API_BASE", "OPENAI_BASE_URL")?
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             )?;
 
-            let model = read_env_with_fallback("OBSIDIAN_EMBEDDING_API_MODEL", "OPENAI_MODEL")
+            let model = crate::config::api_model_from_env()
+                .map_err(VaultError::EmbeddingConfiguration)?
                 .unwrap_or(model_name);
             let contract = embedding_input::ApiInputContract::from_env(&base_url, &model)?;
             let client = build_api_client(timeout)?;
@@ -1680,7 +1691,7 @@ impl EmbeddingModel {
                 base_url,
                 model,
                 contract,
-                parse_usize_env("OBSIDIAN_EMBEDDING_DIM"),
+                configured_dimension,
                 authorization.as_ref(),
             )
         })
@@ -1725,11 +1736,6 @@ impl EmbeddingModel {
             }
         }
         let dim = match (configured_dimension, requested_dimension) {
-            (Some(0), _) => {
-                return Err(VaultError::Embedding(
-                    "OBSIDIAN_EMBEDDING_DIM must be greater than zero".into(),
-                ));
-            }
             (Some(d), None) => {
                 tracing::info!(dim = d, "using explicit embedding dimension");
                 d
@@ -1915,35 +1921,22 @@ fn resolve_local_model(
     Ok((model, canonical_model, dimension))
 }
 
-// ── Provider resolution ────────────────────────────────────────────────
-
-fn resolve_provider(explicit: Option<EmbeddingProvider>) -> EmbeddingProvider {
-    if let Some(p) = explicit {
-        return p;
-    }
-
-    let has_local = cfg!(feature = "embeddings");
-    let has_api = cfg!(feature = "embeddings-api");
-
-    match (has_local, has_api) {
-        (true, _) => EmbeddingProvider::Local,
-        (false, true) => EmbeddingProvider::Api,
-        (false, false) => unreachable!("embeddings module compiled without any backend"),
-    }
-}
-
 // ── API client helpers ─────────────────────────────────────────────────
 
 #[cfg(feature = "embeddings-api")]
 fn build_api_client(timeout: std::time::Duration) -> Result<reqwest::blocking::Client, VaultError> {
-    let mut builder = reqwest::blocking::ClientBuilder::new().timeout(timeout);
+    // The verified endpoint owns the request. A redirect could replay note or query bytes.
+    let mut builder = reqwest::blocking::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
 
-    if let Ok(cert_path) = std::env::var("OBSIDIAN_EMBEDDING_CA_CERT") {
-        let cert_pem = std::fs::read(&cert_path).map_err(|e| {
-            VaultError::Embedding(format!("failed to read CA cert {cert_path}: {e}"))
+    if let Some(cert_path) = std::env::var_os("OBSIDIAN_EMBEDDING_CA_CERT") {
+        let cert_pem = std::fs::read(cert_path).map_err(|e| {
+            VaultError::Embedding(format!("failed to read OBSIDIAN_EMBEDDING_CA_CERT: {e}"))
         })?;
-        let cert = reqwest::Certificate::from_pem(&cert_pem)
-            .map_err(|e| VaultError::Embedding(format!("invalid CA cert: {e}")))?;
+        let cert = reqwest::Certificate::from_pem(&cert_pem).map_err(|e| {
+            VaultError::Embedding(format!("invalid OBSIDIAN_EMBEDDING_CA_CERT: {e}"))
+        })?;
         builder = builder.add_root_certificate(cert);
     }
 
@@ -1967,7 +1960,7 @@ fn probe_api_dimension(
     client: &ApiEmbeddingClient,
     authorization: Option<&EmbeddingAuthorization>,
 ) -> Result<usize, VaultError> {
-    let vecs = client.request(&["dim"], EmbeddingPurpose::Query, None, authorization)?;
+    let vecs = client.request(&["dim"], EmbeddingPurpose::Query, None, None, authorization)?;
     let first = vecs
         .first()
         .ok_or_else(|| VaultError::Embedding("dimension probe returned empty result".into()))?;
@@ -2035,6 +2028,8 @@ fn api_retry_timeout() -> VaultError {
 #[derive(Default)]
 struct ApiRequestPolicy<'a> {
     retry_deadline: Option<std::time::Instant>,
+    request_timeout: Option<std::time::Duration>,
+    expected_dimension: Option<usize>,
     owner_live: Option<&'a Arc<AtomicBool>>,
     authorization: Option<&'a EmbeddingAuthorization>,
 }
@@ -2088,6 +2083,8 @@ fn embed_batch_api_with_policy(
 ) -> Result<Vec<Vec<f32>>, VaultError> {
     let ApiRequestPolicy {
         retry_deadline,
+        request_timeout,
+        expected_dimension,
         owner_live,
         authorization,
     } = policy;
@@ -2096,12 +2093,11 @@ fn embed_batch_api_with_policy(
         authorization,
     )?);
     let url = format!("{}/embeddings", base_url.trim_end_matches('/'));
+    let response_limit = api_response_limit(body.input.len(), expected_dimension);
 
     let mut attempts = 0;
     loop {
-        let mut request = client
-            .post(&url)
-            .header("Authorization", format!("Bearer {api_key}"));
+        let mut request = client.post(&url).bearer_auth(api_key);
         request = if owner_live.is_some() || authorization.is_some() {
             let bytes = body.encode()?;
             let size = bytes.len() as u64;
@@ -2122,6 +2118,9 @@ fn embed_batch_api_with_policy(
                 return Err(api_retry_timeout());
             }
             request = request.timeout(remaining);
+        } else if let Some(timeout) = request_timeout {
+            // The blocking reader has a per-read timeout. Bound the full document request too.
+            request = request.timeout(timeout);
         }
         drop(document_admission(
             owner_live.map(Arc::as_ref),
@@ -2132,18 +2131,33 @@ fn embed_batch_api_with_policy(
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
-                    match response.bytes() {
-                        Ok(bytes) => {
-                            let resp: serde_json::Value =
-                                serde_json::from_slice(&bytes).map_err(|_| {
-                                    VaultError::Embedding(
-                                        "embedding API returned invalid JSON".into(),
-                                    )
-                                })?;
-                            return parse_embedding_response(&resp, body.input.len());
+                    let length = response.content_length();
+                    if let Some(size) = length {
+                        check_api_response_size(size, response_limit)?;
+                    }
+                    let read_limit = (response_limit as u64).saturating_add(1);
+                    // Avoid repeated growth without reserving more than one
+                    // request's budget up front, even for a very large batch.
+                    let capacity = length
+                        .unwrap_or(read_limit)
+                        .min(embedding_input::MAX_EMBEDDING_REQUEST_BYTES as u64);
+                    let mut bytes = Vec::with_capacity(capacity as usize);
+                    match response.take(read_limit).read_to_end(&mut bytes) {
+                        Ok(size) => {
+                            check_api_response_size(size as u64, response_limit)?;
+                            return api_response::parse(
+                                &bytes,
+                                body.input.len(),
+                                expected_dimension,
+                            );
                         }
                         Err(error) => {
-                            let detail = if error.is_timeout() {
+                            let detail = if error.kind() == std::io::ErrorKind::TimedOut
+                                || error
+                                    .get_ref()
+                                    .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                                    .is_some_and(reqwest::Error::is_timeout)
+                            {
                                 "response body timed out"
                             } else {
                                 "response body read failed"
@@ -2152,6 +2166,12 @@ fn embed_batch_api_with_policy(
                         }
                     }
                 } else {
+                    let mut message = format!("embedding API returned HTTP status {status}");
+                    if status.is_redirection() {
+                        message.push_str(
+                            ". Redirects are disabled. Configure the final API base URL.",
+                        );
+                    }
                     let retry_after = response
                         .headers()
                         .get("retry-after")
@@ -2159,7 +2179,7 @@ fn embed_batch_api_with_policy(
                         .and_then(|value| value.parse::<u64>().ok())
                         .map(std::time::Duration::from_secs);
                     (
-                        format!("embedding API returned HTTP status {status}"),
+                        message,
                         status.as_u16() == 429 || status.is_server_error(),
                         retry_after,
                     )
@@ -2202,83 +2222,24 @@ fn embed_batch_api_with_policy(
     }
 }
 
-/// Parse an OpenAI-compatible embedding API response into embedding vectors.
-///
-/// Providers may either omit every `index` and preserve array order, or include
-/// a complete unique index set. Mixed or partial responses are rejected.
+/// Allow a metadata envelope, per-row framing and decimal values with exponents.
+/// The first probe has no verified dimension yet.
 #[cfg(feature = "embeddings-api")]
-fn parse_embedding_response(
-    resp: &serde_json::Value,
-    expected_count: usize,
-) -> Result<Vec<Vec<f32>>, VaultError> {
-    let data = resp["data"]
-        .as_array()
-        .ok_or_else(|| VaultError::Embedding("missing 'data' array in API response".into()))?;
-    if data.len() != expected_count {
-        return Err(VaultError::Embedding(format!(
-            "embedding API returned {} vectors for {expected_count} inputs",
-            data.len()
-        )));
-    }
+fn api_response_limit(count: usize, dimension: Option<usize>) -> usize {
+    let components = dimension.unwrap_or(MAX_CACHE_DIMENSION).saturating_mul(32);
+    (128 * 1024usize).saturating_add(count.saturating_mul(256usize.saturating_add(components)))
+}
 
-    let indexed_response = data.first().is_some_and(|item| !item["index"].is_null());
-
-    let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
-    for (array_pos, item) in data.iter().enumerate() {
-        let has_index = !item["index"].is_null();
-        if has_index != indexed_response {
-            return Err(VaultError::Embedding(
-                "embedding API returned mixed indexed and unindexed items".into(),
-            ));
-        }
-        let idx = if indexed_response {
-            let raw = item["index"].as_u64().ok_or_else(|| {
-                VaultError::Embedding("embedding response index must be an unsigned integer".into())
-            })?;
-            usize::try_from(raw).map_err(|_| {
-                VaultError::Embedding("embedding response index is out of range".into())
-            })?
-        } else {
-            array_pos
-        };
-        if idx >= expected_count {
-            return Err(VaultError::Embedding(format!(
-                "embedding response index {idx} is out of range for {expected_count} inputs"
-            )));
-        }
-        let vec = item["embedding"]
-            .as_array()
-            .ok_or_else(|| {
-                VaultError::Embedding("missing 'embedding' array in response item".into())
-            })?
-            .iter()
-            .map(|v| {
-                v.as_f64()
-                    .ok_or_else(|| {
-                        VaultError::Embedding("non-numeric value in embedding vector".into())
-                    })
-                    .and_then(|f| {
-                        let value = f as f32;
-                        value.is_finite().then_some(value).ok_or_else(|| {
-                            VaultError::Embedding("non-finite value in embedding vector".into())
-                        })
-                    })
-            })
-            .collect::<Result<Vec<f32>, _>>()?;
-        indexed.push((idx, vec));
+#[cfg(feature = "embeddings-api")]
+fn check_api_response_size(bytes: u64, limit: usize) -> VaultResult<()> {
+    if bytes > limit as u64 {
+        return Err(VaultError::SemanticResourceLimit {
+            resource: "embedding API response bytes".into(),
+            actual: usize::try_from(bytes).unwrap_or(usize::MAX),
+            limit,
+        });
     }
-
-    if indexed_response {
-        indexed.sort_unstable_by_key(|(idx, _)| *idx);
-        for (expected, (actual, _)) in indexed.iter().enumerate() {
-            if *actual != expected {
-                return Err(VaultError::Embedding(format!(
-                    "embedding response indices are not unique and contiguous: expected {expected}, got {actual}"
-                )));
-            }
-        }
-    }
-    Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
+    Ok(())
 }
 
 pub(crate) fn validate_embedding_batch(
@@ -2301,19 +2262,30 @@ pub(crate) fn validate_embedding_batch(
 // ── Env var helpers (API backend) ──────────────────────────────────────
 
 #[cfg(feature = "embeddings-api")]
-fn read_env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
-    let read_trimmed = |var: &str| {
-        std::env::var(var)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    read_trimmed(primary).or_else(|| read_trimmed(fallback))
+fn read_env_with_fallback(primary: &str, fallback: &str) -> VaultResult<Option<String>> {
+    crate::config::first_nonblank(
+        [primary, fallback]
+            .into_iter()
+            .map(crate::config::optional_env),
+    )
+    .map_err(VaultError::EmbeddingConfiguration)
 }
 
 #[cfg(feature = "embeddings-api")]
-fn parse_usize_env(var_name: &str) -> Option<usize> {
-    std::env::var(var_name).ok()?.trim().parse::<usize>().ok()
+fn parse_api_dimension(raw: Option<&str>) -> VaultResult<Option<usize>> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_CACHE_DIMENSION).contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            VaultError::EmbeddingConfiguration(format!(
+                "OBSIDIAN_EMBEDDING_DIM must be an integer in 1..={MAX_CACHE_DIMENSION}"
+            ))
+        })
 }
 
 /// A checkpoint path below an explicitly selected, already-open data root.
@@ -3691,13 +3663,14 @@ mod tests {
     #[cfg(feature = "embeddings-api")]
     mod api_response_tests {
         use super::*;
-        use std::sync::{LazyLock, Mutex};
 
-        static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-        fn with_env_lock<F: FnOnce()>(f: F) {
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            f();
+        fn read_api_request(stream: &mut std::net::TcpStream) -> serde_json::Value {
+            crate::test_helpers::read_http_request_headers(stream);
+            serde_json::Deserializer::from_reader(stream)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap()
         }
 
         fn api_fixture(
@@ -3721,13 +3694,7 @@ mod tests {
                 let mut requests = Vec::new();
                 for (status, retry_after, body, declared_bytes) in responses {
                     let (mut stream, _) = listener.accept().unwrap();
-                    crate::test_helpers::read_http_request_headers(&mut stream);
-                    let request = serde_json::Deserializer::from_reader(&mut stream)
-                        .into_iter::<serde_json::Value>()
-                        .next()
-                        .unwrap()
-                        .unwrap();
-                    requests.push(request);
+                    requests.push(read_api_request(&mut stream));
                     let response = format!(
                         "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: {retry_after}\r\nConnection: close\r\n\r\n{body}",
                         declared_bytes.unwrap_or(body.len()),
@@ -3872,22 +3839,23 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let base = format!("http://{}/v1", listener.local_addr().unwrap());
-            for dimension in [0, MAX_CACHE_DIMENSION + 1] {
-                let error =
-                    api_fixture_model(&base, Some(dimension), std::time::Duration::from_secs(2))
-                        .err()
-                        .unwrap();
-                let expected = if dimension == 0 {
-                    "OBSIDIAN_EMBEDDING_DIM must be greater than zero"
-                } else {
-                    "embedding dimension is outside supported bounds (1..=65536)"
-                };
-                assert!(error.to_string().contains(expected), "{error}");
-                assert_eq!(
-                    listener.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-            }
+            let error = api_fixture_model(
+                &base,
+                Some(MAX_CACHE_DIMENSION + 1),
+                std::time::Duration::from_secs(2),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("embedding dimension is outside supported bounds (1..=65536)"),
+                "{error}"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
             let model = api_fixture_model(
                 &base,
                 Some(MAX_CACHE_DIMENSION),
@@ -4107,6 +4075,11 @@ mod tests {
                 (401, String::new()),
                 (200, "invalid JSON".into()),
                 (200, r#"{"data":[{"embedding":[1.0]}]}"#.into()),
+                (200, r#"{"data":[{"embedding":[1,0,0]}]}"#.into()),
+                (
+                    200,
+                    r#"{"data":[{"embedding":[1,0]},{"embedding":[0,1]}]}"#.into(),
+                ),
             ] {
                 let (base, server) = api_fixture(vec![(status, "0", body)]);
                 let model =
@@ -4126,11 +4099,230 @@ mod tests {
         }
 
         #[test]
+        fn api_response_budget_scales_with_the_actual_batch_and_dimension() {
+            assert_eq!(
+                api_response_limit(1, None),
+                api_response_limit(1, Some(MAX_CACHE_DIMENSION))
+            );
+            assert!(api_response_limit(1, Some(2)) < api_response_limit(1, None));
+            let per_component = "-1.7976931348623157e-308, ".len();
+            assert!(api_response_limit(2048, Some(3072)) > 2048 * 3072 * per_component);
+        }
+
+        #[test]
+        fn api_response_checks_each_bound_before_decoding_more_values() {
+            // A later type error must not mask an earlier excess or short row.
+            for (bytes, count, reason) in [
+                (
+                    br#"{"data":[{"embedding":[1,0,0,"private"]}]}"#.as_slice(),
+                    1,
+                    "expected 2, got at least 3",
+                ),
+                (
+                    br#"{"data":[{"embedding":[1,0]},{"embedding":["private"]}]}"#,
+                    1,
+                    "extra vector",
+                ),
+                (
+                    br#"{"data":[{"embedding":[1]},{"embedding":["private"]}]}"#,
+                    2,
+                    "expected 2, got 1",
+                ),
+            ] {
+                let error = api_response::parse(bytes, count, Some(2)).unwrap_err();
+                assert!(matches!(error, VaultError::Embedding(_)));
+                assert!(error.to_string().contains(reason), "{error}");
+                assert!(!format!("{error:?}").contains("private"));
+            }
+        }
+
+        #[test]
+        fn api_response_allows_the_largest_supported_dimension_probe() {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "data": [{"embedding": vec![0; MAX_CACHE_DIMENSION]}]
+            }))
+            .unwrap();
+            let vectors = api_response::parse(&bytes, 1, None).unwrap();
+            assert_eq!(vectors[0].len(), MAX_CACHE_DIMENSION);
+        }
+
+        #[test]
+        fn api_rejects_oversized_content_lengths_without_retrying_or_reading_the_body() {
+            for dimension in [None, Some(2)] {
+                let limit = api_response_limit(1, dimension);
+                let (base, server) = api_fixture_with_content_lengths(vec![(
+                    200,
+                    "0",
+                    String::new(),
+                    Some(limit + 1),
+                )]);
+                let result = api_fixture_model(&base, dimension, std::time::Duration::from_secs(2))
+                    .and_then(|model| model.embed_query("test-query"));
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error,
+                        VaultError::SemanticResourceLimit { actual, limit: ceiling, .. }
+                            if actual == limit + 1 && ceiling == limit
+                    ),
+                    "{error}"
+                );
+                assert_eq!(server.join().unwrap().len(), 1);
+            }
+        }
+
+        #[test]
+        fn api_document_response_limit_includes_streamed_bytes() {
+            use std::io::Write;
+            let limit = api_response_limit(1, Some(2));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                // The client must stop after the first excess byte, even when
+                // the stream has more data waiting.
+                for size in [limit, limit + 128] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_api_request(&mut stream);
+                    let body = r#"{"data":[{"embedding":[1,0]}],"ignored":"test-secret"}"#;
+                    let padding = " ".repeat(size - body.len());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n{:x}\r\n{padding}\r\n0\r\n\r\n",
+                        body.len(),
+                        padding.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            let model =
+                api_fixture_model(&base, Some(2), std::time::Duration::from_secs(2)).unwrap();
+            assert_eq!(model.embed_one("document").unwrap(), vec![1.0, 0.0]);
+            let (submitted, result) = Embedder::embed_next_batch(
+                &model,
+                &["document"],
+                &Arc::new(AtomicBool::new(true)),
+                None,
+                &[],
+            );
+            assert_eq!(submitted, 1);
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error,
+                    VaultError::SemanticResourceLimit { actual, limit: ceiling, .. }
+                        if actual == limit + 1 && ceiling == limit
+                ),
+                "{error}"
+            );
+            assert!(!format!("{error:?}").contains("test-secret"));
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn api_document_timeout_spans_the_complete_response_body() {
+            use std::{io::Write, time::Duration};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_api_request(&mut stream);
+                let body = br#"{"data":[{"embedding":[1,0]}]}"#;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len() + 10,
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                // Every read can complete within the timeout, but the body cannot.
+                for _ in 0..10 {
+                    if stream.write_all(b" ").is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                let _ = stream.write_all(body);
+            });
+            let model = api_fixture_model(&base, Some(2), Duration::from_millis(400)).unwrap();
+            let error = model.embed_one("document").unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    VaultError::EmbeddingRequest {
+                        retryable: true,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("response body timed out"),
+                "{error}"
+            );
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn api_response_errors_omit_provider_fields_and_values() {
+            for bytes in [
+                br#"{"data":[{"index":"test-secret","embedding":[1,0]}]}"#.as_slice(),
+                br#"{"data":[{"embedding":["test-secret",0]}]}"#,
+                br#"{"data":[{"embedding":[1e100],"private":"test-secret"}]}"#,
+                br#"{"data":[{"embedding":[0.1,0.2]}],"private":"test-secret"} junk"#,
+            ] {
+                let error = api_response::parse(bytes, 1, None).unwrap_err();
+                assert!(matches!(error, VaultError::Embedding(_)), "{error}");
+                assert!(!format!("{error:?}").contains("test-secret"));
+            }
+        }
+
+        #[test]
+        fn api_response_requires_objects_and_complete_named_fields() {
+            for bytes in [
+                br#"[[{"embedding":[1,0]}]]"#.as_slice(),
+                br#"{"data":[[0,[1,0]]]}"#,
+                br#"{"data":[{"embedding":[1,0],"index":-1}]}"#,
+                br#"{"data":[{"embedding":[1,0],"index":1.0}]}"#,
+                br#"{"data":[{"embedding":[1,0],"index":null,"index":0}]}"#,
+                br#"{"data":[{"embedding":[1,0],"embedding":[0,1]}]}"#,
+                br#"{"data":[{"embedding":[1,0]}],"data":[]}"#,
+                br#"{"data":[{"embedding":[1,0]},{"embedding":[0,1]}]}"#,
+            ] {
+                assert!(api_response::parse(bytes, 1, None).is_err());
+            }
+        }
+
+        #[test]
+        fn api_response_ignores_metadata_and_preserves_vector_order_and_precision() {
+            let bytes = br#"{
+                "usage":{"tokens":4},
+                "data":[{"index":null,"object":"embedding","embedding":[
+                    -0.0,1.00000006,-1e-45,3.14159265358979,
+                    1152921573326323713,-1152921573326323713
+                ]}]
+            }"#;
+            let result = api_response::parse(bytes, 1, None).unwrap();
+            let original: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let expected = original["data"][0]["embedding"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (v.as_f64().unwrap() as f32).to_bits())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                result[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        fn parse_response_fixture(
+            value: &serde_json::Value,
+            expected_count: usize,
+        ) -> VaultResult<Vec<Vec<f32>>> {
+            api_response::parse(&serde_json::to_vec(value).unwrap(), expected_count, None)
+        }
+
+        #[test]
         fn parse_valid_single_embedding() {
             let resp = serde_json::json!({
                 "data": [{"embedding": [0.1, 0.2, 0.3]}]
             });
-            let result = parse_embedding_response(&resp, 1).unwrap();
+            let result = parse_response_fixture(&resp, 1).unwrap();
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].len(), 3);
             assert!((result[0][0] - 0.1).abs() < 1e-6);
@@ -4144,7 +4336,7 @@ mod tests {
                     {"embedding": [0.3, 0.4]}
                 ]
             });
-            let result = parse_embedding_response(&resp, 2).unwrap();
+            let result = parse_response_fixture(&resp, 2).unwrap();
             assert_eq!(result.len(), 2);
             assert_eq!(result[0], vec![0.1f32, 0.2]);
             assert_eq!(result[1], vec![0.3f32, 0.4]);
@@ -4153,7 +4345,7 @@ mod tests {
         #[test]
         fn parse_missing_data_field() {
             let resp = serde_json::json!({"object": "list"});
-            let err = parse_embedding_response(&resp, 1).unwrap_err();
+            let err = parse_response_fixture(&resp, 1).unwrap_err();
             assert!(err.to_string().contains("missing 'data' array"));
         }
 
@@ -4162,7 +4354,7 @@ mod tests {
             let resp = serde_json::json!({
                 "data": [{"index": 0}]
             });
-            let err = parse_embedding_response(&resp, 1).unwrap_err();
+            let err = parse_response_fixture(&resp, 1).unwrap_err();
             assert!(err.to_string().contains("missing 'embedding' array"));
         }
 
@@ -4171,7 +4363,7 @@ mod tests {
             let resp = serde_json::json!({
                 "data": [{"embedding": [0.1, "bad", 0.3]}]
             });
-            let err = parse_embedding_response(&resp, 1).unwrap_err();
+            let err = parse_response_fixture(&resp, 1).unwrap_err();
             assert!(err.to_string().contains("non-numeric value"));
         }
 
@@ -4183,7 +4375,7 @@ mod tests {
                     {"index": 0, "embedding": [0.1, 0.2]}
                 ]
             });
-            let result = parse_embedding_response(&resp, 2).unwrap();
+            let result = parse_response_fixture(&resp, 2).unwrap();
             assert_eq!(result.len(), 2);
             assert_eq!(result[0], vec![0.1f32, 0.2]);
             assert_eq!(result[1], vec![0.3f32, 0.4]);
@@ -4197,7 +4389,7 @@ mod tests {
                     {"embedding": [0.3, 0.4]}
                 ]
             });
-            let result = parse_embedding_response(&resp, 2).unwrap();
+            let result = parse_response_fixture(&resp, 2).unwrap();
             assert_eq!(result[0], vec![0.1f32, 0.2]);
             assert_eq!(result[1], vec![0.3f32, 0.4]);
         }
@@ -4205,7 +4397,7 @@ mod tests {
         #[test]
         fn parse_empty_data_array() {
             let resp = serde_json::json!({"data": []});
-            let result = parse_embedding_response(&resp, 0).unwrap();
+            let result = parse_response_fixture(&resp, 0).unwrap();
             assert!(result.is_empty());
         }
 
@@ -4214,7 +4406,7 @@ mod tests {
             let resp = serde_json::json!({
                 "data": [{"embedding": []}]
             });
-            let result = parse_embedding_response(&resp, 1).unwrap();
+            let result = parse_response_fixture(&resp, 1).unwrap();
             assert_eq!(result.len(), 1);
             assert!(result[0].is_empty());
         }
@@ -4224,7 +4416,7 @@ mod tests {
             let resp = serde_json::json!({
                 "data": [{"embedding": [0.1, 0.2]}]
             });
-            let error = parse_embedding_response(&resp, 2).err().unwrap();
+            let error = parse_response_fixture(&resp, 2).err().unwrap();
             assert!(error.to_string().contains("1 vectors for 2 inputs"));
         }
 
@@ -4236,7 +4428,7 @@ mod tests {
                     {"embedding": [0.3, 0.4]}
                 ]
             });
-            let error = parse_embedding_response(&resp, 2).err().unwrap();
+            let error = parse_response_fixture(&resp, 2).err().unwrap();
             assert!(error.to_string().contains("mixed indexed and unindexed"));
         }
 
@@ -4248,7 +4440,7 @@ mod tests {
                     {"index": 0, "embedding": [0.3, 0.4]}
                 ]
             });
-            let error = parse_embedding_response(&resp, 2).err().unwrap();
+            let error = parse_response_fixture(&resp, 2).err().unwrap();
             assert!(error.to_string().contains("not unique and contiguous"));
         }
 
@@ -4260,7 +4452,7 @@ mod tests {
                     {"index": 2, "embedding": [0.3, 0.4]}
                 ]
             });
-            let error = parse_embedding_response(&resp, 2).err().unwrap();
+            let error = parse_response_fixture(&resp, 2).err().unwrap();
             assert!(error.to_string().contains("out of range"));
         }
 
@@ -4303,22 +4495,9 @@ mod tests {
 
         #[test]
         fn api_http_error_does_not_expose_url_key_body_or_input() {
-            use std::io::{Read as _, Write as _};
-
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                let _ = stream.read(&mut request);
-                let body = r#"{"error":"provider echoed sensitive note body and api-secret"}"#;
-                let response = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            });
-            let base_url = format!("http://{address}/secret-url-component");
+            let body = r#"{"error":"provider echoed sensitive note body and api-secret"}"#;
+            let (base, server) = api_fixture(vec![(400, "0", body.into())]);
+            let base_url = format!("{base}/secret-url-component");
             let client = build_api_client(std::time::Duration::from_secs(30)).unwrap();
 
             let error = embed_batch_api(
@@ -4336,6 +4515,46 @@ mod tests {
             assert!(!error.contains("api-secret"));
             assert!(!error.contains("sensitive note body"));
             server.join().unwrap();
+        }
+
+        #[test]
+        fn api_redirect_does_not_forward_the_request_to_another_endpoint() {
+            use std::io::Write;
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let target = TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let location = format!("http://{}/test-secret", target.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_api_request(&mut stream);
+                assert_eq!(request["input"], serde_json::json!(["test-query"]));
+                write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let model =
+                api_fixture_model(&base, Some(2), std::time::Duration::from_secs(2)).unwrap();
+            let error = model.embed_query("test-query").unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                target.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(matches!(
+                error,
+                VaultError::EmbeddingRequest {
+                    retryable: false,
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("HTTP status 307"));
+            assert!(error.to_string().contains("final API base URL"));
+            assert!(!error.to_string().contains("test-secret"));
         }
 
         #[test]
@@ -4381,13 +4600,7 @@ mod tests {
                 let mut streams = Vec::new();
                 for _ in 0..ApiEmbeddingClient::WORKER_COUNT {
                     let (mut stream, _) = listener.accept().unwrap();
-                    stream.set_read_timeout(Some(deadline)).unwrap();
-                    crate::test_helpers::read_http_request_headers(&mut stream);
-                    let payload = serde_json::Deserializer::from_reader(&mut stream)
-                        .into_iter::<serde_json::Value>()
-                        .next()
-                        .unwrap()
-                        .unwrap();
+                    let payload = read_api_request(&mut stream);
                     assert_eq!(payload["input"], serde_json::json!(["in flight"]));
                     streams.push(stream);
                 }
@@ -4421,6 +4634,7 @@ mod tests {
                     .send(ApiEmbeddingRequest {
                         texts: vec!["in flight".into()],
                         purpose: EmbeddingPurpose::Document,
+                        expected_dimension: Some(2),
                         owner_live: None,
                         authorization: None,
                         retry_deadline: None,
@@ -4436,6 +4650,7 @@ mod tests {
                 .try_send(ApiEmbeddingRequest {
                     texts: vec!["private queued document".into()],
                     purpose: EmbeddingPurpose::Document,
+                    expected_dimension: Some(2),
                     owner_live: Some(Arc::clone(&live)),
                     authorization: None,
                     retry_deadline: None,
@@ -4455,6 +4670,7 @@ mod tests {
                 .try_send(ApiEmbeddingRequest {
                     texts: vec!["private queued authorization".into()],
                     purpose: EmbeddingPurpose::Document,
+                    expected_dimension: Some(2),
                     owner_live: Some(Arc::new(AtomicBool::new(true))),
                     authorization: Some(authority.clone()),
                     retry_deadline: None,
@@ -4520,12 +4736,7 @@ mod tests {
                 let address = listener.local_addr().unwrap();
                 let server = std::thread::spawn(move || {
                     let (mut stream, _) = listener.accept().unwrap();
-                    crate::test_helpers::read_http_request_headers(&mut stream);
-                    serde_json::Deserializer::from_reader(&mut stream)
-                        .into_iter::<serde_json::Value>()
-                        .next()
-                        .unwrap()
-                        .unwrap();
+                    read_api_request(&mut stream);
                     let response = format!(
                         "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
@@ -4558,12 +4769,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 for _ in 0..2 {
                     let (mut stream, _) = listener.accept().unwrap();
-                    crate::test_helpers::read_http_request_headers(&mut stream);
-                    serde_json::Deserializer::from_reader(&mut stream)
-                        .into_iter::<serde_json::Value>()
-                        .next()
-                        .unwrap()
-                        .unwrap();
+                    read_api_request(&mut stream);
                     std::thread::sleep(Duration::from_millis(150));
                     let body = r#"{"data":[{"embedding":[1.0,0.0]}]}"#;
                     let response = format!(
@@ -4604,98 +4810,68 @@ mod tests {
         }
 
         #[test]
-        fn read_env_with_fallback_primary_wins() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::set_var("TEST_PRIMARY_KEY_A", "primary_value");
-                    std::env::set_var("TEST_FALLBACK_KEY_A", "fallback_value");
-                }
-                let result = read_env_with_fallback("TEST_PRIMARY_KEY_A", "TEST_FALLBACK_KEY_A");
-                assert_eq!(result, Some("primary_value".to_string()));
-                unsafe {
-                    std::env::remove_var("TEST_PRIMARY_KEY_A");
-                    std::env::remove_var("TEST_FALLBACK_KEY_A");
-                }
-            });
+        fn api_settings_use_the_first_nonblank_value() {
+            let primary = || Ok(Some(" primary ".into()));
+            let fallback = || Ok(Some(" fallback ".into()));
+            let blank = || Ok(Some("  ".into()));
+            for (values, expected) in [
+                ([primary(), fallback()], Some("primary")),
+                ([blank(), fallback()], Some("fallback")),
+                ([Ok(None), fallback()], Some("fallback")),
+                ([Ok(None), Ok(None)], None),
+                ([Ok(None), blank()], None),
+            ] {
+                assert_eq!(
+                    crate::config::first_nonblank(values).unwrap().as_deref(),
+                    expected
+                );
+            }
         }
 
         #[test]
-        fn read_env_with_fallback_uses_fallback() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::remove_var("TEST_PRIMARY_KEY_B");
-                    std::env::set_var("TEST_FALLBACK_KEY_B", "fallback_value");
-                }
-                let result = read_env_with_fallback("TEST_PRIMARY_KEY_B", "TEST_FALLBACK_KEY_B");
-                assert_eq!(result, Some("fallback_value".to_string()));
-                unsafe {
-                    std::env::remove_var("TEST_FALLBACK_KEY_B");
-                }
-            });
+        fn invalid_api_settings_fail_only_when_consulted() {
+            let invalid = || Err("invalid encoding".to_owned());
+            let valid = || Ok(Some("value".to_owned()));
+            assert_eq!(
+                crate::config::first_nonblank([valid(), invalid()])
+                    .unwrap()
+                    .as_deref(),
+                Some("value")
+            );
+            for pair in [[invalid(), valid()], [Ok(None), invalid()]] {
+                assert_eq!(crate::config::first_nonblank(pair), invalid());
+            }
         }
 
         #[test]
-        fn read_env_with_fallback_returns_none_when_both_missing() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::remove_var("TEST_PRIMARY_KEY_C");
-                    std::env::remove_var("TEST_FALLBACK_KEY_C");
-                }
-                let result = read_env_with_fallback("TEST_PRIMARY_KEY_C", "TEST_FALLBACK_KEY_C");
-                assert_eq!(result, None);
-            });
+        fn api_dimension_override_defaults_only_when_absent_or_blank() {
+            for value in [None, Some(""), Some(" \t ")] {
+                assert_eq!(parse_api_dimension(value).unwrap(), None);
+            }
+            assert_eq!(parse_api_dimension(Some(" 384 ")).unwrap(), Some(384));
+            assert_eq!(parse_api_dimension(Some("1")).unwrap(), Some(1));
+            let maximum = MAX_CACHE_DIMENSION.to_string();
+            assert_eq!(
+                parse_api_dimension(Some(&maximum)).unwrap(),
+                Some(MAX_CACHE_DIMENSION)
+            );
         }
 
         #[test]
-        fn read_env_with_fallback_ignores_empty_primary() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::set_var("TEST_PRIMARY_KEY_D", "  ");
-                    std::env::set_var("TEST_FALLBACK_KEY_D", "valid");
-                }
-                let result = read_env_with_fallback("TEST_PRIMARY_KEY_D", "TEST_FALLBACK_KEY_D");
-                assert_eq!(result, Some("valid".to_string()));
-                unsafe {
-                    std::env::remove_var("TEST_PRIMARY_KEY_D");
-                    std::env::remove_var("TEST_FALLBACK_KEY_D");
-                }
-            });
-        }
-
-        #[test]
-        fn parse_usize_env_valid() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::set_var("TEST_DIM_VALID", "384");
-                }
-                assert_eq!(parse_usize_env("TEST_DIM_VALID"), Some(384));
-                unsafe {
-                    std::env::remove_var("TEST_DIM_VALID");
-                }
-            });
-        }
-
-        #[test]
-        fn parse_usize_env_invalid() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::set_var("TEST_DIM_INVALID", "not_a_number");
-                }
-                assert_eq!(parse_usize_env("TEST_DIM_INVALID"), None);
-                unsafe {
-                    std::env::remove_var("TEST_DIM_INVALID");
-                }
-            });
-        }
-
-        #[test]
-        fn parse_usize_env_missing() {
-            with_env_lock(|| {
-                unsafe {
-                    std::env::remove_var("TEST_DIM_MISSING");
-                }
-                assert_eq!(parse_usize_env("TEST_DIM_MISSING"), None);
-            });
+        fn api_dimension_override_rejects_invalid_values_without_echoing_them() {
+            for value in [
+                "test-secret",
+                "0",
+                "-1",
+                "3.5",
+                "65537",
+                "18446744073709551616",
+            ] {
+                let error = parse_api_dimension(Some(value)).unwrap_err();
+                assert!(matches!(error, VaultError::EmbeddingConfiguration(_)));
+                assert!(error.to_string().contains("OBSIDIAN_EMBEDDING_DIM"));
+                assert!(!format!("{error:?}").contains("test-secret"));
+            }
         }
     }
 }

@@ -44,7 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (args, access_options) = access_startup::AccessOptions::parse(std::env::args_os().skip(1))?;
     let cli = parse_cli_args(args.into_iter())?;
-    let mut config = Config::load(&cli)?;
+    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
+    let mut config = Config::load_for_mode(&cli, semantic_runtime_config.mode)?;
     let private_memory = std::env::var_os("OBSIDIAN_MEMORY_AUTHORIZER_URL").is_some()
         || std::env::var_os("OBSIDIAN_MEMORY_KEY_FILE").is_some();
     if private_memory && matches!(config.transport, Transport::Stdio) {
@@ -53,12 +54,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if private_memory && config.sftp_location()?.is_some() {
         return Err("private memory authorization requires a local vault source".into());
     }
-    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
     let access = access_options.configure(&mut config, &mut semantic_runtime_config)?;
     if private_memory && semantic_runtime_config.mode != SemanticMode::Local {
         return Err("private memory authorization requires OBSIDIAN_SEMANTIC_MODE=local".into());
     }
     select_source_semantic_mode(&config, &mut semantic_runtime_config)?;
+    // Managed startup passes a string to the child, so check the original
+    // setting before it can be replaced by the passive configuration default.
+    if semantic_runtime_config.daemon_endpoint_override.is_none()
+        && (semantic_runtime_config.mode == SemanticMode::Daemon
+            || (semantic_runtime_config.mode == SemanticMode::Auto && config.watch))
+    {
+        obsidian_mcp::config::daemon_model_from_env()?;
+    }
     let memory_authorizer = memory_http::Authorizer::from_env()?;
     if memory_authorizer.is_some() && !config.http_host.is_loopback() {
         return Err("private memory HTTP reader must bind to loopback".into());
@@ -239,9 +247,13 @@ async fn serve_http(
             mcp_config,
         );
 
-    let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
-        .layer(middleware::from_fn(tool_filter_middleware));
+    let mcp_router =
+        Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                access_required || memory_required,
+                tool_filter_middleware,
+            ));
     let mcp_router = if let Some(authorizer) = memory_authorizer {
         mcp_router.layer(middleware::from_fn_with_state(
             (authorizer, Arc::clone(&sessions)),
@@ -301,47 +313,29 @@ async fn serve_http(
 }
 
 async fn tool_filter_middleware(
+    axum::extract::State(authenticated): axum::extract::State<bool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let authenticated = request
-        .extensions()
-        .get::<obsidian_mcp::access::store::AuthorizedClient>()
-        .is_some();
-    let disabled = match request.headers().get("X-Obsidian-Tools") {
-        Some(header) => {
-            let filter = header
-                .to_str()
-                .map_err(|error| format!("Invalid X-Obsidian-Tools encoding: {error}"))
-                .and_then(|raw| {
-                    if authenticated {
-                        ToolFilter::parse_authenticated(raw)
-                    } else {
-                        ToolFilter::parse(raw)
-                    }
-                });
-            match filter {
-                Ok(filter) => filter.disabled_tools(),
-                Err(error) => {
-                    if authenticated {
-                        tracing::warn!(
-                            category = "invalid_tools_filter",
-                            "rejected client tool filter"
-                        );
-                        return (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "Invalid X-Obsidian-Tools filter",
-                        )
-                            .into_response();
-                    }
-                    tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
-                    return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
-                }
-            }
+    let disabled = match ToolFilter::from_headers(request.headers(), authenticated) {
+        Ok(filter) => filter.disabled_tools(),
+        Err(_) if authenticated => {
+            tracing::warn!(
+                category = "invalid_tools_filter",
+                "rejected client tool filter"
+            );
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "Invalid X-Obsidian-Tools filter",
+            )
+                .into_response();
         }
-        None => HashSet::new(),
+        Err(error) => {
+            tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
+            return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
+        }
     };
 
     REQUEST_DISABLED_TOOLS

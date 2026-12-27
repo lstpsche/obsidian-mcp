@@ -362,7 +362,11 @@ impl StdioServer {
         api_port: u16,
         policy: ClientIndex<'_>,
     ) -> Self {
-        let mut child = mcp_command(root, home, endpoint, mode, api_port, policy)
+        Self::start_command(mcp_command(root, home, endpoint, mode, api_port, policy)).await
+    }
+
+    async fn start_command(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -521,6 +525,105 @@ async fn wait_for_health(child: &mut Child, client: &SemanticDaemonClient) {
     })
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_selected_owner_model_must_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let api = ControlledProvider::start(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let root = home.join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.md"), "quokka").unwrap();
+    let endpoint = isolated_endpoint(home);
+    let local = || {
+        mcp_command(
+            &root,
+            home,
+            &endpoint,
+            "local",
+            api.port,
+            ClientIndex {
+                max_input_tokens: 128,
+                watch: false,
+                exclude_paths: "",
+            },
+        )
+    };
+    let daemon = || daemon_command(&home.join("semantic"), &endpoint, api.port, 128, 2, "");
+    let invalid = std::ffi::OsStr::from_bytes(b"private-model-\xff");
+    let mut automatic = local();
+    automatic.env("OBSIDIAN_SEMANTIC_MODE", "auto");
+    let mut managed = local();
+    managed
+        .env("OBSIDIAN_SEMANTIC_MODE", "daemon")
+        .env_remove("OBSIDIAN_SEMANTIC_ENDPOINT")
+        .env("OBSIDIAN_SEMANTIC_DAEMON_PATH", home.join("missing"));
+    for (name, mut command) in [
+        ("OBSIDIAN_EMBEDDINGS_MODEL", local()),
+        ("OBSIDIAN_EMBEDDINGS_MODEL", automatic),
+        ("OBSIDIAN_SEMANTIC_MODEL", daemon()),
+        ("OBSIDIAN_SEMANTIC_MODEL", managed),
+    ] {
+        let output = timeout(
+            Duration::from_secs(10),
+            command
+                .env(name, invalid)
+                .env("OBSIDIAN_EMBEDDING_API_MODEL", " ")
+                .env_remove("OPENAI_MODEL")
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(name) && error.contains("UTF-8"), "{error}");
+        assert!(!error.contains("private-model"));
+    }
+    assert!(api.requests().is_empty());
+
+    let mut command = local();
+    command
+        .env("OBSIDIAN_EMBEDDINGS_MODEL", invalid)
+        .env("OBSIDIAN_EMBEDDING_API_MODEL", " ")
+        .env("OPENAI_MODEL", "mcp-local");
+    let mut server = StdioServer::start_command(command).await;
+    server.wait_for_ready("local").await;
+    server.stop().await;
+    assert_eq!(api.requests()[0]["model"], "mcp-local");
+
+    let mut child = daemon()
+        .env("OBSIDIAN_SEMANTIC_MODEL", invalid)
+        .env("OPENAI_MODEL", invalid)
+        .spawn()
+        .unwrap();
+    let client = SemanticDaemonClient::new(endpoint.clone(), DaemonConnectPolicy::default());
+    wait_for_health(&mut child, &client).await;
+    let mut command = local();
+    command
+        .env("OBSIDIAN_SEMANTIC_MODE", "daemon")
+        .env("OBSIDIAN_EMBEDDINGS_MODEL", invalid)
+        .env_remove("OBSIDIAN_EMBEDDING_API_MODEL")
+        .env_remove("OPENAI_MODEL");
+    let mut server = StdioServer::start_command(command).await;
+    let query = json!({"query":"quokka","top_k":1});
+    let first = server.tool("search_semantic", query.clone()).await;
+    if first.get("error").is_some() {
+        assert_warming(&first);
+    } else {
+        assert_note_found(&first);
+    }
+    server.wait_for_ready("daemon").await;
+    assert_note_found(&server.tool("search_semantic", query).await);
+    server.stop().await;
+    let requests = api.requests();
+    assert!(requests.len() >= 3);
+    assert!(requests[1..].iter().all(|r| r["model"] == "probe"));
+    child.kill().await.unwrap();
 }
 
 async fn tool_search(vault: &Vault, runtime: &SemanticRuntime, hybrid: bool) -> Value {

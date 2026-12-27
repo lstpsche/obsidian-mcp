@@ -57,11 +57,13 @@ These require a build with the `embeddings` or `embeddings-api` feature. Provide
 | `OBSIDIAN_EMBEDDING_API_BASE` | `https://api.openai.com/v1` | API base URL (fallback: `OPENAI_BASE_URL`) |
 | `OBSIDIAN_EMBEDDING_API_MODEL` | — | API model name. Falls back to `OPENAI_MODEL`, then to the owner's local model setting |
 | `OBSIDIAN_EMBEDDING_API_PROFILE` | — | Strict JSON [tokenizer/capacity profile](semantic-search.md#api-profiles) for the exact endpoint and model. Required except for official OpenAI models |
-| `OBSIDIAN_EMBEDDING_DIM` | *(probed)* | Expected API embedding dimension. Skips the probe unless the profile requests `dimensions`, in which case the values must agree |
+| `OBSIDIAN_EMBEDDING_DIM` | *(probed)* | Expected API dimension, a positive integer in the [supported range](semantic-runtime/README.md#semantic-limits). Unset or blank selects a probe. Invalid values fail before contacting the provider. A valid value skips the probe unless the profile requests `dimensions`, in which case the values must agree |
 | `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` | `30` | API request timeout in seconds; 1–86400 |
 | `OBSIDIAN_EMBEDDING_BATCH_SIZE` | `32` | Maximum notes per background reconciliation batch, for either backend; positive integer |
 | `OBSIDIAN_EMBEDDING_CA_CERT` | — | PEM CA certificate for API TLS |
 | `OBSIDIAN_EMBEDDING_TLS_VERIFY` | `true` | Set to `false` to skip TLS verification |
+
+The API key, base URL and model use their fallback settings only when unset or blank. Invalid UTF-8 in the selected setting stops API initialization.
 
 ### Semantic runtime
 
@@ -84,20 +86,22 @@ Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BA
 
 ## Tool filtering
 
-`OBSIDIAN_TOOLS` sets the server-wide tool set. An HTTP client can narrow it further with the `X-Obsidian-Tools` header. Disabled tools are hidden from listings and cannot be called.
+`OBSIDIAN_TOOLS` sets the server-wide tool set. Invalid UTF-8 or an invalid filter stops server startup. An HTTP client can narrow the set further with one `X-Obsidian-Tools` header. Disabled tools are hidden from listings and cannot be called.
 
 | Value | Effect |
 |-------|--------|
-| `full` (or unset) | All supported tools: 19 for local vaults; `open_in_obsidian` is unavailable for SFTP |
+| `full`, blank or unset | All 19 tools for local vaults. SFTP excludes `open_in_obsidian` |
 | `core` | 15 tools: drops `search_semantic`, `wikilinks`, `periodic`, `open_in_obsidian` |
 | `read` | 10 read-only tools, excluding every mutation tool including `frontmatter` |
 | `minimal` | 6 tools: `vault_list`, `vault_info`, `note_read`, `note_create`, `note_write`, `search_text` |
-| `tool1,tool2,...` | Allow-list: only the named tools |
-| `!tool1,!tool2,...` | Deny-list: all tools except the named ones |
+| `note_read,search_text` | Allow-list permits only the named tools |
+| `!note_delete,!note_move` or `!note_delete,note_move` | Deny-list excludes the named tools |
+
+For a deny-list, prefix every name or only the first name with `!`. Remove empty items, including trailing commas, and mixed lists such as `note_read,!note_write` before upgrading. Both stop server startup in the environment or return HTTP 400 in a header. Tool names are case-sensitive and use 1 to 128 ASCII letters, digits, underscores, hyphens or dots. Profile names are case-insensitive. Unknown names in lists have no effect. Use an allow-list to keep new tools disabled by default.
 
 The `read` profile still exposes frontmatter as part of the raw Markdown returned by `note_read`. For structured frontmatter actions, use `full`, `core`, or an allow-list containing `frontmatter` (for example `OBSIDIAN_TOOLS=note_read,frontmatter`). Allowing `frontmatter` enables all three of its actions.
 
-For legacy HTTP sessions, send the header with `initialize`; the filter lasts for the session. With protocol `2026-07-28`, send it on every request that needs the restriction, because stateless requests do not retain an earlier filter. A missing header uses the server-wide set. Invalid profile names or header encoding return HTTP 400.
+For legacy HTTP sessions, send the header with `initialize`. The filter lasts for the session. With protocol `2026-07-28`, send it on every request that needs the restriction, because stateless requests do not retain an earlier filter. A missing header uses the server-wide set. Invalid filters, invalid header encoding and duplicate filter headers return HTTP 400.
 
 Tool filtering is separate from [authenticated client permissions](access-control.md). A client role cannot restore a globally disabled tool, and tool visibility cannot grant access to a denied path or write action.
 

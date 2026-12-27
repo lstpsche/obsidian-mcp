@@ -2022,19 +2022,39 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
         .unwrap();
     let response = http_rpc::rpc_response(response).await;
     assert!(response.get("error").is_none());
-    for (filter, status) in [
-        ("private-single-filter-canary", StatusCode::BAD_REQUEST),
-        ("note_read,private-list-filter-canary", StatusCode::OK),
-        ("!private-deny-filter-canary", StatusCode::OK),
-    ] {
-        let response = captured
-            .server
-            .request("reader", "tools/list", json!({}), http_rpc::MODERN)
-            .header("X-Obsidian-Tools", filter)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
+    for version in [http_rpc::MODERN, LEGACY] {
+        for (filter, status) in [
+            ("private-single-filter-canary", StatusCode::BAD_REQUEST),
+            (
+                "note_read,!private-mixed-filter-canary",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("private-embedded-filter-canary!", StatusCode::BAD_REQUEST),
+            ("note_read,private-list-filter-canary", StatusCode::OK),
+            ("!private-deny-filter-canary", StatusCode::OK),
+        ] {
+            let mut request = captured
+                .server
+                .request("reader", "tools/list", json!({}), version)
+                .header("X-Obsidian-Tools", filter);
+            if version == LEGACY {
+                request = request.header("Mcp-Session-Id", &session);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(
+                    response.text().await.unwrap(),
+                    "Invalid X-Obsidian-Tools filter"
+                );
+            } else {
+                let catalog = http_rpc::rpc_response(response).await;
+                let tools = catalog["result"]["tools"].as_array().unwrap();
+                assert!(tools.iter().any(|tool| tool["name"] == "note_read"));
+                assert!(!tools.iter().any(|tool| tool["name"] == "note_write"));
+                assert_eq!(tools.len() == 1, filter.starts_with("note_read,"));
+            }
+        }
     }
     let stderr = captured.finish().await;
     assert!(stderr.contains("authenticated invocation finished"));
@@ -2050,6 +2070,8 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
         "denied-parse-source-marker",
         "notification-source-marker",
         "private-single-filter-canary",
+        "private-mixed-filter-canary",
+        "private-embedded-filter-canary",
         "private-list-filter-canary",
         "private-deny-filter-canary",
         "private-native",

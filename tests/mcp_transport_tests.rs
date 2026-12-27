@@ -192,6 +192,55 @@ async fn http_child_exit_reports_startup_diagnostics() {
 }
 
 #[tokio::test]
+async fn invalid_settings_refuse_startup_without_echoing_values() {
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    let vault = temporary_vault();
+    #[cfg(unix)]
+    let invalid_text = OsStr::from_bytes(b"test-secret\xff");
+    let cases = [
+        (
+            "OBSIDIAN_EMBEDDING_PROVIDER",
+            OsStr::new("test-secret"),
+            "local or api",
+        ),
+        (
+            "OBSIDIAN_TOOLS",
+            OsStr::new("test-secret,!note_write"),
+            "tool list",
+        ),
+        #[cfg(unix)]
+        ("OBSIDIAN_TOOLS", invalid_text, "UTF-8"),
+        #[cfg(unix)]
+        ("OBSIDIAN_EMBEDDING_PROVIDER", invalid_text, "UTF-8"),
+        #[cfg(unix)]
+        ("OBSIDIAN_HTTP_HOST", invalid_text, "UTF-8"),
+    ];
+    for (name, value, diagnosis) in cases {
+        let output = timeout(
+            Duration::from_secs(10),
+            server_command(&vault)
+                .env(name, value)
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("invalid configuration must stop startup")
+        .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(name) && stderr.contains(diagnosis),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("test-secret"));
+        assert!(!vault.path().join(".obsidian-mcp").exists());
+    }
+}
+
+#[tokio::test]
 async fn invalid_lifecycle_options_leave_the_configured_listener_running() {
     let mut server = HttpServer::start("read").await;
     let endpoint = reqwest::Url::parse(&server.url).unwrap();
@@ -384,6 +433,52 @@ async fn legacy_http_preserves_sessions_and_result_shape() {
         std::fs::read_to_string(server.vault.path().join("note.md")).unwrap(),
         NOTE
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_tool_filters_stop_http_requests_before_dispatch() {
+    let server = HttpServer::start("full").await;
+    let response = server
+        .request(
+            "initialize",
+            legacy_stdio_messages()[0]["params"].clone(),
+            LEGACY,
+        )
+        .header("X-Obsidian-Tools", "note_read,!note_write")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key("Mcp-Session-Id"));
+
+    let session = server.initialize("full").await;
+    for version in [MODERN, LEGACY] {
+        for headers in [
+            &["note_read,!note_write"][..],
+            &["note_read!"],
+            &["full", "note_read"],
+        ] {
+            let mut request = server.request(
+                "tools/call",
+                json!({"name":"note_create","arguments":{"path":"forbidden.md","content":"no"}}),
+                version,
+            );
+            if version == LEGACY {
+                request = request.header("Mcp-Session-Id", &session);
+            }
+            for value in headers {
+                request = request.header("X-Obsidian-Tools", *value);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{version} {headers:?}"
+            );
+            assert!(!server.vault.path().join("forbidden.md").exists());
+        }
+    }
     server.stop().await;
 }
 

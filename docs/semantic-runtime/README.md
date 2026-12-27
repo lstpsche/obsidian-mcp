@@ -175,11 +175,14 @@ Reconciliation publishes one complete note revision at a time, and note-level st
 | Prepared title/heading context prefix per chunk | 16 KiB; mandatory context that leaves no model capacity is an error |
 | Advancing-boundary search when an initial split cannot fit | 4,096 candidate probes; failure is explicit rather than dropping source |
 | Serialized embedding request | 16 MiB, in addition to the backend's input/item/aggregate-token limits |
+| Successful embedding API response | 128 KiB plus 256 bytes per input and 32 bytes per expected vector component. Metadata and whitespace count toward the limit. The decoder requires one vector per input and checks each vector's dimension as it reads. The first probe allows up to 65,536 components. |
 | Coordinator-owned unpublished preparation and staging | 64 MiB per runtime for owned source/prepared/staged/output buffers, vectors and parser-output collections, including preparation/publication reservations; paused drafts may be evicted and rebuilt to admit other work |
 | Serialized embedding cache | 1 GiB; at most 1,000,000 notes and 1,000,000 total chunks; loading also limits notes to the current visible count plus 1,024 reconciliation entries |
 | Cached note path, note metadata and vectors | 16 KiB path; 64 KiB title/tag UTF-8 text and 4,096 tags per note; vector dimension at most 65,536 |
 | Bounded source page | 64 KiB returned content by default, at most 256 KiB |
 | Heading projection | 100 headings/64 KiB serialized projection by default; at most 1,000 headings/256 KiB per page; heading display previews at most 256 characters |
+
+The API response limit applies to a single request and uses the number of inputs actually sent. A declared or streamed body over the limit fails without a retry. An interrupted read below the limit remains a transient failure. The API response buffer is separate from the coordinator's staging budget.
 
 Source/page budgets count UTF-8 bytes, not tokens. Projection byte budgets count the compact projection object. Neither is a total MCP wire-size guarantee because text and structured output can duplicate and escape content. The staging bound covers application-owned coordinator allocations. Private pulldown-cmark, YAML and tokenizer temporary arenas receive bounded inputs/structure, but their APIs do not expose an allocator budget; those internals and ONNX workspaces are outside this cap. It is not a total process-RSS limit. API-profile files are separately capped at 1 MiB and tokenizer exports at 64 MiB. These fixed resource ceilings do not select a chunking mode or override the selected model's exact token capacity.
 
