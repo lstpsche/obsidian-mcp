@@ -290,8 +290,8 @@ const DEFAULT_PREFETCH_COUNT: usize = 50;
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct SearchSemanticParams {
-    /// Natural-language query for semantic search. Does not require exact
-    /// keyword matches — conceptually similar notes are returned.
+    /// Ask a natural-language question. With lexical_prefetch=true, use
+    /// search_text keywords or query syntax instead (for example, "cache expire").
     pub query: String,
     /// Number of notes to return (default: 10). Use top_k or max_results, never both.
     #[serde(default, alias = "max_results")]
@@ -307,7 +307,7 @@ pub struct SearchSemanticParams {
     pub lexical_prefetch: Option<bool>,
     /// Blending weight for hybrid re-ranking: `alpha * BM25 + (1-alpha) * semantic`.
     /// Only used when `lexical_prefetch` is true. Lower values favor semantic similarity.
-    /// Overrides the `OBSIDIAN_HYBRID_ALPHA` env var for this query. Range: 0.0–1.0, default: 0.25.
+    /// Overrides `OBSIDIAN_SEMANTIC_ALPHA` for this query. Range: 0.0–1.0, default: 0.25.
     #[serde(default)]
     pub alpha: Option<f32>,
 }
@@ -332,7 +332,7 @@ pub async fn search_semantic(
             None::<serde_json::Value>,
         ));
     }
-    let results = if vault.is_remote() || runtime.uses_local_backend() {
+    let local = || {
         search_semantic_local(
             vault,
             &params.query,
@@ -341,7 +341,9 @@ pub async fn search_semantic(
             lexical_prefetch,
             alpha,
         )
-        .await
+    };
+    let results = if vault.is_remote() || runtime.uses_local_backend() {
+        local().await
     } else {
         let result = search_semantic_daemon(
             vault,
@@ -353,23 +355,14 @@ pub async fn search_semantic(
             runtime,
         )
         .await;
-        let use_local = runtime.uses_local_backend()
-            || ((runtime.daemon_client.is_some() || runtime.pending_daemon_bootstrap.is_some())
-                && local_backend_available(vault)
-                && result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| runtime.activate_local_fallback(error)));
-        if use_local {
-            search_semantic_local(
-                vault,
-                &params.query,
-                top_k,
-                include_content,
-                lexical_prefetch,
-                alpha,
-            )
-            .await
+        // A concurrent fallback affects later searches. Only this call's own
+        // outage may switch it to the local backend.
+        if let Err(error) = &result
+            && (runtime.daemon_client.is_some() || runtime.pending_daemon_bootstrap.is_some())
+            && local_backend_available(vault)
+            && runtime.activate_local_fallback(error)
+        {
+            local().await
         } else {
             result
         }
@@ -516,7 +509,7 @@ async fn search_semantic_local(
     if vault.is_authenticated() {
         for hit in &hits {
             vault
-                .check_result_revision(&hit.path, &hit.entry.source_revision)
+                .check_result_revision(&hit.path, hit.source_revision())
                 .await?;
         }
     }
@@ -690,8 +683,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn inspected_daemon_client(socket_path: PathBuf) -> SemanticDaemonClient {
-        SemanticDaemonClient::with_health(
+    fn inspected_runtime(socket_path: PathBuf, mode: SemanticMode) -> SemanticRuntime {
+        let client = SemanticDaemonClient::with_health(
             IpcEndpoint::UnixSocket(socket_path),
             DaemonConnectPolicy::default(),
             protocol::HealthResult {
@@ -704,7 +697,17 @@ mod tests {
                 semantic_home: "/tmp/semantic".into(),
                 capabilities: protocol::semantic_capabilities(),
             },
-        )
+        );
+        SemanticRuntime {
+            mode,
+            pending_daemon_bootstrap: None,
+            daemon_client: Some(client),
+            daemon_unavailable_reason: None,
+            prefetch_count: 50,
+            attachments: Default::default(),
+            local_fallback_active: Default::default(),
+            daemon_health_pending: Default::default(),
+        }
     }
 
     #[cfg(unix)]
@@ -1831,6 +1834,78 @@ mod tests {
         }
     }
 
+    #[cfg(has_embeddings)]
+    async fn vault_with_failing_local_model() -> (tempfile::TempDir, Vault) {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_vault(dir.path());
+        let mut config = test_config(dir.path());
+        config.embeddings = true;
+        config.embedding_provider = Some(EmbeddingProvider::Local);
+        config.embeddings_model = "definitely-not-a-real-local-model".into();
+        let vault = Vault::open(&config).await.unwrap();
+        (dir, vault)
+    }
+
+    #[cfg(all(unix, has_embeddings))]
+    #[tokio::test]
+    async fn concurrent_auto_fallback_preserves_an_in_flight_daemon_reply() {
+        let (dir, vault) = vault_with_failing_local_model().await;
+        let scope = vault.exclude().scope_id(vault.root());
+        let outage = VaultError::DaemonUnavailable("another connection failed".into());
+        for succeeds in [true, false] {
+            let socket = dir.path().join(format!("query-{succeeds}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let runtime = inspected_runtime(socket, SemanticMode::Auto);
+            let respond = async {
+                for method in ["ensure_vault", "search_semantic"] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (reader, mut writer) = stream.into_split();
+                    let request = crate::test_daemon_rpc::scoped_request(
+                        &mut BufReader::new(reader),
+                        &mut writer,
+                    )
+                    .await;
+                    assert_eq!(request["method"], method);
+                    let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
+                    if method == "ensure_vault" {
+                        reply["result"] = json!({
+                            "vault_id":"test", "scope_id":scope, "attachment_id":"held",
+                            "ready":true, "watch_enabled":false, "model_name":"test"
+                        });
+                    } else {
+                        assert!(runtime.activate_local_fallback(&outage));
+                        if succeeds {
+                            reply["result"] = json!({"results":[]});
+                        } else {
+                            reply["error"] = json!({
+                                "code":protocol::ERR_VAULT_NOT_READY, "message":"still warming"
+                            });
+                        }
+                    }
+                    writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            };
+            let params = SearchSemanticParams {
+                query: "rust".into(),
+                ..Default::default()
+            };
+            let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(respond, search_semantic(&vault, params, 0.25, &runtime))
+            })
+            .await
+            .unwrap();
+            assert!(runtime.uses_local_backend());
+            if succeeds {
+                assert_eq!(extract_text(&result.unwrap()), "[]");
+            } else {
+                assert_eq!(result.unwrap_err().message, "still warming");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_prefetch_preserves_configured_count() {
@@ -1839,16 +1914,8 @@ mod tests {
         let socket_path = socket_dir.path().join("semanticd.sock");
         let server = start_prefetch_capture_server(socket_path.clone());
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 7,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let mut runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
+        runtime.prefetch_count = 7;
 
         let result = search_semantic(
             &vault,
@@ -1888,16 +1955,7 @@ mod tests {
             vault.read_note(Path::new("rust.md")).await.unwrap(),
         );
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
 
         let result = search_semantic(
             &vault,
@@ -1935,16 +1993,7 @@ mod tests {
             vault.read_note(Path::new("rust.md")).await.unwrap(),
         );
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
 
         let result = search_semantic(
             &vault,
@@ -1973,27 +2022,12 @@ mod tests {
     #[cfg(all(unix, has_embeddings))]
     #[tokio::test]
     async fn auto_mode_preserves_daemon_warming_error_without_local_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_vault(dir.path());
-        let mut config = test_config(dir.path());
-        config.embeddings = true;
-        config.embedding_provider = Some(EmbeddingProvider::Local);
-        config.embeddings_model = "definitely-not-a-real-local-model".into();
-        let vault = Vault::open(&config).await.unwrap();
+        let (_dir, vault) = vault_with_failing_local_model().await;
 
         let socket_dir = tempfile::tempdir().expect("tempdir");
         let socket_path = socket_dir.path().join("semanticd.sock");
         let server = start_semantic_not_ready_server(socket_path.clone());
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Auto,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Auto);
 
         let error = search_semantic(
             &vault,
@@ -2033,13 +2067,7 @@ mod tests {
     #[cfg(has_embeddings)]
     #[tokio::test]
     async fn auto_mode_still_falls_back_for_actual_daemon_unavailability() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_vault(dir.path());
-        let mut config = test_config(dir.path());
-        config.embeddings = true;
-        config.embedding_provider = Some(EmbeddingProvider::Local);
-        config.embeddings_model = "definitely-not-a-real-local-model".into();
-        let vault = Vault::open(&config).await.unwrap();
+        let (_dir, vault) = vault_with_failing_local_model().await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while vault.embedding_load_error().is_none() {
                 tokio::task::yield_now().await;

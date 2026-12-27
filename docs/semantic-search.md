@@ -76,15 +76,15 @@ Endpoints other than official OpenAI need an [API profile](#api-profiles). The b
 
 #### Slow embedding servers
 
-A CPU-only server may need smaller batches and longer timeouts:
+For API embeddings in `auto` or `daemon` mode, give the MCP server time to wait for the full [API timeout](configuration.md#embeddings), including retries. This example lets the MCP server wait 35 seconds for a daemon with a 30-second API timeout.
 
 ```sh
-OBSIDIAN_EMBEDDING_BATCH_SIZE=8
-OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS=300
-OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS=310000
+export OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS=35000
 ```
 
-Smaller batches reduce the work in each embedding request. Increase the API timeout when a batch can take longer than the default 30 seconds. In daemon mode, `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` covers the complete daemon call, including query embedding, so allow for that request too. These values are examples, not throughput guarantees.
+The [daemon timeout](configuration.md#semantic-runtime) covers the whole call. Set the API timeout in the process that owns the index. A slow server may also need smaller document batches. In `local` mode, only the API timeout applies to provider requests.
+
+If a search times out, provider requests and retries can continue and may incur charges. The MCP server retries the daemon connection only before sending a search. Check the timeouts before submitting the query again. To expand an existing result, [read the source at its revision](tools.md#expanding-search-results) without embedding the query again.
 
 ## API profiles
 
@@ -165,11 +165,13 @@ Call `vault_info` to check progress without running a query. Its `embeddings` ob
 | Phase | Queryable | Meaning |
 |-------|-----------|---------|
 | `warming` | No | The model is loading or the first index is being built. Queries return a retryable not-ready error. |
-| `warming` | Yes | A compatible cached index serves queries while changed notes reconcile in the background. |
-| `ready` | Yes | Every indexed note is reconciled. An empty vault is also ready. |
+| `warming` | Yes | Queries can use the current index while updates or a cache save are in progress. |
+| `ready` | Yes | The index is reconciled and its checkpoint is saved, including for an empty vault. |
 | `degraded` | Yes or no | Some work failed. Complete earlier note projections can keep serving queries. Transient provider and persistence failures retry; invalid source, configuration and resource failures need a corrected note or configuration. |
 
-Without a snapshot, `status` is omitted and an error can explain the unavailable state. Older API v2 daemons without passive status support report `unsupported`. `available` means a status snapshot exists; check `queryable` to know whether it can serve queries. The counts describe the current store and pending work, not a percentage or ETA. `vault_info` never attaches a daemon vault, resumes daemon startup or activates local fallback. HTTP `/health` describes only the local runtime.
+Check `queryable` to know when you can search. To reuse completed work after restarting, wait for `phase` to reach `ready` after the server has seen the last edit. Even with zero pending notes the checkpoint may still be saving. Closing the last client sooner can cause the next start to submit the same documents again. Older daemons can report `ready` before saving.
+
+`available` means a status snapshot exists. Without one, `status` is omitted and an error can explain the unavailable state. Older API v2 daemons without passive status support report `unsupported`. The counts describe the current store and pending work, not a percentage or ETA. `vault_info` never attaches a daemon vault, resumes daemon startup or activates local fallback. HTTP `/health` describes only the local runtime.
 
 While loading or reconciling, info-level logs report progress at most every 30 seconds. Debug logs include per-batch request size, duration, outcome and sanitized failures. Ready and dormant runtimes do not log idle progress.
 
@@ -211,5 +213,7 @@ A snippet can omit rules or exceptions elsewhere in the note. To read more, pass
 The server checks the current file against the indexed revision before returning content. If the note changed or cannot be read, the result stays in the list with `source_status: "changed"` or `"unavailable"`, a typed `context_error`, and no content. Old offsets are never applied to newer text, so last-known-good scores can remain available while their context needs a refresh. With watching disabled, external edits require an explicit refresh or a service restart; status inspection does not start one.
 
 ## Hybrid search
+
+For a question such as “Why doesn't my cache expire?”, use the default semantic search. With `lexical_prefetch: true`, the same question passes through the [full-text query parser](tools.md#search). Punctuation such as an apostrophe can cause a syntax error. Try `{"query":"cache expire","lexical_prefetch":true}`.
 
 `lexical_prefetch: true` selects BM25 candidates first and reranks them by their best embedding. It cannot return a note that the lexical stage did not select. `alpha` sets the blend, `alpha * BM25 + (1 - alpha) * semantic`, with its default set by [`OBSIDIAN_SEMANTIC_ALPHA`](configuration.md#semantic-runtime). Lower values favor semantic similarity.

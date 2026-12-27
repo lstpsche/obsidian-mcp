@@ -77,13 +77,13 @@ The API key, base URL and model use their fallback settings only when unset or b
 | `OBSIDIAN_SEMANTIC_DAEMON_DOWNLOAD_URL` | `https://github.com/lstpsche/obsidian-mcp/releases/download/v<version>/obsidian-semanticd-<version>-<target>.<ext>` | Daemon download URL when the binary is missing |
 | `OBSIDIAN_SEMANTIC_MODEL` | `BAAI/bge-small-en-v1.5` | Model for the shared daemon |
 | `OBSIDIAN_SEMANTIC_ENDPOINT` | `<semantic-home>/ipc/...` | Daemon endpoint override (internal/runtime use) |
-| `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` | `2000` | Whole daemon-call timeout, including query embedding; clamped to 100–86400000. Separate from the API timeout |
-| `OBSIDIAN_SEMANTIC_CONNECT_RETRIES` | `2` | Daemon retry attempts after the first failed call |
+| `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` | `2000` | Whole daemon call in milliseconds, including query embedding. Enter a number without units. See [slow embedding servers](semantic-search.md#slow-embedding-servers) |
+| `OBSIDIAN_SEMANTIC_CONNECT_RETRIES` | `2` | Extra attempts for transient daemon failures. For searches this covers connection and capability checks only |
 | `OBSIDIAN_SEMANTIC_RETRY_BACKOFF_MS` | `250` | Base retry backoff |
 | `OBSIDIAN_SEMANTIC_PREFETCH` | `50` | Default lexical candidate count for hybrid daemon queries |
-| `OBSIDIAN_SEMANTIC_ALPHA` | `0.25` | Default hybrid blend, `alpha * BM25 + (1 - alpha) * semantic`. `OBSIDIAN_HYBRID_ALPHA` is a backward-compatible alias |
+| `OBSIDIAN_SEMANTIC_ALPHA` | `0.25` | Hybrid weight. Use a finite number. Values outside 0–1 are clamped. Invalid values stop startup. The server checks the older `OBSIDIAN_HYBRID_ALPHA` only when this setting is absent |
 
-Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BATCH_SIZE` values are configuration errors. `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` is clamped to its range instead. Both binaries read their own process environment; a running shared daemon keeps its launch settings until it restarts.
+Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BATCH_SIZE` values are configuration errors. For `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS`, the server clamps unsigned integers to 100–86400000. Unparseable values such as `6000ms` use the default. Each process reads its own environment. A running shared daemon keeps its launch settings until it restarts.
 
 ## Tool filtering
 

@@ -211,6 +211,11 @@ async fn invalid_settings_refuse_startup_without_echoing_values() {
             OsStr::new("test-secret,!note_write"),
             "tool list",
         ),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("NaN"), "finite"),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("1e40"), "finite"),
+        ("OBSIDIAN_HYBRID_ALPHA", OsStr::new("test-secret"), "finite"),
+        #[cfg(unix)]
+        ("OBSIDIAN_SEMANTIC_ALPHA", invalid_text, "UTF-8"),
         #[cfg(unix)]
         ("OBSIDIAN_TOOLS", invalid_text, "UTF-8"),
         #[cfg(unix)]

@@ -162,12 +162,16 @@ struct RuntimeState {
     initial_started: bool,
     reconciliation_complete: bool,
     failures: HashMap<OsString, String>,
+    /// Set with the store change under the state lock. Queries can use the
+    /// in-memory view while the coordinator publishes its checkpoint.
+    checkpoint_pending: bool,
     persistence_error: Option<String>,
     cache_error: Option<String>,
     staged: HashMap<OsString, StagedNote>,
     model: Option<Arc<dyn Embedder>>,
     store: Option<Arc<RwLock<EmbeddingStore>>>,
     store_queryable: bool,
+    /// Lifecycle report. Live readers and progress logs count indexed paths on demand.
     status: EmbeddingRuntimeStatus,
 }
 
@@ -275,7 +279,7 @@ pub(crate) struct EmbeddingQuerySnapshot {
 impl EmbeddingQuerySnapshot {
     pub(crate) fn capture_entries(
         &self,
-        allowed_paths: &HashSet<OsString>,
+        allowed_paths: Vec<OsString>,
     ) -> HashMap<OsString, Arc<NoteEmbeddingEntry>> {
         self.store
             .read()
@@ -865,7 +869,7 @@ where
     let mut store =
         loaded.unwrap_or_else(|| EmbeddingStore::new_with_identity(model.space_identity().clone()));
     let previously_publishable = store.first_pass_complete();
-    let mut dirty = match store.retain_paths(&current_paths) {
+    let pruned = match store.retain_paths(&current_paths) {
         Ok(dirty) => dirty,
         Err(error) => {
             record_terminal_failure(&shared, error);
@@ -882,6 +886,7 @@ where
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.cache_error = cache_error;
+        state.checkpoint_pending = pruned;
         state.model = Some(Arc::clone(&model));
         state.store = Some(Arc::clone(&store));
         state.store_queryable =
@@ -909,11 +914,12 @@ where
         update_pending_status(&mut state);
     }
 
-    dirty |= finalize_reconciliation_if_complete(&shared, &store);
+    drop(current_paths);
+    finalize_reconciliation_if_complete(&shared, &store);
     if !shared.source_is_live() {
         return;
     }
-    refresh_status(&shared, &store);
+    refresh_status(&shared);
 
     let mut last_persist = Instant::now();
     let mut persist_retry_at = Instant::now();
@@ -929,7 +935,7 @@ where
         if !batch.is_empty() {
             if batch.iter().all(|work| work.kind == PendingKind::Remove) {
                 for work in &batch {
-                    dirty |= commit_remove(&shared, &store, work);
+                    commit_remove(&shared, &store, work);
                 }
                 if let Some(pass) = observation.as_mut() {
                     pass.consume(&batch);
@@ -947,10 +953,9 @@ where
                     });
                 }
                 if let Some(pass) = observation.as_mut() {
-                    let (changed, source_failed) =
+                    let source_failed =
                         process_batch(&shared, &store, &model, &batch, pass.observed.as_ref())
                             .await;
-                    dirty |= changed;
                     pass.consume(&batch);
                     if source_failed || pass.generations.is_empty() {
                         observation = None;
@@ -965,37 +970,28 @@ where
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .batch_started_at = None;
-            dirty |= finalize_reconciliation_if_complete(&shared, &store);
-            refresh_status(&shared, &store);
-            let now = Instant::now();
-            if dirty
-                && now >= persist_retry_at
-                && now.duration_since(last_persist) >= MAX_DIRTY_INTERVAL
-                && !persist_dirty(
-                    &shared,
-                    &store,
-                    &mut dirty,
-                    &mut last_persist,
-                    &mut persist_retry_at,
-                    &mut persist_attempt,
-                )
-                .await
-            {
-                return;
-            }
-            continue;
+            finalize_reconciliation_if_complete(&shared, &store);
+            refresh_status(&shared);
+        } else {
+            observation = None;
         }
-        observation = None;
 
-        let now = Instant::now();
-        let persistence_due = dirty
-            && now >= persist_retry_at
-            && (pending_empty || now.duration_since(last_persist) >= MAX_DIRTY_INTERVAL);
-        if persistence_due {
+        let dirty = shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .checkpoint_pending;
+        let persistence_wake = dirty.then(|| {
+            if pending_empty {
+                persist_retry_at
+            } else {
+                std::cmp::max(persist_retry_at, last_persist + MAX_DIRTY_INTERVAL)
+            }
+        });
+        if persistence_wake.is_some_and(|deadline| Instant::now() >= deadline) {
             if !persist_dirty(
                 &shared,
                 &store,
-                &mut dirty,
                 &mut last_persist,
                 &mut persist_retry_at,
                 &mut persist_attempt,
@@ -1006,14 +1002,10 @@ where
             }
             continue;
         }
+        if !batch.is_empty() {
+            continue;
+        }
 
-        let persistence_wake = dirty.then(|| {
-            if pending_empty {
-                persist_retry_at
-            } else {
-                std::cmp::max(persist_retry_at, last_persist + MAX_DIRTY_INTERVAL)
-            }
-        });
         let wake_at = match (next_pending, persistence_wake) {
             (Some(left), Some(right)) => Some(std::cmp::min(left, right)),
             (Some(value), None) | (None, Some(value)) => Some(value),
@@ -1031,7 +1023,7 @@ where
 }
 
 fn record_terminal_failure(shared: &RuntimeShared, error: VaultError) {
-    let total_notes = current_paths(&shared.index).len();
+    let total_notes = note_count(shared);
     record_terminal_failure_message(shared, error.to_string(), total_notes);
 }
 
@@ -1064,14 +1056,12 @@ fn record_terminal_failure_message(shared: &RuntimeShared, message: String, tota
 async fn persist_dirty(
     shared: &Arc<RuntimeShared>,
     store: &Arc<RwLock<EmbeddingStore>>,
-    dirty: &mut bool,
     last_persist: &mut Instant,
     persist_retry_at: &mut Instant,
     persist_attempt: &mut u8,
 ) -> bool {
     match persist_store(shared, store).await {
         Ok(true) => {
-            *dirty = false;
             *persist_attempt = 0;
             *persist_retry_at = Instant::now();
             *last_persist = Instant::now();
@@ -1079,6 +1069,7 @@ async fn persist_dirty(
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            state.checkpoint_pending = false;
             state.persistence_error = None;
         }
         Ok(false) => return false,
@@ -1096,7 +1087,7 @@ async fn persist_dirty(
             state.persistence_error = Some(error.to_string());
         }
     }
-    refresh_status(shared, store);
+    refresh_status(shared);
     true
 }
 
@@ -1110,33 +1101,37 @@ fn take_due_batch(shared: &RuntimeShared) -> (Vec<PendingWork>, Option<Instant>,
         .pending
         .iter()
         .filter(|(_, work)| work.kind != PendingKind::AwaitingLexical && work.not_before <= now)
-        .map(|(path, work)| (path.clone(), work.kind, work.generation))
+        .map(|(path, work)| (work.kind == PendingKind::Upsert, work.generation, path))
         .collect::<Vec<_>>();
-    due.sort_unstable_by(
-        |(left_path, left_kind, left_generation), (right_path, right_kind, right_generation)| {
-            let left_priority = usize::from(*left_kind == PendingKind::Upsert);
-            let right_priority = usize::from(*right_kind == PendingKind::Upsert);
-            left_priority
-                .cmp(&right_priority)
-                .then_with(|| left_generation.cmp(right_generation))
-                .then_with(|| left_path.cmp(right_path))
-        },
-    );
-    due.truncate(shared.batch_size);
+    // Removals come first, then generation and exact path. Only the next
+    // batch needs ordered, owned keys before we mutate the queue.
+    if due.len() > shared.batch_size {
+        due.select_nth_unstable(shared.batch_size);
+        due.truncate(shared.batch_size);
+    }
+    due.sort_unstable();
+    let paths = due
+        .into_iter()
+        .map(|(_, _, path)| path.clone())
+        .collect::<Vec<_>>();
 
-    let mut batch = Vec::with_capacity(due.len());
-    for (path, _, _) in due {
+    let mut batch = Vec::with_capacity(paths.len());
+    for path in paths {
         if let Some(work) = state.pending.remove(path.as_os_str()) {
             state.inflight.insert(path, (work.generation, work.kind));
             batch.push(work);
         }
     }
-    let next_pending = state
-        .pending
-        .values()
-        .filter(|work| work.kind != PendingKind::AwaitingLexical)
-        .map(|work| work.not_before)
-        .min();
+    let next_pending = if batch.is_empty() {
+        state
+            .pending
+            .values()
+            .filter(|work| work.kind != PendingKind::AwaitingLexical)
+            .map(|work| work.not_before)
+            .min()
+    } else {
+        None
+    };
     let pending_empty = state.pending.is_empty() && state.inflight.is_empty();
     state.batch_started_at = (!batch.is_empty()).then_some(now);
     update_pending_status(&mut state);
@@ -1164,15 +1159,14 @@ async fn process_batch(
     model: &Arc<dyn Embedder>,
     batch: &[PendingWork],
     observed: Result<&super::storage::ObservedBatch<'_>, &VaultError>,
-) -> (bool, bool) {
-    let mut dirty = false;
+) -> bool {
     let mut source_failed = observed.is_err();
     let mut active: Vec<Option<StagedNote>> = Vec::new();
     let mut active_bytes = 0usize;
     // Source bodies enter preparation individually under its staging budget.
     for group in batch.chunks(32) {
         for work in group.iter().filter(|work| work.kind == PendingKind::Remove) {
-            dirty |= commit_remove(shared, store, work);
+            commit_remove(shared, store, work);
         }
         for work in group
             .iter()
@@ -1231,7 +1225,7 @@ async fn process_batch(
                 {
                     Ok(PreparationOutcome::Prepared(prepared)) => prepared,
                     Ok(PreparationOutcome::Missing) => {
-                        dirty |= commit_remove(shared, store, &work);
+                        commit_remove(shared, store, &work);
                         continue;
                     }
                     Ok(PreparationOutcome::Unchanged) => {
@@ -1316,7 +1310,7 @@ async fn process_batch(
             if draft.complete() {
                 let work = draft.work.clone();
                 match draft.into_entry() {
-                    Ok(entry) => dirty |= commit_note(shared, store, &work, entry),
+                    Ok(entry) => commit_note(shared, store, &work, entry),
                     Err(error) => record_failure(shared, work, error, None),
                 }
             } else {
@@ -1445,7 +1439,7 @@ async fn process_batch(
                         active_bytes = active_bytes.saturating_sub(draft.memory_bytes);
                         let work = draft.work.clone();
                         match draft.into_entry() {
-                            Ok(entry) => dirty |= commit_note(shared, store, &work, entry),
+                            Ok(entry) => commit_note(shared, store, &work, entry),
                             Err(error) => record_failure(shared, work, error, None),
                         }
                     }
@@ -1490,7 +1484,7 @@ async fn process_batch(
             }
         }
     }
-    (dirty, source_failed)
+    source_failed
 }
 
 enum PreparationOutcome {
@@ -1787,11 +1781,7 @@ fn defer_work(shared: &RuntimeShared, mut draft: StagedNote, retain: bool) {
     update_pending_status(&mut state);
 }
 
-fn commit_remove(
-    shared: &RuntimeShared,
-    store: &Arc<RwLock<EmbeddingStore>>,
-    work: &PendingWork,
-) -> bool {
+fn commit_remove(shared: &RuntimeShared, store: &Arc<RwLock<EmbeddingStore>>, work: &PendingWork) {
     let _authorization = match shared
         .authorization
         .as_ref()
@@ -1801,7 +1791,7 @@ fn commit_remove(
         Ok(permit) => permit,
         Err(error) => {
             record_failure(shared, work.clone(), error, None);
-            return false;
+            return;
         }
     };
     let _lifecycle_guard = shared
@@ -1809,7 +1799,7 @@ fn commit_remove(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !shared.source_is_live() {
-        return false;
+        return;
     }
     let mut state = shared
         .state
@@ -1818,7 +1808,7 @@ fn commit_remove(
     if state_generation(&state, &work.path) != Some(work.generation) {
         state.inflight.remove(work.path.as_os_str());
         update_pending_status(&mut state);
-        return false;
+        return;
     }
     let removed = store
         .write()
@@ -1826,13 +1816,12 @@ fn commit_remove(
         .remove(&work.path);
     match removed {
         Ok(removed) => {
+            state.checkpoint_pending |= removed;
             finish_success(&mut state, work);
-            removed
         }
         Err(error) => {
             drop(state);
             record_failure(shared, work.clone(), error, None);
-            false
         }
     }
 }
@@ -1842,7 +1831,7 @@ fn commit_note(
     store: &Arc<RwLock<EmbeddingStore>>,
     work: &PendingWork,
     entry: NoteEmbeddingEntry,
-) -> bool {
+) {
     let _authorization = match shared
         .authorization
         .as_ref()
@@ -1852,7 +1841,7 @@ fn commit_note(
         Ok(permit) => permit,
         Err(error) => {
             record_failure(shared, work.clone(), error, None);
-            return false;
+            return;
         }
     };
     let _lifecycle_guard = shared
@@ -1860,7 +1849,7 @@ fn commit_note(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !shared.source_is_live() {
-        return false;
+        return;
     }
     let mut state = shared
         .state
@@ -1869,7 +1858,7 @@ fn commit_note(
     if state_generation(&state, &work.path) != Some(work.generation) {
         state.inflight.remove(work.path.as_os_str());
         update_pending_status(&mut state);
-        return false;
+        return;
     }
     let result = store
         .write()
@@ -1877,16 +1866,15 @@ fn commit_note(
         .insert_note(work.path.clone(), entry);
     match result {
         Ok(()) => {
+            state.checkpoint_pending = true;
             finish_success(&mut state, work);
             if state.reconciliation_complete && !state.store_queryable {
                 state.store_queryable = true;
             }
-            true
         }
         Err(error) => {
             drop(state);
             record_failure(shared, work.clone(), error, None);
-            false
         }
     }
 }
@@ -2043,7 +2031,7 @@ fn record_failure_message(
 fn finalize_reconciliation_if_complete(
     shared: &RuntimeShared,
     store: &Arc<RwLock<EmbeddingStore>>,
-) -> bool {
+) {
     // A last watcher submission may retire the runtime while holding metadata.
     // Release the index before acquiring either runtime lock.
     let empty_vault = shared
@@ -2057,7 +2045,7 @@ fn finalize_reconciliation_if_complete(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !shared.source_is_live() {
-        return false;
+        return;
     }
     let mut state = shared
         .state
@@ -2067,19 +2055,18 @@ fn finalize_reconciliation_if_complete(
         || state.reconciliation_complete
         || !state.initial_remaining.is_empty()
     {
-        return false;
+        return;
     }
     state.reconciliation_complete = true;
     state.cache_error = None;
     let mut store_guard = store.write().unwrap_or_else(|error| error.into_inner());
-    let changed = !store_guard.first_pass_complete();
+    state.checkpoint_pending |= !store_guard.first_pass_complete();
     store_guard.set_first_pass_complete(true);
     let has_vectors = !store_guard.is_empty();
     drop(store_guard);
     if !state.store_queryable && (empty_vault || has_vectors) {
         state.store_queryable = true;
     }
-    changed
 }
 
 async fn persist_store(
@@ -2109,20 +2096,36 @@ async fn persist_store(
     .map_err(|error| VaultError::Embedding(format!("cache write task failed: {error}")))?
 }
 
-fn refresh_status(shared: &RuntimeShared, store: &Arc<RwLock<EmbeddingStore>>) {
+fn note_count(shared: &RuntimeShared) -> usize {
+    shared
+        .index
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .notes()
+        .len()
+}
+
+fn refresh_status(shared: &RuntimeShared) {
+    // Completing a batch usually changes only the number of indexed paths.
+    // That count cannot trigger a lifecycle report. Keep metadata and runtime
+    // locks separate and collect the paths only when the other fields change.
+    let total_notes = note_count(shared);
+    {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let next = status_for_loaded_state(&state, total_notes, state.status.indexed_notes);
+        if next == state.status {
+            return;
+        }
+    }
     let paths = current_paths(&shared.index);
-    let indexed_notes = {
-        let store = store.read().unwrap_or_else(|error| error.into_inner());
-        paths
-            .iter()
-            .filter(|path| store.get(Path::new(path)).is_some())
-            .count()
-    };
     let mut state = shared
         .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let next = status_for_loaded_state(&state, paths.len(), indexed_notes);
+    let next = status_for_current_paths(&state, &paths);
     replace_status(&mut state, next, shared.diagnostic_corpus.as_deref());
 }
 
@@ -2139,7 +2142,7 @@ fn status_for_loaded_state(
         .or_else(|| state.failures.values().next().cloned());
     let phase = if last_error.is_some() {
         EmbeddingPhase::Degraded
-    } else if !state.reconciliation_complete || pending_notes > 0 {
+    } else if !state.reconciliation_complete || pending_notes > 0 || state.checkpoint_pending {
         EmbeddingPhase::Warming
     } else {
         EmbeddingPhase::Ready
@@ -2300,9 +2303,17 @@ fn update_pending_status(state: &mut RuntimeState) {
 }
 
 fn distinct_pending_count(state: &RuntimeState) -> usize {
-    let mut paths = state.pending.keys().collect::<HashSet<_>>();
-    paths.extend(state.inflight.keys());
-    paths.len()
+    if state.pending.is_empty() {
+        return state.inflight.len();
+    }
+    // A newer change can be pending while the same path is still in flight.
+    // Only the current batch needs membership checks.
+    state.pending.len()
+        + state
+            .inflight
+            .keys()
+            .filter(|path| !state.pending.contains_key(*path))
+            .count()
 }
 
 fn next_generation(state: &mut RuntimeState) -> u64 {
@@ -2622,10 +2633,7 @@ mod tests {
         let entries = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([
-                OsString::from("a.md"),
-                OsString::from("b.md"),
-            ]));
+            .capture_entries(vec!["a.md".into(), "b.md".into()]);
         assert!(entries.contains_key(OsStr::new("a.md")));
         assert!(!entries.contains_key(OsStr::new("b.md")));
     }
@@ -2714,6 +2722,9 @@ mod tests {
         })
         .await
         .expect("next heartbeat must contain current counts");
+        let midway = runtime.status();
+        assert_eq!(midway.phase, EmbeddingPhase::Warming);
+        assert_eq!((midway.indexed_notes, midway.pending_notes), (1, 1));
         release_tx.send(()).unwrap();
         wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
         let output = logs.text_for(&marker);
@@ -3234,11 +3245,7 @@ mod tests {
             status.phase == EmbeddingPhase::Ready && status.indexed_notes == 1
         })
         .await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !data.path().join("embeddings.bin").is_file() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(data.path().join("embeddings.bin").is_file());
         assert!(!source.path().join("embeddings.bin").exists());
         assert_eq!(
             std::fs::read_to_string(source.path().join("one.md")).unwrap(),
@@ -3263,6 +3270,61 @@ mod tests {
         drop(runtime);
         assert!(!submitter.is_alive());
         submitter.submit_upsert(Path::new("ignored.md"));
+    }
+
+    #[tokio::test]
+    async fn queries_can_use_a_reconciled_store_before_the_checkpoint_is_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("one.md"), "semantic body").unwrap();
+        let root = super::super::fs::VaultRoot::open(directory.path()).unwrap();
+        let cache_dir = directory.path().join(".cache");
+        let cache_path = cache_dir.join("embeddings.bin");
+        let (publishing, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((publishing, resume)));
+        let authority = EmbeddingAuthorization::new(move |path| {
+            // Only publication creates the cache directory. Hold its final permit,
+            // but let an independent query acquire its own authorization.
+            if path.is_none() && cache_dir.exists() {
+                let first = gate.lock().unwrap().take();
+                if let Some((publishing, resume)) = first {
+                    publishing.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            Ok(Box::new(()))
+        });
+        let runtime = EmbeddingRuntime::spawn_with_authorized_source(
+            Storage::Local(root.clone()),
+            test_index(directory.path()).await,
+            CacheFile::new(root, PathBuf::from(".cache/embeddings.bin")),
+            TEST_BATCH_SIZE,
+            true,
+            authority,
+            async { Ok(Arc::new(FakeEmbedder::new()) as Arc<dyn Embedder>) },
+        );
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = runtime.status();
+        assert!(status.queryable);
+        assert_eq!(status.pending_notes, 0);
+        assert!(!cache_path.exists());
+        let snapshot = runtime.query_snapshot().unwrap();
+        assert_eq!(
+            snapshot.semantic_scores("semantic", 1).unwrap()[0].0,
+            Path::new("one.md")
+        );
+        release.send(()).unwrap();
+        assert_eq!(status.phase, EmbeddingPhase::Warming);
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
+        drop(runtime);
+        assert!(
+            EmbeddingStore::load(&cache_path)
+                .unwrap()
+                .first_pass_complete()
+        );
     }
 
     #[tokio::test]
@@ -3293,16 +3355,18 @@ mod tests {
                 .any(|(path, _)| path == Path::new("one.md"))
         );
 
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !cache_path.is_file() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let changed = "# One\nchanged source";
+        std::fs::write(directory.path().join("one.md"), changed).unwrap();
+        runtime.submit_upsert(Path::new("one.md"));
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
+        drop(runtime);
         let cache = EmbeddingStore::load(&cache_path).unwrap();
         assert!(cache.first_pass_complete());
         assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.note(Path::new("one.md")).unwrap().source_revision,
+            super::super::source::source_revision(changed)
+        );
     }
 
     #[tokio::test]
@@ -3331,10 +3395,17 @@ mod tests {
         .await;
         let snapshot = runtime.query_snapshot().unwrap();
         assert!(snapshot.semantic_scores("body", 10).unwrap().is_empty());
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
+        drop(runtime);
+        assert!(
+            EmbeddingStore::load(&directory.path().join("cache.bin"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
-    async fn compatible_unchanged_cache_skips_inference() {
+    async fn compatible_cache_reuses_unchanged_notes_and_prunes_missing_ones() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(directory.path().join(".obsidian")).unwrap();
         std::fs::write(directory.path().join("one.md"), "# One\nsemantic body").unwrap();
@@ -3357,7 +3428,7 @@ mod tests {
         let runtime = EmbeddingRuntime::spawn(
             directory.path().to_path_buf(),
             Arc::clone(&index),
-            cache_path,
+            cache_path.clone(),
             async move { Ok(loader_fake as Arc<dyn Embedder>) },
         );
         wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
@@ -3372,6 +3443,22 @@ mod tests {
         let status = runtime.status();
         assert_eq!(status.total_notes, 0);
         assert_eq!(status.indexed_notes, 0);
+        drop(runtime);
+
+        std::fs::remove_file(directory.path().join("one.md")).unwrap();
+        let loader_fake = Arc::clone(&fake);
+        let reopened = EmbeddingRuntime::spawn(
+            directory.path().to_path_buf(),
+            index,
+            cache_path.clone(),
+            async move { Ok(loader_fake as Arc<dyn Embedder>) },
+        );
+        wait_for_status(&reopened, |status| status.phase == EmbeddingPhase::Ready).await;
+        drop(reopened);
+        let pruned = EmbeddingStore::load(&cache_path).unwrap();
+        assert!(pruned.is_empty());
+        assert!(pruned.first_pass_complete());
+        assert_eq!(fake.calls.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -3404,10 +3491,7 @@ mod tests {
             true,
             async move { Ok(loader_fake as Arc<dyn Embedder>) },
         );
-        wait_for_status(&runtime, |status| {
-            status.phase == EmbeddingPhase::Ready && target_path.is_file()
-        })
-        .await;
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
 
         assert!(fake.calls.load(AtomicOrdering::SeqCst) > 0);
         assert!(runtime.status().queryable);
@@ -3578,20 +3662,9 @@ mod tests {
 
         release_tx.send(()).unwrap();
         wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let persisted = EmbeddingStore::load(&cache_path).ok();
-                if persisted
-                    .as_ref()
-                    .is_some_and(|store| store.first_pass_complete() && store.len() == 33)
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let persisted = EmbeddingStore::load(&cache_path).unwrap();
+        assert!(persisted.first_pass_complete());
+        assert_eq!(persisted.len(), TEST_BATCH_SIZE + 1);
     }
 
     #[tokio::test]
@@ -3709,7 +3782,9 @@ mod tests {
         std::fs::remove_file(&blocked_parent).unwrap();
         std::fs::create_dir(&blocked_parent).unwrap();
         wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
-        assert!(cache_path.is_file());
+        let persisted = EmbeddingStore::load(&cache_path).unwrap();
+        assert!(persisted.first_pass_complete());
+        assert_eq!(persisted.len(), 1);
     }
 
     #[cfg(unix)]
@@ -3727,7 +3802,7 @@ mod tests {
             cache.clone(),
             async { Ok(Arc::new(FakeEmbedder::new()) as Arc<dyn Embedder>) },
         );
-        wait_for_status(&runtime, |status| status.queryable && cache.is_file()).await;
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
         assert!(runtime.query_snapshot().is_ok());
         let protected = outside.path().join("cache.bin");
         std::fs::write(&protected, b"outside checkpoint").unwrap();
@@ -3834,13 +3909,14 @@ mod tests {
 
         let commit_shared = Arc::clone(&shared);
         let commit_store = Arc::clone(&store);
-        let entry = store
+        let mut entry = store
             .read()
             .unwrap()
             .note(Path::new("one.md"))
             .unwrap()
             .as_ref()
             .clone();
+        entry.chunks[0].vector = vec![1.0, 0.0, 0.0];
         let committer =
             std::thread::spawn(move || commit_note(&commit_shared, &commit_store, &work, entry));
         drop(lifecycle_guard);
@@ -3848,8 +3924,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("runtime drop should finish after lifecycle work drains");
         dropper.join().expect("runtime drop thread should join");
-        assert!(
-            !committer.join().expect("late commit thread should join"),
+        committer.join().expect("late commit thread should join");
+        assert_eq!(
+            snapshot.score_for(Path::new("one.md"), &[1.0, 0.0, 0.0]),
+            0.0,
             "a commit whose result arrives during shutdown must be discarded"
         );
 
@@ -4032,8 +4110,7 @@ mod tests {
         let before = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([OsString::from("policy.md")]))
-            [OsStr::new("policy.md")]
+            .capture_entries(vec!["policy.md".into()])[OsStr::new("policy.md")]
         .clone();
         let changed = long_section_note();
         let prepared = prepare_note(Path::new("policy.md"), &changed, model.as_ref()).unwrap();
@@ -4049,8 +4126,7 @@ mod tests {
         let during = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([OsString::from("policy.md")]))
-            [OsStr::new("policy.md")]
+            .capture_entries(vec!["policy.md".into()])[OsStr::new("policy.md")]
         .clone();
         assert_eq!(during.source_revision, before.source_revision);
         assert_eq!(during.chunks.len(), 1);
@@ -4059,8 +4135,7 @@ mod tests {
         let after = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([OsString::from("policy.md")]))
-            [OsStr::new("policy.md")]
+            .capture_entries(vec!["policy.md".into()])[OsStr::new("policy.md")]
         .clone();
         assert_eq!(
             after.source_revision,
@@ -4100,10 +4175,18 @@ mod tests {
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
         let (batch, _, _) = take_due_batch(shared);
         assert_eq!(batch.len(), 1);
+        assert_eq!(runtime.status().pending_notes, 1);
         assert!(runtime.has_current_or_pending(path, "unpublished"));
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
 
         runtime.submit_remove(path);
+        assert_eq!(
+            runtime.status().pending_notes,
+            1,
+            "same path in both queues"
+        );
+        runtime.submit_upsert(Path::new("two.md"));
+        assert_eq!(runtime.status().pending_notes, 2);
         assert!(
             !runtime.has_current_or_pending(path, "unpublished"),
             "a superseded in-flight upsert must not hide the current removal"
@@ -4196,7 +4279,7 @@ mod tests {
         let before = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([path.as_os_str().to_owned()]))[path.as_os_str()]
+            .capture_entries(vec![path.as_os_str().to_owned()])[path.as_os_str()]
         .clone();
         let changed = "# One\nrecovered without another event";
         std::fs::write(directory.path().join(path), changed).unwrap();
@@ -4230,7 +4313,7 @@ mod tests {
         let during = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([path.as_os_str().to_owned()]))[path.as_os_str()]
+            .capture_entries(vec![path.as_os_str().to_owned()])[path.as_os_str()]
         .clone();
         assert_eq!(during.source_revision, before.source_revision);
 
@@ -4238,7 +4321,7 @@ mod tests {
         let after = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([path.as_os_str().to_owned()]))[path.as_os_str()]
+            .capture_entries(vec![path.as_os_str().to_owned()])[path.as_os_str()]
         .clone();
         assert_eq!(
             after.source_revision,
@@ -4474,7 +4557,7 @@ mod tests {
         let entries = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([OsString::from("one.md")]));
+            .capture_entries(vec!["one.md".into()]);
         let note = &entries[OsStr::new("one.md")];
         assert_eq!(
             note.source_revision,
@@ -4782,7 +4865,7 @@ mod tests {
         let entries = runtime
             .query_snapshot()
             .unwrap()
-            .capture_entries(&HashSet::from([path.as_os_str().to_owned()]));
+            .capture_entries(vec![path.as_os_str().to_owned()]);
         let current = &entries[path.as_os_str()];
         assert_eq!(
             current.source_revision,
