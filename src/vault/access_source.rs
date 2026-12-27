@@ -10,7 +10,28 @@ use crate::error::{VaultError, VaultResult};
 use crate::models::FileStat;
 
 use super::fs::{MoveResult, VaultRoot};
-use super::{Vault, path, source, source_work};
+use super::{Vault, frontmatter, path, source, source_work};
+
+/// Validate exactly the bytes about to be extended, including when the
+/// caller supplied no revision. The writer holds the same handle throughout.
+fn check_native_update(
+    requested: &Path,
+    current: String,
+    expected: Option<&str>,
+    append: Option<&str>,
+) -> VaultResult<()> {
+    let current = if let Some(expected) = expected {
+        let snapshot = source::SourceSnapshot::new(current);
+        snapshot.check_revision(requested, Some(expected))?;
+        snapshot.content
+    } else {
+        current
+    };
+    if let Some(suffix) = append {
+        frontmatter::checked_append(current, suffix)?;
+    }
+    Ok(())
+}
 
 impl Vault {
     /// Open one local source owner without activating an unrestricted search provider.
@@ -112,7 +133,7 @@ impl Vault {
     fn project_access(&self) -> VaultResult<Arc<super::authorized_index::AuthorizedProjection>> {
         let client = self.require_access()?;
         let permit = client.permit()?;
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let readable_policies = permit
             .snapshot()
             .policy
@@ -140,7 +161,7 @@ impl Vault {
             client.policy(),
             config.tantivy,
             |path| {
-                let content = self.read_access_native(path, None);
+                let content = self.read_access_observed(path);
                 // The snapshot already admits this exact key under the current
                 // immutable read policy. A hidden denial here means its source
                 // eligibility changed, such as a new hardlink or denied alias.
@@ -177,7 +198,7 @@ impl Vault {
             &self.inner.index,
             client.policy(),
             config.tantivy,
-            |path| self.read_access_native(path, None),
+            |path| self.read_access_observed(path),
         )
     }
 
@@ -242,11 +263,9 @@ impl Vault {
         self.read_access_revision_native(path, &expected)
     }
 
-    pub(crate) fn read_access_revision_native(
-        &self,
-        path: &Path,
-        expected: &str,
-    ) -> VaultResult<String> {
+    /// Projected and ranked keys are exact observed source entries. Never
+    /// resolve them as caller aliases, even if the new target has equal bytes.
+    fn read_access_observed(&self, path: &Path) -> VaultResult<String> {
         let client = self.require_access()?;
         client.check(Action::Read, path, path)?;
         let content = self
@@ -258,8 +277,17 @@ impl Vault {
                 } else {
                     error
                 }
-            })?;
+            });
         client.check(Action::Read, path, path)?;
+        content
+    }
+
+    pub(crate) fn read_access_revision_native(
+        &self,
+        path: &Path,
+        expected: &str,
+    ) -> VaultResult<String> {
+        let content = self.read_access_observed(path)?;
         let current = source::source_revision(&content);
         if current != expected {
             return Err(VaultError::SourceChanged {
@@ -332,21 +360,62 @@ impl Vault {
         requested: &Path,
         max_bytes: Option<usize>,
     ) -> VaultResult<String> {
+        self.read_access_entry(requested, max_bytes)?.content
+    }
+
+    pub(super) fn read_access_entry(
+        &self,
+        requested: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<super::storage::BatchNote> {
+        self.read_access_entry_for(requested, max_bytes, Action::Read)
+    }
+
+    /// Check update authority before reporting a conflict or interpreting a patch target.
+    /// Publication still checks the exact resolved target under a fresh permit.
+    pub(crate) async fn read_for_update(&self, path: &Path) -> VaultResult<String> {
+        if !self.is_authenticated() {
+            return self.read_note(path).await;
+        }
+        let vault = self.clone();
+        let path = path.to_owned();
+        source_work(move || {
+            vault
+                .read_access_entry_for(&path, None, Action::Update)?
+                .content
+        })
+        .await
+    }
+
+    fn read_access_entry_for(
+        &self,
+        requested: &Path,
+        max_bytes: Option<usize>,
+        action: Action,
+    ) -> VaultResult<super::storage::BatchNote> {
         let client = self.require_access()?;
         let root = self.authenticated_root()?;
         let (requested, actual) = self.resolve_access_path(&root, requested, false)?;
-        self.check_scope_path(&requested)?;
         {
             let permit = client.permit()?;
             permit.check(Action::Read, &requested, &actual)?;
+            if action != Action::Read {
+                permit.check(action, &requested, &actual)?;
+            }
         }
         let content = match max_bytes {
-            Some(max_bytes) => root.read_exact_bounded(&actual, max_bytes)?,
-            None => root.read_observed(&actual)?,
+            Some(max_bytes) => root.read_exact_bounded(&actual, max_bytes),
+            None => root.read_observed(&actual),
         };
-        self.check_content_scope(&actual, &content)?;
         client.check(Action::Read, &requested, &actual)?;
-        Ok(content)
+        // A late hidden denial cannot reveal the physical alias target.
+        if let Err(error @ VaultError::AccessDenied { .. }) = content {
+            return Err(error);
+        }
+        Ok(super::storage::BatchNote {
+            path: actual,
+            content,
+        })
     }
 
     /// Admit only paths from server-ranked semantic evidence. Raw caller paths
@@ -632,7 +701,8 @@ impl Vault {
         source_work(move || {
             let root = vault.authenticated_root()?;
             let client = vault.require_access()?;
-            let (requested, actual) = vault.resolve_access_path(&root, &requested, true)?;
+            let (requested, actual) =
+                vault.resolve_access_path(&root, &requested, expected.is_none())?;
             client.check(Action::Read, &requested, &actual)?;
             let exists = match root.entry_metadata_exact(&actual) {
                 Ok(metadata) => {
@@ -644,7 +714,7 @@ impl Vault {
                     }
                     true
                 }
-                Err(error) if error.is_not_found() => false,
+                Err(error) if error.is_not_found() && expected.is_none() => false,
                 Err(error) => return Err(error),
             };
             let action = if create_only || !exists {
@@ -652,22 +722,31 @@ impl Vault {
             } else {
                 Action::Update
             };
+            let needs_read = expected.is_some() || (append && exists);
             {
                 let permit = client.permit()?;
                 permit.check(action, &requested, &actual)?;
-                if expected.is_some() || (append && exists) {
+                if needs_read {
                     permit.check(Action::Read, &requested, &actual)?;
                 }
             }
-            if let Some(expected) = expected {
-                let current = root.read_observed(&actual)?;
-                source::SourceSnapshot::new(current).check_revision(&actual, Some(&expected))?;
-                client.check(Action::Update, &requested, &actual)?;
+            if needs_read {
+                return root.update_existing_exact(&actual, &content, append, |current| {
+                    check_native_update(
+                        &requested,
+                        current,
+                        expected.as_deref(),
+                        append.then_some(&content),
+                    )?;
+                    client.check(Action::Update, &requested, &actual)?;
+                    Ok(())
+                });
             }
-            if create_only {
+            if append {
+                frontmatter::parse_frontmatter(&content)?;
+            }
+            if create_only || append {
                 root.create_file_exact(&actual, &content)
-            } else if append {
-                root.append_file_exact(&actual, &content)
             } else {
                 root.write_file_exact(&actual, &content)
             }
@@ -721,7 +800,19 @@ impl Vault {
                 })?;
             let path = path.to_owned();
             let content = content.to_owned();
-            source_work(move || root.append_file(&path, &content)).await
+            source_work(move || match root.resolve_existing(&path) {
+                Ok(target) => {
+                    root.update_existing_exact(&target.relative, &content, true, |current| {
+                        check_native_update(&path, current, None, Some(&content))
+                    })
+                }
+                Err(VaultError::NoteNotFound(_)) => {
+                    frontmatter::parse_frontmatter(&content)?;
+                    root.create_file(&path, &content)
+                }
+                Err(error) => Err(error),
+            })
+            .await
         }
     }
 
@@ -790,6 +881,17 @@ mod tests {
     use crate::access::clients::{ClientPolicy, Deny, Grant, Role};
     use crate::access::store::AccessStore;
     use crate::models::NotePeriod;
+
+    #[test]
+    fn stale_revision_precedes_insert_validation() {
+        let result = check_native_update(
+            Path::new("log.md"),
+            "---\nstatus: ready\n---".into(),
+            Some(&source::source_revision("old")),
+            Some("entry"),
+        );
+        assert!(matches!(result, Err(VaultError::SourceChanged { .. })));
+    }
 
     struct Fixture {
         _temporary: tempfile::TempDir,
@@ -1430,6 +1532,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repaired_search_gets_a_fresh_snippet_budget() {
+        let f = fixture(vec![directory("Shared", Role::Editor)], vec![]).await;
+        f.vault
+            .create_note(Path::new("Shared/a.md"), &"quokka ".repeat(8193), None)
+            .await
+            .unwrap();
+        let selected = f
+            .vault
+            .with_access(f.vault.access_client().unwrap().clone())
+            .unwrap();
+        let generation = f.vault.inner.index.read().unwrap().generation();
+        // The second file changes after indexing. Processing the first file
+        // twice against a shared budget would exceed the snippet limit.
+        std::fs::write(f.root.join("Shared/note.md"), "quokka").unwrap();
+        let budget = crate::vault::search_utils::SnippetBudget::bounded(0, None);
+        let hits = selected
+            .search_regex_with_limit("quokka", budget, 2)
+            .await
+            .unwrap();
+        assert!(f.vault.inner.index.read().unwrap().generation() > generation);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].matches.windows.len(), 8193);
+        assert_eq!(hits[1].matches.windows.len(), 1);
+    }
+
+    #[tokio::test]
     async fn lexical_queries_preserve_source_io_and_current_authorization_failures() {
         for tantivy in [false, true] {
             let f = fixture_with_tantivy(vec![directory("Shared", Role::Editor)], vec![], tantivy)
@@ -1540,6 +1668,31 @@ mod tests {
             assert_eq!(results[0]["path"], "Shared/z.md");
             assert_eq!(f.vault.vault_stats().unwrap().total_notes, 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projected_keys_do_not_follow_readable_aliases_with_identical_content() {
+        let f = source_with_pending_readable_revision().await;
+        let note = Path::new("Shared/note.md");
+        let source = f.root.join(note);
+        let copy = f.root.join("Shared/copy.md");
+        std::fs::rename(&source, &copy).unwrap();
+        std::os::unix::fs::symlink("copy.md", &source).unwrap();
+
+        let selected = f
+            .vault
+            .with_access(f.vault.access_client().unwrap().clone())
+            .unwrap();
+        // A caller can still read via this authorized logical alias. Only
+        // regular source entries can contribute a key to the catalog.
+        assert_eq!(
+            selected.read_note(note).await.unwrap(),
+            std::fs::read_to_string(copy).unwrap()
+        );
+        assert!(selected.search_by_tag("indexed").unwrap().is_empty());
+        assert_eq!(selected.vault_stats().unwrap().total_notes, 1);
+        assert!(f.vault.inner.index.read().unwrap().get_note(note).is_none());
     }
 
     #[cfg(unix)]
@@ -2098,8 +2251,10 @@ mod tests {
         for error in [
             root.write_file_exact(&admitted.relative, "blocked")
                 .unwrap_err(),
-            root.append_file_exact(&admitted.relative, "blocked")
-                .unwrap_err(),
+            root.update_existing_exact(&admitted.relative, "blocked", true, |_| {
+                panic!("replaced alias")
+            })
+            .unwrap_err(),
             root.create_file_exact(&admitted.relative, "blocked")
                 .unwrap_err(),
             root.file_stat_exact(&admitted.relative).unwrap_err(),

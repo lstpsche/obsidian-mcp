@@ -259,6 +259,27 @@ exit 1
 }
 
 #[tokio::test]
+async fn remote_append_preserves_a_terminal_frontmatter_delimiter() {
+    let header = "---\r\ntags: [work]\r\n---";
+    let server = RemoteMcp::start_configured(false, |_, vault, _| {
+        std::fs::write(vault.join("draft.md"), header).unwrap();
+    })
+    .await;
+    server.ready().await;
+    let append = |text| server.tool("note_insert", json!({"path":"draft.md","content":text}));
+    let rejected = append("entry").await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    let file = server.vault.join("draft.md");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), header);
+    assert_success(&append("\r\nentry").await);
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        format!("{header}\r\nentry")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn remote_reads_search_and_mutations_keep_generated_data_local() {
     let server = RemoteMcp::start(false).await;
     let read = server.tool("note_read", json!({"path":"note.md"})).await;
@@ -505,6 +526,68 @@ async fn remote_bulk_reads_preserve_aliases_spelling_order_and_limits() {
             {"path":"not-inspected.md","reason":"file_limit"}
         ])
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn remote_search_charges_selected_files_in_order_and_keeps_the_session() {
+    let server = RemoteMcp::start_configured(true, |_, vault, _| {
+        for (path, count) in [
+            ("a.md", 1),
+            ("b.md", 8192),
+            ("c.md", 8192),
+            ("z.md", 16_385),
+        ] {
+            std::fs::write(vault.join(path), "needle ".repeat(count)).unwrap();
+        }
+    })
+    .await;
+    server.ready().await;
+    let session = server.directory.path().join("source-session.pid");
+    let before = std::fs::read(&session).unwrap();
+    let mut args = json!({"pattern":"needle","context_length":0,"max_results":1});
+    let first = server.tool("search_regex", args.clone()).await;
+    assert_eq!(
+        first["result"]["structuredContent"]["results"][0]["path"],
+        "a.md"
+    );
+
+    // The first three files fit separately but exceed the combined limit.
+    // The fourth exceeds it alone and must never affect a shorter result.
+    args["max_results"] = json!(3);
+    let rejected = server.tool("search_regex", args.clone()).await;
+    assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+    let mut grouped_args = args.clone();
+    grouped_args["context_length"] = json!(1);
+    grouped_args["group_matches"] = json!(true);
+    let grouped = server.tool("search_regex", grouped_args.clone()).await;
+    assert_eq!(grouped["error"], rejected["error"]);
+    grouped_args["max_matches_per_file"] = json!(2);
+    let grouped = server.tool("search_regex", grouped_args).await;
+    let hits = &grouped["result"]["structuredContent"]["results"];
+    assert_eq!(hits[0]["path"], "a.md");
+    assert!(hits[0]["matches"][0].get("also").is_none());
+    for i in [1, 2] {
+        assert_eq!(
+            hits[i]["matches"],
+            json!([{
+                "line":0,"context":"needle needle ","match_start":0,"match_end":6,
+                "also":[{"line":0,"match_start":7,"match_end":13}]
+            }])
+        );
+    }
+    args["max_matches_per_file"] = json!(1);
+    let selected = server.tool("search_regex", args).await;
+    let results = selected["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|hit| hit["matches"].as_array().unwrap().len() == 1)
+    );
+    assert_eq!(std::fs::read(&session).unwrap(), before);
     server.stop().await;
 }
 

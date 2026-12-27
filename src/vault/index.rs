@@ -1,6 +1,6 @@
 //! In-memory vault index: `NoteMetadata` for every `.md` file, fast lookups by stem/path/tag.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -9,7 +9,7 @@ use cap_fs_ext::MetadataExt;
 use regex::Regex;
 
 use crate::error::{MutationOutcome, StorageErrorKind, VaultError, VaultResult};
-use crate::models::{FileStat, NoteMetadata, SearchMatch, SearchResult, VaultStats, WikiLink};
+use crate::models::{FileStat, NoteMetadata, SearchResult, VaultStats, WikiLink};
 use crate::vault::wikilink::{LinkResolver, build_link_resolver};
 use crate::vault::{frontmatter, fs, parser};
 
@@ -20,30 +20,60 @@ use super::path::{logical_file_name, logical_file_stem, logical_separators};
 /// A directory stays present until its last tracked descendant is removed.
 #[derive(Default)]
 pub(super) struct WatchPaths {
-    spellings: std::collections::BTreeMap<(PathBuf, PathBuf), usize>,
+    spellings: BTreeMap<(String, PathBuf), usize>,
 }
 
 impl WatchPaths {
-    fn folded(path: &Path) -> PathBuf {
-        super::path::canonical_unicode_key(&path.to_string_lossy())
-            .to_uppercase()
-            .into()
+    fn from_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        // Count shared folders on borrowed names before allocating and sorting
+        // their keys. Repeated insertion would fold every ancestor per file.
+        let mut counts = HashMap::with_capacity(paths.size_hint().0);
+        for prefix in paths.flat_map(Self::prefixes) {
+            *counts.entry(prefix.as_os_str()).or_default() += 1;
+        }
+        Self {
+            spellings: counts
+                .into_iter()
+                .map(|(path, count)| (Self::key(Path::new(path)), count))
+                .collect(),
+        }
     }
 
-    fn prefixes(path: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-        path.ancestors()
-            .take_while(|p| !p.as_os_str().is_empty())
-            .map(|p| (Self::folded(p), p.to_owned()))
+    fn folded(path: &Path) -> String {
+        let path = logical_separators(path);
+        let text = path.to_string_lossy();
+        if text.is_empty() {
+            return String::new();
+        }
+        // The trailing separator keeps each subtree contiguous in byte order
+        // and prevents "Archive/" from matching "Archives/".
+        let mut key = String::with_capacity(text.len() + 1);
+        key.push_str(&text);
+        key.push('/');
+        if key.is_ascii() {
+            key.make_ascii_uppercase();
+            key
+        } else {
+            super::path::canonical_unicode_key(&key).to_uppercase()
+        }
+    }
+
+    fn prefixes(path: &Path) -> impl Iterator<Item = &Path> {
+        path.ancestors().take_while(|p| !p.as_os_str().is_empty())
+    }
+
+    fn key(path: &Path) -> (String, PathBuf) {
+        (Self::folded(path), path.to_owned())
     }
 
     fn insert(&mut self, path: &Path) {
-        for key in Self::prefixes(path) {
+        for key in Self::prefixes(path).map(Self::key) {
             *self.spellings.entry(key).or_default() += 1;
         }
     }
 
     fn remove(&mut self, path: &Path) {
-        for key in Self::prefixes(path) {
+        for key in Self::prefixes(path).map(Self::key) {
             if let std::collections::btree_map::Entry::Occupied(mut entry) =
                 self.spellings.entry(key)
             {
@@ -74,13 +104,34 @@ impl WatchPaths {
     }
 }
 
+/// Identical bytes can have a different body boundary after a parser upgrade.
+/// Keep that boundary with the revision so a warm cache can be checked before use.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct IndexedRevision {
+    pub(super) hash: Box<str>,
+    #[cfg(has_embeddings)]
+    pub(super) body_start: usize,
+}
+
+impl IndexedRevision {
+    pub(super) fn new(content: &str) -> Self {
+        Self {
+            hash: super::source::source_revision(content).into_boxed_str(),
+            #[cfg(has_embeddings)]
+            body_start: frontmatter::body_start(content),
+        }
+    }
+}
+
 pub struct VaultIndex {
     generation: u64,
     notes: HashMap<OsString, NoteMetadata>,
-    source_revisions: HashMap<OsString, String>,
+    source_revisions: HashMap<OsString, IndexedRevision>,
     tags: HashMap<String, HashSet<OsString>>,
     link_resolver: LinkResolver,
-    backlinks: HashMap<OsString, HashSet<OsString>>,
+    // Path changes can alter ambiguity throughout the vault. Materialize
+    // reverse edges once per path set, only when queried.
+    backlinks: OnceLock<HashMap<OsString, HashSet<OsString>>>,
     stats: VaultStats,
     attachments: HashMap<OsString, u64>,
     attachment_bytes: u64,
@@ -88,7 +139,6 @@ pub struct VaultIndex {
     read_contents: Option<Arc<HashMap<OsString, Arc<str>>>>,
     exclude: Arc<ExcludeSet>,
     excluded_note_paths: HashSet<OsString>,
-    source_batch: bool,
     watch_paths: OnceLock<WatchPaths>,
     #[cfg(has_embeddings)]
     waiting_for_lexical: HashMap<OsString, tantivy::Opstamp>,
@@ -99,7 +149,7 @@ pub struct VaultIndex {
 pub(crate) struct AuthorizedSnapshot {
     pub generation: u64,
     pub notes: HashMap<OsString, NoteMetadata>,
-    pub revisions: HashMap<OsString, String>,
+    pub revisions: HashMap<OsString, IndexedRevision>,
     pub attachments: HashMap<OsString, u64>,
     pub excluded: HashSet<OsString>,
     filesystem: Option<fs::VaultRoot>,
@@ -115,7 +165,7 @@ impl VaultIndex {
             source_revisions: HashMap::new(),
             tags: HashMap::new(),
             link_resolver: build_link_resolver(&[]),
-            backlinks: HashMap::new(),
+            backlinks: OnceLock::new(),
             stats: VaultStats {
                 total_notes: 0,
                 total_files: 0,
@@ -130,7 +180,6 @@ impl VaultIndex {
             read_contents: None,
             exclude: Arc::default(),
             excluded_note_paths: HashSet::new(),
-            source_batch: false,
             watch_paths: OnceLock::new(),
             #[cfg(has_embeddings)]
             waiting_for_lexical: HashMap::new(),
@@ -143,19 +192,6 @@ impl VaultIndex {
         Self {
             exclude,
             ..Self::empty()
-        }
-    }
-
-    /// Defer graph reconstruction while an unqueryable source catalog is loading.
-    /// Inventory totals and byte admission remain current after every observation.
-    pub(crate) fn begin_source_batch(&mut self) {
-        self.source_batch = true;
-    }
-
-    /// Complete the graph before publishing the source catalog as queryable.
-    pub(crate) fn finish_source_batch(&mut self) {
-        if std::mem::take(&mut self.source_batch) {
-            self.rebuild_backlinks();
         }
     }
 
@@ -187,11 +223,7 @@ impl VaultIndex {
         stat: FileStat,
     ) -> VaultResult<bool> {
         if !self.notes.contains_key(path.as_os_str())
-            || self
-                .source_revisions
-                .get(path.as_os_str())
-                .map(String::as_str)
-                != Some(revision)
+            || self.source_revision(path) != Some(revision)
         {
             return Ok(false);
         }
@@ -238,10 +270,8 @@ impl VaultIndex {
                 let note = parse_note_metadata(path, &content, stat)?;
                 let (total, _) = self.observed_byte_totals(path, note.stat.size, false)?;
                 self.replace_note(path, note, total);
-                self.source_revisions.insert(
-                    path.as_os_str().to_owned(),
-                    super::source::source_revision(&content),
-                );
+                self.source_revisions
+                    .insert(path.as_os_str().to_owned(), IndexedRevision::new(&content));
                 Ok(Some(content))
             }
             FileClass::Excluded => {
@@ -293,55 +323,93 @@ impl VaultIndex {
         Ok((total, attachment_bytes))
     }
 
-    /// Build an isolated metadata and graph projection without changing shared state.
-    pub(crate) fn read_view(&self, contents: HashMap<OsString, String>) -> Self {
-        let mut view = Self::empty();
-        view.filesystem = self.filesystem.clone();
-        view.exclude = Arc::clone(&self.exclude);
-        for (path, metadata) in &self.notes {
-            let Some(content) = contents.get(path) else {
-                continue;
-            };
-            let path = Path::new(path);
-            if !self.exclude.allows_source(path, content) {
-                continue;
+    /// Only admitted observations contribute to this audience's graph and statistics.
+    /// Keep literal links from the source even when their targets cannot be resolved.
+    pub(super) fn read_view<E>(
+        filesystem: Option<fs::VaultRoot>,
+        exclude: Arc<ExcludeSet>,
+        observations: impl IntoIterator<Item = Result<(OsString, String, FileStat), E>>,
+    ) -> Result<Self, E> {
+        let mut view = Self::for_source(Arc::clone(&exclude));
+        view.filesystem = filesystem;
+        let mut contents = HashMap::new();
+        for observation in observations {
+            let (key, content, stat) = observation?;
+            let path = Path::new(&key);
+            match view.update_observation(path, Some(content), stat, &exclude) {
+                Ok(Some(content)) => {
+                    contents.insert(key, Arc::from(content));
+                }
+                // Omit inadmissible observations even from the excluded count.
+                Ok(None) | Err(_) => view.remove_file(path),
             }
-            let Ok(mut metadata) = parse_note_metadata(path, content, metadata.stat.clone()) else {
-                continue;
-            };
-            metadata.links.retain(|link| {
-                self.link_resolver
-                    .resolve(&link.target)
-                    .is_none_or(|target| contents.contains_key(target.as_os_str()))
-            });
-            for tag in &metadata.tags {
-                view.tags
-                    .entry(tag.to_lowercase())
-                    .or_default()
-                    .insert(path.as_os_str().to_owned());
-            }
-            view.source_revisions.insert(
-                path.as_os_str().to_owned(),
-                super::source::source_revision(content),
-            );
-            view.notes.insert(path.as_os_str().to_owned(), metadata);
         }
-        view.link_resolver = build_link_resolver(
-            &view
-                .notes
-                .values()
-                .map(|note| note.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        view.rebuild_backlinks();
-        view.recompute_stats();
-        view.read_contents = Some(Arc::new(
-            contents
-                .into_iter()
-                .map(|(path, content)| (path, Arc::from(content)))
-                .collect(),
-        ));
-        view
+        view.read_contents = Some(Arc::new(contents));
+        Ok(view)
+    }
+
+    /// Synthesize directories from visible notes. Looking up the requested
+    /// directory on disk would distinguish hidden directories from absent ones.
+    pub(super) fn visible_entries(
+        &self,
+        directory: &Path,
+        recursive: bool,
+        matcher: Option<&globset::GlobMatcher>,
+        regular_only: bool,
+    ) -> VaultResult<Vec<PathBuf>> {
+        let mut entries = std::collections::BTreeSet::new();
+        let mut visible = directory.as_os_str().is_empty();
+        for note in self.notes.keys().map(Path::new) {
+            if note == directory || !note.starts_with(directory) {
+                continue;
+            }
+            visible = true;
+            for path in note.ancestors().take_while(|path| *path != directory) {
+                if regular_only && path != note {
+                    break;
+                }
+                if !recursive && path.parent() != Some(directory) {
+                    continue;
+                }
+                if matcher.is_none_or(|glob| glob.is_match(path)) {
+                    entries.insert(path.to_owned());
+                }
+            }
+        }
+        if !visible {
+            return Err(VaultError::DirectoryNotFound(directory.to_owned()));
+        }
+        Ok(entries.into_iter().collect())
+    }
+
+    /// Keep a hit's exact admitted bytes through snippet extraction.
+    pub(super) fn audience_content(&self, path: &Path) -> Option<Arc<str>> {
+        self.read_contents.as_ref()?.get(path.as_os_str()).cloned()
+    }
+
+    /// A path filter alone leaves hidden documents in BM25's corpus statistics.
+    /// Use the same admitted bytes for lexical indexing as for metadata.
+    pub(super) fn audience_lexical_index(
+        &self,
+        check: impl Fn() -> VaultResult<()>,
+    ) -> VaultResult<super::tantivy_index::TantivyIndex> {
+        check()?;
+        let contents = self
+            .read_contents
+            .as_ref()
+            .ok_or_else(|| VaultError::Other("audience view is missing note contents".into()))?;
+        let mut builder = super::tantivy_index::TantivyBuilder::for_read_view()?;
+        let mut paths = self.notes.keys().collect::<Vec<_>>();
+        paths.sort_unstable();
+        for path in paths {
+            check()?;
+            let content = contents
+                .get(path)
+                .ok_or_else(|| VaultError::Other("audience view is missing note content".into()))?;
+            builder.add(Path::new(path), &self.notes[path], content)?;
+        }
+        check()?;
+        builder.finish()
     }
 
     /// Revision of the source inventory, independent of a client's readable corpus.
@@ -352,13 +420,30 @@ impl VaultIndex {
     pub(crate) fn source_revision(&self, path: &Path) -> Option<&str> {
         self.source_revisions
             .get(path.as_os_str())
-            .map(String::as_str)
+            .map(|r| r.hash.as_ref())
+    }
+
+    #[cfg(has_embeddings)]
+    pub(super) fn retains_embedding(
+        &self,
+        path: &std::ffi::OsStr,
+        revision: &str,
+        body_start: usize,
+    ) -> bool {
+        // A changed file may still serve its last projection with a revision
+        // warning. A different interpretation of the same bytes cannot.
+        self.notes.contains_key(path)
+            && self.source_revisions.get(path).is_some_and(|indexed| {
+                indexed.hash.as_ref() != revision || indexed.body_start == body_start
+            })
     }
 
     /// Copy only exact note revisions for semantic change detection. Metadata,
     /// attachments and link structures remain in the retained projection.
     #[cfg(has_embeddings)]
-    pub(crate) fn source_revisions_snapshot(&self) -> VaultResult<HashMap<OsString, String>> {
+    pub(crate) fn source_revisions_snapshot(
+        &self,
+    ) -> VaultResult<HashMap<OsString, IndexedRevision>> {
         self.notes
             .keys()
             .map(|path| {
@@ -418,17 +503,17 @@ impl VaultIndex {
     /// readable source, while resolution, backlinks and statistics use only this
     /// snapshot's namespace. Hidden targets never influence classification.
     pub(crate) fn from_authorized_snapshot(
-        snapshot: &AuthorizedSnapshot,
+        snapshot: AuthorizedSnapshot,
         contents: Arc<HashMap<OsString, Arc<str>>>,
     ) -> Self {
-        let mut view = Self::for_source(Arc::clone(&snapshot.exclude));
+        let mut view = Self::for_source(snapshot.exclude);
         view.generation = snapshot.generation;
-        view.filesystem = snapshot.filesystem.clone();
-        view.notes = snapshot.notes.clone();
-        view.source_revisions = snapshot.revisions.clone();
-        view.attachments = snapshot.attachments.clone();
+        view.filesystem = snapshot.filesystem;
+        view.notes = snapshot.notes;
+        view.source_revisions = snapshot.revisions;
+        view.attachments = snapshot.attachments;
         view.attachment_bytes = view.attachments.values().sum();
-        view.excluded_note_paths = snapshot.excluded.clone();
+        view.excluded_note_paths = snapshot.excluded;
         for (path, metadata) in &view.notes {
             for tag in &metadata.tags {
                 view.tags
@@ -437,14 +522,7 @@ impl VaultIndex {
                     .insert(path.clone());
             }
         }
-        view.link_resolver = build_link_resolver(
-            &view
-                .notes
-                .values()
-                .map(|note| note.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        view.rebuild_backlinks();
+        view.build_resolver();
         view.recompute_stats();
         view.read_contents = Some(contents);
         view
@@ -536,10 +614,9 @@ impl VaultIndex {
                                 .or_default()
                                 .insert(path.as_os_str().to_owned());
                         }
-                        index.source_revisions.insert(
-                            path.as_os_str().to_owned(),
-                            super::source::source_revision(&content),
-                        );
+                        index
+                            .source_revisions
+                            .insert(path.as_os_str().to_owned(), IndexedRevision::new(&content));
                         index.notes.insert(path.as_os_str().to_owned(), metadata);
                     }
                     Err(error) => {
@@ -557,14 +634,7 @@ impl VaultIndex {
             Ok(())
         })?;
         check()?;
-        index.link_resolver = build_link_resolver(
-            &index
-                .notes
-                .values()
-                .map(|note| note.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        index.rebuild_backlinks();
+        index.build_resolver();
         index.recompute_stats();
         index.filesystem = Some(filesystem);
         index.exclude = exclude;
@@ -616,11 +686,6 @@ impl VaultIndex {
     }
 
     /// Re-index a single file (on create or modify).
-    ///
-    /// Uses incremental backlink update for content-only changes (file already
-    /// in the index). Falls back to full rebuild when a new file is added
-    /// (because the `LinkResolver` path set changes, potentially altering
-    /// ambiguity for other notes' wikilinks).
     pub fn reindex_file(&mut self, vault_root: &Path, path: &Path) -> VaultResult<()> {
         let filesystem = self.bind_filesystem(vault_root)?;
         let actual = match filesystem.resolve_existing(path) {
@@ -656,7 +721,6 @@ impl VaultIndex {
         self.mark_changed();
         #[cfg(has_embeddings)]
         self.waiting_for_lexical.remove(path.as_os_str());
-        let was_existing = self.notes.contains_key(path.as_os_str());
         if !self.tracks(path) {
             self.track_watch_path(path);
         }
@@ -681,18 +745,11 @@ impl VaultIndex {
         self.stats.excluded_notes = self.excluded_note_paths.len();
         self.stats.vault_size_bytes = total_bytes;
 
-        if !was_existing {
+        if let Some(old) = old_note {
+            self.update_backlinks_for_file(path, &old.links);
+        } else {
             self.link_resolver.add_path(path.to_path_buf());
-        }
-        if !self.source_batch {
-            if was_existing {
-                self.update_backlinks_for_file(
-                    path,
-                    old_note.as_ref().map(|note| note.links.as_slice()),
-                );
-            } else {
-                self.rebuild_backlinks();
-            }
+            self.backlinks.take();
         }
     }
 
@@ -723,10 +780,7 @@ impl VaultIndex {
         }
         if self.remove_note_contributions(path).is_some() {
             self.link_resolver.remove_path(path);
-            self.backlinks.remove(path.as_os_str());
-            if !self.source_batch {
-                self.rebuild_backlinks();
-            }
+            self.backlinks.take();
         }
     }
 
@@ -910,13 +964,47 @@ impl VaultIndex {
     }
 
     pub(super) fn watch_paths(&self) -> &WatchPaths {
-        self.watch_paths.get_or_init(|| {
-            let mut paths = WatchPaths::default();
-            for path in self.tracked_paths() {
-                paths.insert(path);
+        self.watch_paths
+            .get_or_init(|| WatchPaths::from_paths(self.tracked_paths()))
+    }
+
+    /// A native edit can observe a renamed file before its watcher event.
+    /// A folded match alone cannot distinguish a rename from two real files.
+    pub(super) fn missing_file_spellings(
+        &self,
+        filesystem: &fs::VaultRoot,
+        actual: &Path,
+    ) -> VaultResult<Vec<PathBuf>> {
+        if filesystem.content_is_restricted() || self.tracks(actual) {
+            return Ok(Vec::new());
+        }
+        let Some(parent) = actual.parent() else {
+            return Ok(Vec::new());
+        };
+        let mut missing = self
+            .watch_paths()
+            .matching(actual, false)
+            .filter(|key| key.parent() == Some(parent) && self.tracks(key))
+            .filter_map(|key| Some((key.file_name()?, key)))
+            .collect::<BTreeMap<_, _>>();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A missing spelling can resolve to a different live Unicode sibling.
+        // Check the actual names in one pass without resolving or following links.
+        match filesystem.open_dir_exact(parent) {
+            Ok(dir) => {
+                for entry in fs::dir_entries(&dir)? {
+                    missing.remove(entry?.file_name().as_os_str());
+                    if missing.is_empty() {
+                        break;
+                    }
+                }
             }
-            paths
-        })
+            Err(error) if fs::is_missing_entry(&error) => (),
+            Err(error) => return Err(error),
+        }
+        Ok(missing.into_values().cloned().collect())
     }
 
     fn track_watch_path(&mut self, path: &Path) {
@@ -979,11 +1067,16 @@ impl VaultIndex {
 
     pub fn backlinks_to(&self, path: &Path) -> Vec<&NoteMetadata> {
         let path = logical_separators(path);
-        let path = path.as_ref();
-        self.backlinks
+        self.backlinks()
             .get(path.as_os_str())
             .map(|sources| sources.iter().filter_map(|p| self.notes.get(p)).collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn backlink_count(&self, path: &Path) -> usize {
+        self.backlinks()
+            .get(logical_separators(path).as_os_str())
+            .map_or(0, HashSet::len)
     }
 
     pub fn outgoing_links(&self, path: &Path) -> Vec<&WikiLink> {
@@ -996,18 +1089,22 @@ impl VaultIndex {
     }
 
     pub fn broken_links(&self) -> Vec<(PathBuf, WikiLink)> {
-        let mut result = Vec::new();
-        for note in self.notes.values() {
-            for link in &note.links {
-                if link.target.is_empty() {
-                    continue;
-                }
-                if !self.link_resolver.is_resolved(&link.target) {
-                    result.push((note.path.clone(), link.clone()));
-                }
-            }
-        }
-        result
+        self.notes
+            .values()
+            .flat_map(|note| {
+                self.unresolved_links(note)
+                    .map(|link| (note.path.clone(), link.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn unresolved_links<'a>(
+        &'a self,
+        note: &'a NoteMetadata,
+    ) -> impl Iterator<Item = &'a WikiLink> {
+        note.links
+            .iter()
+            .filter(|link| !link.target.is_empty() && !self.link_resolver.is_resolved(&link.target))
     }
 
     pub fn resolve_link(&self, target: &str) -> Option<PathBuf> {
@@ -1016,13 +1113,11 @@ impl VaultIndex {
 
     pub fn orphan_notes(&self) -> Vec<&NoteMetadata> {
         self.notes
-            .iter()
-            .filter(|(path, note)| {
-                let has_incoming = self.backlinks.get(*path).is_some_and(|s| !s.is_empty());
-                let has_outgoing = note.links.iter().any(|l| !l.target.is_empty());
-                !has_incoming && !has_outgoing
+            .values()
+            .filter(|note| {
+                note.links.iter().all(|link| link.target.is_empty())
+                    && self.backlink_count(&note.path) == 0
             })
-            .map(|(_, note)| note)
             .collect()
     }
 
@@ -1187,57 +1282,41 @@ impl VaultIndex {
         Some(old_note)
     }
 
-    /// Incrementally update backlinks for a single file whose content changed.
-    ///
-    /// Safe only when the `LinkResolver` path set hasn't changed (i.e. the file
-    /// was already in the index before the update).
-    fn update_backlinks_for_file(&mut self, path: &Path, old_links: Option<&[WikiLink]>) {
-        if let Some(old) = old_links {
-            for link in old {
-                if link.target.is_empty() {
-                    continue;
-                }
-                if let Some(resolved) = self.link_resolver.resolve(&link.target)
-                    && let Some(sources) = self.backlinks.get_mut(resolved.as_os_str())
-                {
-                    sources.remove(path.as_os_str());
-                    if sources.is_empty() {
-                        self.backlinks.remove(resolved.as_os_str());
-                    }
+    fn build_resolver(&mut self) {
+        self.link_resolver =
+            LinkResolver::from_paths(self.notes.values().map(|note| note.path.clone()));
+        self.backlinks.take();
+    }
+
+    /// The resolver has the same path set, so only this note's outbound
+    /// references can have changed. No work is needed for an unbuilt graph.
+    fn update_backlinks_for_file(&mut self, path: &Path, old_links: &[WikiLink]) {
+        let Some(backlinks) = self.backlinks.get_mut() else {
+            return;
+        };
+        for link in old_links {
+            if let Some(resolved) = self.link_resolver.resolve_ref(&link.target)
+                && let Some(sources) = backlinks.get_mut(resolved.as_os_str())
+            {
+                sources.remove(path.as_os_str());
+                if sources.is_empty() {
+                    backlinks.remove(resolved.as_os_str());
                 }
             }
         }
-
         if let Some(note) = self.notes.get(path.as_os_str()) {
-            for link in &note.links {
-                if link.target.is_empty() {
-                    continue;
-                }
-                if let Some(resolved) = self.link_resolver.resolve(&link.target) {
-                    self.backlinks
-                        .entry(resolved.into_os_string())
-                        .or_default()
-                        .insert(path.as_os_str().to_owned());
-                }
-            }
+            add_backlinks(backlinks, &self.link_resolver, note);
         }
     }
 
-    fn rebuild_backlinks(&mut self) {
-        self.backlinks.clear();
-        for (source, note) in &self.notes {
-            for link in &note.links {
-                if link.target.is_empty() {
-                    continue;
-                }
-                if let Some(resolved) = self.link_resolver.resolve(&link.target) {
-                    self.backlinks
-                        .entry(resolved.into_os_string())
-                        .or_default()
-                        .insert(source.clone());
-                }
+    fn backlinks(&self) -> &HashMap<OsString, HashSet<OsString>> {
+        self.backlinks.get_or_init(|| {
+            let mut backlinks = HashMap::new();
+            for note in self.notes.values() {
+                add_backlinks(&mut backlinks, &self.link_resolver, note);
             }
-        }
+            backlinks
+        })
     }
 
     fn recompute_stats(&mut self) {
@@ -1280,22 +1359,15 @@ impl VaultIndex {
             };
             let content = match observed {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(error) => {
+                    super::skip_changed_search_candidate(Path::new(path), error)?;
+                    continue;
+                }
             };
 
-            let matches: Vec<SearchMatch> = re
-                .find_iter(&content)
-                .map(|m| {
-                    let (context, match_start, match_end, line) =
-                        extract_match_context(&content, m.start(), m.end(), context_len);
-                    SearchMatch {
-                        line,
-                        context,
-                        match_start,
-                        match_end,
-                    }
-                })
-                .collect();
+            let matches = super::search_utils::SnippetBudget::unbounded(context_len)
+                .find_matches(&content, re)?
+                .windows;
 
             if !matches.is_empty() {
                 results.push(SearchResult {
@@ -1311,6 +1383,21 @@ impl VaultIndex {
 }
 
 // ── module-level helpers ────────────────────────────────────────────
+
+fn add_backlinks(
+    backlinks: &mut HashMap<OsString, HashSet<OsString>>,
+    resolver: &LinkResolver,
+    note: &NoteMetadata,
+) {
+    for link in &note.links {
+        if let Some(resolved) = resolver.resolve(&link.target) {
+            backlinks
+                .entry(resolved.into_os_string())
+                .or_default()
+                .insert(note.path.as_os_str().to_owned());
+        }
+    }
+}
 
 enum FileClass {
     Note,
@@ -1413,13 +1500,15 @@ pub(crate) fn parse_note_metadata(
         .map(frontmatter::extract_frontmatter_tags)
         .unwrap_or_default();
 
-    let headings = parser::extract_headings(content);
-    let inline_tags = parser::extract_inline_tags(content);
-    let links = parser::extract_wikilinks(content);
-    let block_refs = parser::extract_block_refs(content);
-
+    let (prose, headings) = parser::Prose::with_headings(content);
     let mut tags = fm_tags;
-    tags.extend(inline_tags);
+    let (links, block_refs) = match prose {
+        Some(prose) => {
+            tags.extend(prose.inline_tags());
+            (prose.wikilinks(), prose.block_refs())
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     tags.sort();
     tags.dedup();
 
@@ -1435,38 +1524,6 @@ pub(crate) fn parse_note_metadata(
         block_refs,
         stat,
     })
-}
-
-/// Extract a context window around a regex match.
-/// Returns `(context_string, char_offset_start, char_offset_end, line_number)`.
-pub(crate) fn extract_match_context(
-    content: &str,
-    match_byte_start: usize,
-    match_byte_end: usize,
-    context_len: usize,
-) -> (String, usize, usize, usize) {
-    let ctx_start = content.floor_char_boundary(match_byte_start.saturating_sub(context_len));
-    let ctx_end = content.ceil_char_boundary(
-        match_byte_end
-            .saturating_add(context_len)
-            .min(content.len()),
-    );
-
-    let line = content[..match_byte_start]
-        .bytes()
-        .filter(|&b| b == b'\n')
-        .count();
-
-    let context = content[ctx_start..ctx_end].to_string();
-    let match_start_chars = content[ctx_start..match_byte_start].chars().count();
-    let match_len_chars = content[match_byte_start..match_byte_end].chars().count();
-
-    (
-        context,
-        match_start_chars,
-        match_start_chars + match_len_chars,
-        line,
-    )
 }
 
 fn frontmatter_field_matches(
@@ -1554,8 +1611,8 @@ mod tests {
         let before_stats = serde_json::to_value(index.stats()).unwrap();
         let updated_stat = FileStat {
             size: content.len() as u64 + 17,
-            created: Some(chrono::Utc::now()),
-            modified: Some(chrono::Utc::now()),
+            created: Some(jiff::Timestamp::now()),
+            modified: Some(jiff::Timestamp::now()),
         };
         assert!(
             index
@@ -1871,11 +1928,22 @@ mod tests {
                 )
                 .unwrap();
         }
-        let contents = HashMap::from([
-            (OsString::from("a:b.md"), "view #lower".to_owned()),
-            (OsString::from("A:b.md"), "view #upper".to_owned()),
-        ]);
-        let view = index.read_view(contents);
+        let observation = |path: &str, content: &str| {
+            Ok::<_, ()>((
+                OsString::from(path),
+                content.to_owned(),
+                observed_stat(content.len()),
+            ))
+        };
+        let view = VaultIndex::read_view(
+            None,
+            empty_exclude(),
+            [
+                observation("a:b.md", "view #lower"),
+                observation("A:b.md", "view #upper"),
+            ],
+        )
+        .unwrap();
         assert_eq!(view.notes().len(), 2);
         assert_eq!(view.get_note(Path::new("a:b.md")).unwrap().tags, ["lower"]);
         assert_eq!(view.get_note(Path::new("A:b.md")).unwrap().tags, ["upper"]);
@@ -1893,10 +1961,12 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(index.notes().len(), 2);
-        let filtered = index.read_view(HashMap::from([(
-            OsString::from("A:b.md"),
-            "view #upper".to_owned(),
-        )]));
+        let filtered = VaultIndex::read_view(
+            None,
+            empty_exclude(),
+            [observation("A:b.md", "view #upper")],
+        )
+        .unwrap();
         assert!(filtered.get_note(Path::new("a:b.md")).is_none());
         assert!(filtered.get_note(Path::new("A:b.md")).is_some());
         assert_eq!(filtered.stats().total_notes, 1);
@@ -1934,6 +2004,7 @@ mod tests {
             Path::new("notes").join("target.md"),
             PathBuf::from("notes\\target.md"),
         ] {
+            assert_eq!(index.backlink_count(&target_path), 1);
             assert_eq!(index.backlinks_to(&target_path).len(), 1);
         }
         assert!(
@@ -2108,10 +2179,101 @@ mod tests {
     }
 
     #[test]
-    fn source_batch_defers_graph_work_and_keeps_admission_totals_current() {
+    fn backlinks_track_current_resolution_and_deduplicate_spellings() {
+        let mut index = VaultIndex::for_source(empty_exclude());
+        let observe = |index: &mut VaultIndex, path: &str, content: &str| {
+            index
+                .apply_observation(
+                    Path::new(path),
+                    Some(content.into()),
+                    observed_stat(content.len()),
+                    None,
+                    false,
+                )
+                .unwrap();
+        };
+        let sources = |index: &VaultIndex, target: &str| {
+            let mut paths = index
+                .backlinks_to(Path::new(target))
+                .iter()
+                .map(|note| note.path.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            paths.sort_unstable();
+            paths
+        };
+        let qualified = "Notes/Café.md";
+        let other = "Other/cafe\u{301}.Md";
+        observe(
+            &mut index,
+            "both.md",
+            "[[CAFÉ]] [[Notes/Café.md]] [[notes\\cafe\u{301}|alias]]",
+        );
+        observe(&mut index, "bare.md", "[[café#heading]]");
+        assert!(sources(&index, qualified).is_empty());
+        assert_eq!(index.broken_links().len(), 4);
+        observe(&mut index, qualified, "");
+        assert_eq!(sources(&index, qualified), ["bare.md", "both.md"]);
+        assert!(index.broken_links().is_empty());
+        observe(&mut index, other, "");
+        assert_eq!(sources(&index, qualified), ["both.md"]);
+        assert!(sources(&index, other).is_empty());
+        assert_eq!(index.broken_links().len(), 2);
+        assert_eq!(index.orphan_notes().len(), 1);
+        assert_eq!(
+            index.orphan_notes()[0].path.as_os_str(),
+            std::ffi::OsStr::new(other)
+        );
+
+        // Edit and remove references while the bare target is ambiguous.
+        observe(&mut index, "both.md", "[[Other/Café]]");
+        index.remove_file(Path::new("bare.md"));
+        assert!(sources(&index, qualified).is_empty());
+        assert_eq!(sources(&index, other), ["both.md"]);
+        index.remove_file(Path::new(other));
+        assert!(sources(&index, qualified).is_empty());
+        assert_eq!(index.broken_links().len(), 1);
+        observe(&mut index, "bare.md", "[[#same]]");
+        assert!(sources(&index, qualified).is_empty());
+    }
+
+    #[test]
+    fn backlinks_preserve_exact_keys_when_qualified_paths_collide() {
+        let mut index = VaultIndex::for_source(empty_exclude());
+        for (path, content) in [
+            ("Ambiguous.md", "[[a:b/Report.md.md]]"),
+            ("One.md", "[[a:b/report.MD.md]]"),
+            ("Two.md", "[[A:b/REPORT.md.md]]"),
+            ("a:b/report.MD.md", ""),
+            ("A:b/REPORT.md.md", ""),
+        ] {
+            index
+                .apply_observation(
+                    Path::new(path),
+                    Some(content.into()),
+                    observed_stat(content.len()),
+                    None,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(index.broken_links().len(), 1);
+        for (path, source) in [
+            ("a:b/report.MD.md", "One.md"),
+            ("A:b/REPORT.md.md", "Two.md"),
+        ] {
+            let incoming = index.backlinks_to(Path::new(path));
+            assert_eq!(incoming.len(), 1);
+            assert_eq!(incoming[0].path.as_os_str(), std::ffi::OsStr::new(source));
+        }
+        index.remove_file(Path::new("A:b/REPORT.md.md"));
+        assert!(index.broken_links().is_empty());
+        assert_eq!(index.backlinks_to(Path::new("a:b/report.MD.md")).len(), 3);
+    }
+
+    #[test]
+    fn source_observations_defer_graph_work_and_keep_admission_totals_current() {
         let exclude = Arc::new(ExcludeSet::build(vec!["Private/**".into()]).unwrap());
         let mut index = VaultIndex::for_source(exclude);
-        index.begin_source_batch();
         let content = "[[target]] #batch";
         for number in 0..1000 {
             index
@@ -2177,9 +2339,7 @@ mod tests {
             })
         ));
         assert_eq!(serde_json::to_value(index.stats()).unwrap(), stats);
-        // Bootstrap never reconstructs the growing graph per observation.
-        assert!(index.backlinks.is_empty());
-        index.finish_source_batch();
+        assert!(index.backlinks.get().is_none());
         assert_eq!(index.backlinks_to(Path::new("target.md")).len(), 998);
         assert_eq!(index.broken_links().len(), 1);
         assert_eq!(index.stats().total_notes, 1000);
@@ -2189,8 +2349,8 @@ mod tests {
         index.recompute_stats();
         assert_eq!(serde_json::to_value(index.stats()).unwrap(), stats);
 
-        // Once published, both content changes and path-set ambiguity update
-        // the graph immediately and preserve the incremental statistics.
+        // Content-only edits keep the reverse graph warm. A change to the set
+        // of paths invalidates it because bare targets may change meaning.
         index
             .apply_observation(
                 Path::new("note-2.md"),
@@ -2200,6 +2360,7 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert!(index.backlinks.get().is_some());
         assert_eq!(index.backlinks_to(Path::new("target.md")).len(), 997);
         index
             .apply_observation(
@@ -2210,8 +2371,11 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert!(index.backlinks.get().is_none());
+        assert_eq!(index.backlink_count(Path::new("target.md")), 0);
         assert!(index.backlinks_to(Path::new("target.md")).is_empty());
         index.remove_file(Path::new("nested/target.md"));
+        assert!(index.backlinks.get().is_none());
         assert_eq!(index.backlinks_to(Path::new("target.md")).len(), 997);
         let incremental = serde_json::to_value(index.stats()).unwrap();
         index.recompute_stats();
@@ -2675,16 +2839,51 @@ mod tests {
     }
 
     #[test]
+    fn tracked_or_restricted_edits_do_not_probe_other_spellings() {
+        let dir = TempDir::new().unwrap();
+        let filesystem = fs::VaultRoot::open(dir.path()).unwrap();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        stdfs::write(dir.path().join(old), "#original").unwrap();
+        let mut index = VaultIndex::empty();
+        index.reindex_file(dir.path(), old).unwrap();
+        assert!(
+            index
+                .missing_file_spellings(&filesystem, old)
+                .unwrap()
+                .is_empty()
+        );
+
+        stdfs::rename(dir.path().join(old), dir.path().join(actual)).unwrap();
+        let restricted = filesystem.restricted_content();
+        assert!(
+            index
+                .missing_file_spellings(&restricted, actual)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(index.watch_paths.get().is_none());
+    }
+
+    #[test]
     fn watched_prefixes_keep_distinct_native_names_until_their_last_file_is_removed() {
-        let mut paths = WatchPaths::default();
         let first = Path::new("Café/one.md");
         let second = Path::new("Café/two.png");
         let alternate = Path::new("Cafe\u{301}/three.md");
         let other = Path::new("Cafés/unrelated.md");
-        for path in [first, second, alternate, other] {
-            paths.insert(path);
+        let adjacent = Path::new("Café-2026/other.md");
+        let entries = [first, second, alternate, other, adjacent];
+        let mut inserted = WatchPaths::default();
+        for path in entries {
+            inserted.insert(path);
         }
+        let mut paths = WatchPaths::from_paths(entries.into_iter());
+        assert_eq!(paths.spellings, inserted.spellings);
+        assert_eq!(paths.matching(Path::new(""), true).count(), 9);
+
         let folder = Path::new("CAFÉ");
+        let native = folder.join("one.md");
+        assert_eq!(paths.matching(&native, false).collect::<Vec<_>>(), [first]);
         assert_eq!(paths.matching(folder, false).count(), 2);
         assert_eq!(paths.matching(folder, true).count(), 5);
         paths.remove(first);

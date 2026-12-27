@@ -1075,13 +1075,13 @@ mod tests {
         .unwrap();
 
         let mut holder = None;
-        let ready = tokio::time::timeout(TEST_DEADLINE, async {
+        let status = tokio::time::timeout(TEST_DEADLINE, async {
             loop {
                 let result =
                     query::ensure_vault(&registry, ensure_params(&vault_root), &mut holder)
                         .await
                         .unwrap();
-                if result.ready {
+                if result.phase == Some(SemanticPhase::Ready) {
                     break result;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1089,10 +1089,10 @@ mod tests {
         })
         .await
         .expect("semantic runtime should become ready");
-        assert_eq!(ready.phase, Some(SemanticPhase::Ready));
-        assert_eq!(ready.indexed_notes, Some(1));
-        assert_eq!(ready.total_notes, Some(1));
-        assert_eq!(ready.pending_notes, Some(0));
+        assert!(status.ready);
+        assert_eq!(status.indexed_notes, Some(1));
+        assert_eq!(status.total_notes, Some(1));
+        assert_eq!(status.pending_notes, Some(0));
 
         std::fs::remove_file(vault_root.join("note.md")).unwrap();
         let result = query::search_semantic(

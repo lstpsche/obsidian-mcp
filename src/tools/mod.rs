@@ -12,13 +12,19 @@ pub mod utility;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::tool::schema_for_output;
+use rmcp::handler::server::tool::{IntoCallToolResult, schema_for_output};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ErrorData, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, ErrorData, Implementation, JsonObject, ServerCapabilities,
+    ServerConfig,
+};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use schemars::Schema;
+use schemars::transform::{RecursiveTransform, Transform};
+use serde_json::Value;
 
 use crate::access::store::AuthorizedClient;
 use crate::client::semantic_daemon::{DaemonConnectPolicy, SemanticDaemonClient, VaultAttachment};
@@ -27,6 +33,19 @@ use crate::daemon::bootstrap::PendingBootstrap;
 use crate::daemon::protocol;
 use crate::error::{VaultError, VaultResult};
 use crate::vault::Vault;
+
+fn edit_error(error: VaultError) -> ErrorData {
+    if matches!(error, VaultError::SourceChanged { .. }) {
+        // A client may have only edit tools. Server-side checks also observe
+        // revisions and may resolve aliases that the caller did not name.
+        return ErrorData::new(
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "Note changed. Read it again with note_read and max_bytes before editing.",
+            Some(serde_json::json!({"code": "source_changed"})),
+        );
+    }
+    error.into()
+}
 
 /// JSON Schema for a value that may be any JSON type.
 ///
@@ -351,6 +370,43 @@ pub struct ObsidianMcp {
 
 static INVOCATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+// Stateless HTTP can construct a handler per request. Prepare only the static
+// tool definitions here and apply each handler's filters to its own clone.
+static TOOL_ROUTER: LazyLock<ToolRouter<ObsidianMcp>> = LazyLock::new(|| {
+    let mut router = ObsidianMcp::tool_router();
+    for route in router.map.values_mut() {
+        let tool = &mut route.attr;
+        tool.input_schema = portable_schema(&tool.input_schema);
+        tool.output_schema = tool.output_schema.as_deref().map(portable_schema);
+    }
+    router
+});
+
+// Schemars emits unsigned format hints that Ajv doesn't recognize. Keep the
+// integer type and bounds, visiting only schema nodes (never defaults or examples).
+fn portable_schema(raw: &JsonObject) -> Arc<JsonObject> {
+    let mut root = Schema::from(raw.clone());
+    RecursiveTransform(|schema: &mut Schema| {
+        let integer = match schema.get("type") {
+            Some(Value::Array(types)) => {
+                types.as_slice() == ["integer", "null"] || types.as_slice() == ["null", "integer"]
+            }
+            Some(ty) => ty == "integer",
+            None => false,
+        };
+        if integer
+            && matches!(
+                schema.get("format").and_then(Value::as_str),
+                Some("uint" | "uint8" | "uint64")
+            )
+        {
+            schema.remove("format");
+        }
+    })
+    .transform(&mut root);
+    Arc::new(std::mem::take(root.ensure_object()))
+}
+
 #[tool_router]
 impl ObsidianMcp {
     pub fn new(
@@ -362,7 +418,7 @@ impl ObsidianMcp {
         if vault.is_remote() {
             disabled_tools.insert("open_in_obsidian".to_owned());
         }
-        let mut tool_router = Self::tool_router();
+        let mut tool_router = TOOL_ROUTER.clone();
         if !disabled_tools.is_empty() {
             tracing::info!(
                 count = disabled_tools.len(),
@@ -401,7 +457,7 @@ impl ObsidianMcp {
         name = "note_read",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         output_schema = schema_for_output::<notes::NoteReadOutput>(),
-        description = "Read raw note Markdown. With only path, returns the complete note. Optional expected_revision, range and max_bytes support revision-checked UTF-8 context pages."
+        description = "Read raw Markdown. With only path, returns the entire note. Set max_bytes for a UTF-8 page and source_revision. Use that revision as expected_revision with range to read another page."
     )]
     async fn note_read(
         &self,
@@ -418,13 +474,21 @@ impl ObsidianMcp {
             idempotent_hint = true,
             open_world_hint = false
         ),
+        output_schema = schema_for_output::<notes::NoteReadManyOutput>(),
         description = "Read multiple notes in one bounded call. Provide exactly one of `paths` or `dir`; directory reads are non-recursive by default. The server inspects at most 100 files and returns at most 262144 combined content bytes. Oversized or unprocessed notes are reported in `skipped`; use note_read for an intentionally oversized note."
     )]
     async fn note_read_many(
         &self,
         Parameters(params): Parameters<notes::NoteReadManyParams>,
-    ) -> Result<Json<notes::NoteReadManyOutput>, ErrorData> {
-        notes::note_read_many(&self.vault, params).await
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        match notes::read_many(&self.vault, params, move || context.ct.is_cancelled()).await? {
+            Some(batch) => Json(batch).into_call_tool_result(),
+            // RMCP suppresses the reply but logs protocol errors before dropping them.
+            None => {
+                Ok(CallToolResult::error(vec![ContentBlock::text("Batch read cancelled")]).into())
+            }
+        }
     }
 
     #[tool(
@@ -444,7 +508,7 @@ impl ObsidianMcp {
         name = "note_write",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Overwrite a note's entire content. The note must already exist."
+        description = "Replace the entire note or create it if missing."
     )]
     async fn note_write(
         &self,
@@ -457,9 +521,7 @@ impl ObsidianMcp {
         name = "note_insert",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Insert content into an existing note. \
-            Position: \"end\" (default) appends after existing content; \
-            \"beginning\" inserts after frontmatter (or at the very start if none)."
+        description = "Append at the end (default) or insert at the beginning after frontmatter. Only appending can create a missing note."
     )]
     async fn note_insert(
         &self,
@@ -472,7 +534,7 @@ impl ObsidianMcp {
         name = "note_patch",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Patch a specific section of a note by targeting a heading, block reference, or frontmatter field. Supports append, prepend, and replace operations. Heading targets use bare text such as \"Log\"; ATX marker-prefixed targets such as \"## Log\" are also accepted."
+        description = "Append, prepend or replace content at a unique heading, block ID or frontmatter field. Use heading text such as \"Log\", \"## Log\" or \"February::Log\". Headings inside quotes and lists cannot be patched."
     )]
     async fn note_patch(
         &self,
@@ -485,7 +547,7 @@ impl ObsidianMcp {
         name = "note_delete",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Delete a note from the vault. Requires `confirm: true` as a safety check to prevent accidental data loss."
+        description = "Permanently delete a file, symlink or empty folder. Requires `confirm: true`. The server does not move it to trash."
     )]
     async fn note_delete(
         &self,
@@ -512,27 +574,31 @@ impl ObsidianMcp {
     #[tool(
         name = "search_text",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        output_schema = schema_for_output::<output::Results<Vec<crate::models::SearchResult>>>(),
-        description = "BM25-ranked full-text search across all notes. Returns matching files with relevance scores and context snippets. Supports stemming (e.g. 'program' matches 'programming'), optional fuzzy matching for typo tolerance, and field-level filtering."
+        output_schema = schema_for_output::<output::Results<Vec<search::LexicalResult>>>(),
+        description = "Find notes and snippets with BM25 ranking, stemming, optional fuzzy matching and field selection. Without the index, search raw note text literally, ignoring case."
     )]
     async fn search_text(
         &self,
-        Parameters(params): Parameters<search::SearchTextParams>,
+        Parameters(input): Parameters<search::SearchInput<search::SearchTextParams>>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_text(&self.vault, params).await
+        search::search_text_with_snippets(&self.vault, input, move || context.ct.is_cancelled())
+            .await
     }
 
     #[tool(
         name = "search_regex",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        output_schema = schema_for_output::<output::Results<Vec<crate::models::SearchResult>>>(),
-        description = "Search across all notes using a regular expression pattern. Returns matching files with context snippets."
+        output_schema = schema_for_output::<output::Results<Vec<search::LexicalResult>>>(),
+        description = "Scan note contents with a Rust regex without surrounding slashes. Escape regex characters for literal substrings, code symbols and long IDs. Returns context snippets. Can require remote reads on SFTP."
     )]
     async fn search_regex(
         &self,
-        Parameters(params): Parameters<search::SearchRegexParams>,
+        Parameters(input): Parameters<search::SearchInput<search::SearchRegexParams>>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_regex(&self.vault, params).await
+        search::search_regex_with_snippets(&self.vault, input, move || context.ct.is_cancelled())
+            .await
     }
 
     #[tool(
@@ -551,8 +617,8 @@ impl ObsidianMcp {
     #[tool(
         name = "search_semantic",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true),
-        output_schema = schema_for_output::<output::Results<Vec<search::SemanticSearchResult>>>(),
-        description = "Find conceptually related notes without requiring exact keyword matches. Results identify whole-note or passage evidence and its source_revision. A passage or preview can omit distant conditions: expand with note_read using expected_revision and the evidence range or section_range, or inspect other headings with note_inspect fields=[\"headings\"]. include_content=true returns complete raw notes when their indexed revision is current."
+        output_schema = schema_for_output::<crate::models::SemanticPage<search::SemanticSearchResult>>(),
+        description = "Find conceptually related notes without requiring exact keyword matches. Check coverage for visible notes missing from the semantic index, even when there are no hits. Results identify whole-note or passage evidence and its source_revision. A passage or preview can omit distant conditions: expand with note_read using expected_revision and the evidence range or section_range, or inspect other headings with note_inspect fields=[\"headings\"]. include_content=true returns complete raw notes when their indexed revision is current."
     )]
     async fn search_semantic(
         &self,
@@ -573,7 +639,7 @@ impl ObsidianMcp {
         name = "note_inspect",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         output_schema = schema_for_output::<metadata::NoteInspectOutput>(),
-        description = "Inspect a note. Views: \"metadata\" (default) returns tags, headings, outgoing links, block refs, backlinks count, frontmatter, and file stats. \"targets\" lists patchable headings with Markdown level markers, block refs, and frontmatter fields (use before note_patch)."
+        description = "Inspect a note. Views: \"metadata\" (default) returns tags, headings, outgoing links, block refs, backlinks count, frontmatter, and file stats. \"targets\" lists candidate headings with Markdown level markers, block refs, and frontmatter fields (use before note_patch)."
     )]
     async fn note_inspect(
         &self,
@@ -601,7 +667,7 @@ impl ObsidianMcp {
         name = "wikilinks",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
         output_schema = schema_for_output::<graph::WikilinksOutput>(),
-        description = "Query the vault's wikilink graph. Queries: \"backlinks\" (requires path) finds notes linking TO a note, \"outgoing\" (requires path) finds links FROM a note with resolution status, \"broken\" (optional path) finds unresolved wikilinks, \"orphans\" finds disconnected notes."
+        description = "Find \"backlinks\" or \"outgoing\" wikilinks for a note, \"broken\" targets for one note or all notes, or \"orphans\" with no connections. Only visible indexed Markdown notes can resolve. Existing attachments can appear as broken."
     )]
     async fn wikilinks(
         &self,
@@ -647,7 +713,7 @@ impl ObsidianMcp {
         name = "open_in_obsidian",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<output::MessageOutput>(),
-        description = "Open a note in the Obsidian desktop app via the obsidian:// URI scheme. Requires Obsidian to be installed."
+        description = "Ask the local Obsidian desktop app to open a note. Success means the URI launcher started."
     )]
     async fn open_in_obsidian(
         &self,
@@ -714,12 +780,14 @@ impl ServerHandler for ObsidianMcp {
                     "not_dispatched" | "not_committed" | "committed" | "unknown"
                 )
             })
-            .unwrap_or_else(|| {
-                if result.is_ok() {
+            .unwrap_or_else(|| match &result {
+                // RMCP reports argument deserialization failures inside a tool response.
+                Ok(rmcp::model::CallToolResponse::Complete(reply))
+                    if reply.is_error != Some(true) =>
+                {
                     "completed"
-                } else {
-                    "failed"
                 }
+                _ => "failed",
             });
         // This audit describes the invocation independently of whether a
         // later revocation allows its acknowledgement to reach the caller.
@@ -749,9 +817,9 @@ impl ServerHandler for ObsidianMcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         let client = self.request_client(&context)?;
-        let router = match &client {
-            Some(client) => self.authorized_router(client, &context).await?,
-            None => self.tool_router.clone(),
+        let tools = match &client {
+            Some(client) => self.authorized_router(client, &context).await?.list_all(),
+            None => self.tool_router.list_all(),
         };
         let modern = context
             .protocol_version()
@@ -767,11 +835,11 @@ impl ServerHandler for ObsidianMcp {
         };
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: router.list_all(),
+            tools,
             meta: None,
             next_cursor: None,
             ttl_ms: modern.then_some(0),
-            cache_scope: modern.then_some(if client.is_some() {
+            cache_scope: modern.then_some(if self.vault.is_scoped() {
                 rmcp::model::CacheScope::Private
             } else {
                 rmcp::model::CacheScope::Public
@@ -786,8 +854,8 @@ impl ServerHandler for ObsidianMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Obsidian vault MCP server. Provides tools to read, write, search, \
-                 and navigate your Obsidian notes via direct filesystem access.",
+                "Check tools/list for available operations. Use paths relative to the \
+                 configured Markdown folder (vault) with / separators.",
             )
     }
 }
@@ -873,13 +941,8 @@ impl ObsidianMcp {
                 router.disable_route(name);
             }
         }
-        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
-            && let Some(filter) = parts.headers.get("X-Obsidian-Tools")
-        {
-            let filter = filter
-                .to_str()
-                .map_err(|_| ErrorData::invalid_params("Invalid X-Obsidian-Tools header", None))?;
-            for name in crate::config::ToolFilter::parse_authenticated(filter)
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+            for name in crate::config::ToolFilter::from_headers(&parts.headers, true)
                 .map_err(|_| ErrorData::invalid_params("Invalid X-Obsidian-Tools filter", None))?
                 .disabled_tools()
             {
@@ -927,6 +990,23 @@ mod tests {
     use crate::vault::Vault;
     use rmcp::ServiceExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn edit_conflicts_hide_internally_observed_revisions_and_alias_targets() {
+        let error = edit_error(VaultError::SourceChanged {
+            path: "target.md".into(),
+            expected_revision: "a".repeat(64),
+            current_revision: "b".repeat(64),
+        });
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"code":"source_changed"}))
+        );
+        assert!(!error.message.contains("target.md"));
+        assert!(!error.message.contains(&"a".repeat(64)));
+        assert!(!error.message.contains(&"b".repeat(64)));
+    }
 
     fn test_runtime() -> SemanticRuntime {
         SemanticRuntime {
@@ -1361,6 +1441,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vault_list_honors_the_folder_argument_used_by_bulk_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("Plans")).unwrap();
+        std::fs::write(tmp.path().join("Plans/today.md"), "Today").unwrap();
+        std::fs::write(tmp.path().join("elsewhere.md"), "Elsewhere").unwrap();
+        let vault = Vault::open(&test_config(tmp.path())).await.unwrap();
+        let list = |arguments| {
+            let server = ObsidianMcp::new(vault.clone(), 0.25, test_runtime(), HashSet::new());
+            call_tool_raw(server, "vault_list", arguments)
+        };
+        for key in ["path", "dir"] {
+            let response = list(serde_json::json!({(key): "Plans", "recursive": true})).await;
+            assert_eq!(
+                response["result"]["structuredContent"]["results"],
+                serde_json::json!(["Plans/today.md"])
+            );
+        }
+        for invalid in [
+            serde_json::json!({"path": "", "dir": "Plans"}),
+            serde_json::json!({"dir": ["Plans"]}),
+        ] {
+            let response = list(invalid).await;
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert!(response["result"].get("structuredContent").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_calls_are_rejected_before_execution_or_deserialization() {
         let tmp = tempfile::tempdir().unwrap();
         create_test_vault(tmp.path());
@@ -1436,6 +1544,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edit_tools_reject_unrecognized_arguments_before_changing_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Log.md");
+        std::fs::write(&path, "Original").unwrap();
+        let vault = Vault::open(&test_config(tmp.path())).await.unwrap();
+        let server = || ObsidianMcp::new(vault.clone(), 0.25, test_runtime(), HashSet::new());
+
+        for (name, arguments) in [
+            (
+                "note_delete",
+                serde_json::json!({"path": "Log.md", "confirm": true, "dry_run": true}),
+            ),
+            (
+                "note_write",
+                serde_json::json!({"path": "Log.md", "content": "Replacement", "mode": "append"}),
+            ),
+            (
+                "frontmatter",
+                serde_json::json!({"path": "Log.md", "action": "set", "key": "draft", "value": false, "if_absent": true}),
+            ),
+        ] {
+            let reply = call_tool_raw(server(), name, arguments).await;
+            assert_eq!(
+                std::fs::read_to_string(&path).ok().as_deref(),
+                Some("Original"),
+                "{name}"
+            );
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+        }
+        let server = server();
+        for name in [
+            "note_create",
+            "note_write",
+            "note_insert",
+            "note_patch",
+            "note_delete",
+            "note_move",
+            "frontmatter",
+            "periodic",
+        ] {
+            let schema = &server.tool_router.get(name).unwrap().input_schema;
+            assert_eq!(
+                schema.get("additionalProperties"),
+                Some(&false.into()),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn frontmatter_tool_inputs_publish_explicit_json_types() {
         let tmp = tempfile::tempdir().unwrap();
         create_test_vault(tmp.path());
@@ -1478,6 +1636,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn portable_schemas_change_only_unsigned_integer_formats() {
+        let raw = serde_json::json!({
+            "properties": {
+                "format": {"type": "string", "format": "date-time"},
+                "code": {"type": "string", "format": "uint"},
+                "mixed": {"type": ["integer", "string"], "format": "uint"},
+                "signed": {"type": "integer", "format": "int64"},
+                "count": {"type": ["integer", "null"], "format": "uint", "minimum": 1},
+                "records": {"type": "array", "items": {"type": "integer", "format": "uint64"}}
+            },
+            "$defs": {"Level": {"type": "integer", "format": "uint8", "minimum": 0, "maximum": 255}},
+            "default": {"type": "integer", "format": "uint"},
+            "examples": [{"type": "integer", "format": "uint64"}]
+        });
+        let actual = portable_schema(raw.as_object().unwrap());
+        let mut expected = raw.clone();
+        for node in [
+            "/properties/count",
+            "/properties/records/items",
+            "/$defs/Level",
+        ] {
+            expected
+                .pointer_mut(node)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("format");
+        }
+        assert_eq!(actual.as_ref(), expected.as_object().unwrap());
+    }
+
     #[tokio::test]
     async fn note_read_many_publishes_typed_input_and_output_schemas() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1490,6 +1680,11 @@ mod tests {
             .expect("missing note_read_many tool");
 
         let input_schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
+        assert!(
+            input_schema
+                .pointer("/properties/max_files/format")
+                .is_none()
+        );
         assert_eq!(
             input_schema.pointer("/properties/paths/maxItems"),
             Some(&serde_json::json!(100))
@@ -1511,6 +1706,11 @@ mod tests {
                 .clone(),
         );
         assert_eq!(output_schema["type"], "object");
+        assert!(
+            output_schema
+                .pointer("/properties/content_bytes/format")
+                .is_none()
+        );
         for field in ["notes", "skipped", "skipped_count", "content_bytes"] {
             assert!(
                 output_schema["required"]
@@ -1519,6 +1719,102 @@ mod tests {
                 "output schema must require '{field}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_private_catalog_stops_after_the_first_open() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, private_scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scope_id = "slack-t1-dm-u1";
+        let granted = format!("Organize/Work/{scope_id}");
+        let folder = dir.path().join(&granted);
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\n\
+                    star_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: U1\n---\nneedle";
+        for name in ["one.md", "two.md"] {
+            std::fs::write(folder.join(name), note).unwrap();
+        }
+        let cancelled = || EXACT_FILE_OPENS.get() > 0;
+        let mut opens = Vec::new();
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config)
+                .await
+                .unwrap()
+                .with_read_scope(private_scope(scope_id, &granted))
+                .unwrap();
+            let batch = || notes::NoteReadManyParams {
+                dir: Some(granted.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                notes::note_read_many(&vault, batch())
+                    .await
+                    .unwrap()
+                    .0
+                    .notes
+                    .len(),
+                2
+            );
+            EXACT_FILE_OPENS.set(0);
+            let result = notes::read_many(&vault, batch(), cancelled).await.unwrap();
+            assert!(result.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+            let text = search::SearchTextParams {
+                query: "needle".into(),
+                ..Default::default()
+            };
+            let result = search::search_text_with_snippets(&vault, text.into(), cancelled)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(result.structured_content.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+            let regex = search::SearchRegexParams {
+                pattern: "needle".into(),
+                ..Default::default()
+            };
+            let result = search::search_regex_with_snippets(&vault, regex.into(), cancelled)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(result.structured_content.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+        }
+        assert_eq!(opens, [1; 6]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_reads_and_searches_fail_without_partial_output() {
+        use rmcp::model::{CallToolRequestParams, CallToolResponse, RequestId};
+        use rmcp::service::{RequestContext, serve_directly};
+
+        let tmp = tempfile::tempdir().unwrap();
+        create_test_vault(tmp.path());
+        let vault = Vault::open(&test_config(tmp.path())).await.unwrap();
+        let server = ObsidianMcp::new(vault, 0.25, test_runtime(), HashSet::new());
+        let (transport, _client) = tokio::io::duplex(128);
+        let mut running = serve_directly(server, transport, None);
+        for (tool, param, value) in [
+            ("note_read_many", "dir", ""),
+            ("search_text", "query", "note"),
+            ("search_regex", "pattern", "note"),
+        ] {
+            let request = CallToolRequestParams::new(tool)
+                .with_arguments(JsonObject::from_iter([(param.into(), Value::from(value))]));
+            let context = RequestContext::new(RequestId::Number(1), running.peer().clone());
+            context.ct.cancel();
+
+            let response = running.service().call_tool(request, context).await.unwrap();
+            let CallToolResponse::Complete(result) = response else {
+                panic!("expected a terminal tool result");
+            };
+            assert_eq!(result.is_error, Some(true), "{tool}");
+            assert!(result.structured_content.is_none(), "{tool}");
+        }
+        running.close().await.unwrap();
     }
 
     #[tokio::test]

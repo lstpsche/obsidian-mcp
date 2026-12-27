@@ -312,6 +312,14 @@ pub struct SearchResult {
     pub results: Vec<SemanticHit>,
 }
 
+impl From<crate::models::SemanticPage<SemanticHit>> for SearchResult {
+    fn from(page: crate::models::SemanticPage<SemanticHit>) -> Self {
+        Self {
+            results: page.results,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct SemanticHit {
     pub path: String,

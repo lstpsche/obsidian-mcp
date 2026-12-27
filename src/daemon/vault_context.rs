@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use notify_debouncer_mini::Debouncer;
 
 use crate::error::{VaultError, VaultResult};
+#[cfg(has_embeddings)]
+use crate::models::SemanticCoverage;
+use crate::models::{SemanticNoteResult, SemanticPage};
 use crate::vault::exclude::ExcludeSet;
 use crate::vault::index::VaultIndex;
 use crate::vault::tantivy_index::TantivyIndex;
@@ -178,14 +181,15 @@ impl VaultContext {
     ) -> VaultResult<(
         crate::vault::embedding_runtime::EmbeddingQuerySnapshot,
         crate::vault::semantic_results::CapturedEntries,
+        SemanticCoverage,
     )> {
         let allowed = allowed_paths.map(|paths| {
             paths
                 .iter()
-                .map(std::ffi::OsString::from)
+                .map(std::ffi::OsStr::new)
                 .collect::<std::collections::HashSet<_>>()
         });
-        let current_paths = self
+        let current_paths: Vec<_> = self
             .index
             .read()
             .map_err(|error| VaultError::Other(format!("daemon index lock poisoned: {error}")))?
@@ -194,13 +198,18 @@ impl VaultContext {
             .filter(|path| {
                 allowed
                     .as_ref()
-                    .is_none_or(|allowed| allowed.contains(*path))
+                    .is_none_or(|allowed| allowed.contains(path.as_os_str()))
             })
             .cloned()
             .collect();
+        let total_notes = current_paths.len();
         let snapshot = self.embedding_runtime.query_snapshot()?;
-        let entries = snapshot.capture_entries(&current_paths);
-        Ok((snapshot, entries))
+        let entries = snapshot.capture_entries(current_paths);
+        let coverage = SemanticCoverage {
+            total_notes,
+            vector_notes: entries.len(),
+        };
+        Ok((snapshot, entries, coverage))
     }
 
     #[cfg(has_embeddings)]
@@ -210,28 +219,20 @@ impl VaultContext {
         top_k: usize,
         allowed_paths: Option<&[String]>,
         include_content: bool,
-    ) -> VaultResult<Vec<crate::models::SemanticNoteResult>> {
+    ) -> VaultResult<SemanticPage<SemanticNoteResult>> {
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
-        let (snapshot, entries) = self.captured_semantic_entries(allowed_paths)?;
+        let (snapshot, entries, coverage) = self.captured_semantic_entries(allowed_paths)?;
         if entries.is_empty() {
             snapshot.validate_query(query)?;
-            return Ok(Vec::new());
+            return Ok(coverage.with_results(Vec::new()));
         }
         let query_vector = snapshot.embed_query(query)?;
         let hits = crate::vault::semantic_results::rank_semantic(entries, &query_vector, top_k)?;
-        Ok(hits
-            .into_iter()
-            .map(|hit| {
-                crate::vault::semantic_results::render_rooted(
-                    &self.root,
-                    hit,
-                    query,
-                    include_content,
-                )
-            })
-            .collect())
+        Ok(coverage.with_results(hits).map(|hit| {
+            crate::vault::semantic_results::render_rooted(&self.root, hit, query, include_content)
+        }))
     }
 
     #[cfg(has_embeddings)]
@@ -243,21 +244,20 @@ impl VaultContext {
         alpha: f32,
         allowed_paths: Option<&[String]>,
         include_content: bool,
-    ) -> VaultResult<Vec<crate::models::SemanticNoteResult>> {
+    ) -> VaultResult<SemanticPage<SemanticNoteResult>> {
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
-        let (snapshot, entries) = self.captured_semantic_entries(allowed_paths)?;
+        let (snapshot, entries, coverage) = self.captured_semantic_entries(allowed_paths)?;
         snapshot.validate_query(query)?;
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok(coverage.with_results(Vec::new()));
         }
-        let allowed = crate::vault::semantic_results::paths(&entries);
-        let lexical = self
-            .tantivy
-            .search_for_paths(query, prefetch.max(top_k), Some(&allowed))?;
+        let lexical =
+            self.tantivy
+                .search_for_paths(query, prefetch.max(top_k), Some(entries.keys()))?;
         if lexical.is_empty() {
-            return Ok(Vec::new());
+            return Ok(coverage.with_results(Vec::new()));
         }
         let query_vector = snapshot.embed_query(query)?;
         let hits = crate::vault::semantic_results::rank_hybrid(
@@ -267,17 +267,9 @@ impl VaultContext {
             alpha.clamp(0.0, 1.0),
             top_k,
         )?;
-        Ok(hits
-            .into_iter()
-            .map(|hit| {
-                crate::vault::semantic_results::render_rooted(
-                    &self.root,
-                    hit,
-                    query,
-                    include_content,
-                )
-            })
-            .collect())
+        Ok(coverage.with_results(hits).map(|hit| {
+            crate::vault::semantic_results::render_rooted(&self.root, hit, query, include_content)
+        }))
     }
 
     #[cfg(not(has_embeddings))]
@@ -287,7 +279,7 @@ impl VaultContext {
         _top_k: usize,
         _allowed_paths: Option<&[String]>,
         _include_content: bool,
-    ) -> VaultResult<Vec<crate::models::SemanticNoteResult>> {
+    ) -> VaultResult<SemanticPage<SemanticNoteResult>> {
         Err(VaultError::Embedding(
             "daemon binary compiled without embeddings feature".into(),
         ))
@@ -302,7 +294,7 @@ impl VaultContext {
         _alpha: f32,
         _allowed_paths: Option<&[String]>,
         _include_content: bool,
-    ) -> VaultResult<Vec<crate::models::SemanticNoteResult>> {
+    ) -> VaultResult<SemanticPage<SemanticNoteResult>> {
         Err(VaultError::Embedding(
             "daemon binary compiled without embeddings feature".into(),
         ))

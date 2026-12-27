@@ -1,15 +1,17 @@
 [package]
 name = "obsidian-mcp"
-version = "5.2.0"
+version = "5.2.1"
 edition = "2024"
-description = "MCP server for Obsidian vaults — direct filesystem access for AI agents"
+description = "MCP server for AI agents to search and edit local or remote Markdown folders"
 license = "MIT"
 repository = "https://github.com/lstpsche/obsidian-mcp"
-keywords = ["mcp", "obsidian", "vault", "ai"]
+keywords = ["mcp", "markdown", "obsidian", "vault", "ai"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-rmcp = { version = "3.9.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.17", default-features = false, features = [
+    "base64", "macros", "server", "skill-digest", "transport-io", "transport-streamable-http-server",
+] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,8 +19,8 @@ serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 schemars = "1.0"
 pulldown-cmark = "0.13"
-notify = "8"
-notify-debouncer-mini = "0.7"
+notify = "9"
+notify-debouncer-mini = "0.8"
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
 globset = "0.4"
@@ -26,7 +28,7 @@ regex = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 unicode-normalization = "0.1.25"
 # Persisted deny guards require the same engines and compiled Unicode tables.
 icu_casemap = "=2.3.0"
@@ -35,8 +37,12 @@ icu_normalizer = "=2.3.0"
 icu_normalizer_data = "=2.3.0"
 icu_properties = "=2.3.0"
 icu_properties_data = "=2.3.0"
-tantivy = "0.26"
-fastembed = { version = "6.0.3", optional = true }
+# All Tantivy indexes use RAM directories, en_stem and LZ4 for stored metadata.
+tantivy = { version = "0.27", default-features = false, features = ["lz4-compression", "stemmer"] }
+fastembed = { version = "6.0.3", optional = true, default-features = false, features = [
+    "ort-download-binaries-native-tls",
+    "hf-hub-native-tls",
+] }
 tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["fancy-regex"] }
 tiktoken-rs = { version = "=0.12.1", optional = true, default-features = false }
 fs2 = "0.4"
@@ -84,7 +90,6 @@ embeddings-api = ["dep:tempfile", "dep:tokenizers", "dep:tiktoken-rs", "reqwest/
 
 [dev-dependencies]
 walkdir = "2"
-bincode = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.33", default-features = false }
 tempfile = "3"
 

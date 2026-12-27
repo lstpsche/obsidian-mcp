@@ -38,7 +38,10 @@ pub enum VaultError {
     #[error("Authorization failed: {0}")]
     Authorization(String),
 
-    #[error("Storage {operation} failed for {path}: {message} (outcome: {outcome:?})")]
+    #[error(
+        "Storage {operation} failed{at}{path}: {message} (outcome: {outcome:?})",
+        at = if .path.is_empty() { "" } else { " for " }
+    )]
     Storage {
         operation: String,
         path: String,
@@ -120,10 +123,7 @@ pub enum VaultError {
     },
 
     #[error("Invalid date format '{format}' for a date without a time: {source}")]
-    InvalidDateFormat {
-        format: String,
-        source: std::fmt::Error,
-    },
+    InvalidDateFormat { format: String, source: jiff::Error },
 
     #[error("Watcher error: {0}")]
     Watcher(String),
@@ -245,6 +245,25 @@ impl VaultError {
         }
     }
 
+    pub(crate) const SNIPPET_COUNT: &str = "search snippets";
+    pub(crate) const SNIPPET_BYTES: &str = "search context bytes";
+
+    pub(crate) fn is_search_result_limit(&self) -> bool {
+        matches!(self, Self::SemanticResourceLimit { resource, .. }
+            if matches!(resource.as_str(), Self::SNIPPET_COUNT | Self::SNIPPET_BYTES))
+    }
+
+    /// Only classify invalid arguments at a search boundary. Tantivy's
+    /// underlying parser diagnostics may include the full query.
+    pub(crate) fn lexical_input_hint(&self) -> Option<&'static str> {
+        if matches!(self, Self::InvalidRegex { .. }) {
+            return Some("Cannot match the search literals. Shorten the query.");
+        }
+        matches!(self, Self::Tantivy(tantivy::TantivyError::InvalidArgument(_))).then_some(
+            "Invalid indexed search expression. Try plain words, quote a phrase, or use search_regex for literal symbols.",
+        )
+    }
+
     pub(crate) fn is_not_found(&self) -> bool {
         matches!(self, Self::NoteNotFound(_) | Self::DirectoryNotFound(_))
             || matches!(self, Self::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
@@ -253,6 +272,12 @@ impl VaultError {
 
 impl From<VaultError> for rmcp::ErrorData {
     fn from(err: VaultError) -> Self {
+        if err.is_search_result_limit() {
+            return Self::invalid_params(
+                "Search result exceeds the snippet count or size limit. Narrow the search, set max_matches_per_file to 1, or reduce context_length or max_results.",
+                Some(serde_json::json!({"code": "search_result_limit"})),
+            );
+        }
         if let VaultError::Authorization(_) = &err {
             return Self::new(
                 ErrorCode::INTERNAL_ERROR,
@@ -373,6 +398,11 @@ mod tests {
         assert_eq!(data["outcome"], "unknown");
         assert_eq!(data["operation"], "replace");
         assert_eq!(data["kind"], "unavailable");
+        assert!(
+            error
+                .message
+                .starts_with("Storage replace failed for note.md:")
+        );
         assert!(error.message.contains("before acknowledgment"));
     }
 }

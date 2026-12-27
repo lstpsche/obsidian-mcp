@@ -98,12 +98,8 @@ pub struct NoteReadManyOutput {
     pub content_bytes: usize,
 }
 
-struct ReadCandidate {
-    path: PathBuf,
-    display_path: String,
-}
-
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteCreateParams {
     /// Path for the new note, relative to vault root. Parent dirs are created automatically.
     pub path: String,
@@ -120,6 +116,7 @@ pub struct NoteCreateParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteWriteParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -128,6 +125,7 @@ pub struct NoteWriteParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteInsertParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -139,6 +137,7 @@ pub struct NoteInsertParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NotePatchParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -146,7 +145,7 @@ pub struct NotePatchParams {
     pub operation: PatchOperation,
     /// Target type: `heading`, `block`, or `frontmatter`.
     pub target_type: PatchTargetType,
-    /// Target identifier — heading text, block ID, or frontmatter field name. For headings, bare text such as `"Log"` is canonical; ATX marker-prefixed targets such as `"## Log"` are also accepted.
+    /// Unique heading, block ID, or frontmatter field name. Use `"Log"`, `"## Log"` or a path such as `"February::Log"` to distinguish repeated headings.
     pub target: String,
     /// Content to insert or replace with.
     pub content: String,
@@ -165,14 +164,16 @@ impl Default for NotePatchParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteDeleteParams {
-    /// Path to the note, relative to vault root.
+    /// Path to a file, symlink or empty folder, relative to the vault root.
     pub path: String,
-    /// Must be `true` to confirm deletion — a safety check to prevent accidental data loss.
+    /// Set to `true` only after confirming the path and permanent deletion.
     pub confirm: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteMoveParams {
     /// Current path of the note, relative to vault root.
     pub from: String,
@@ -237,6 +238,37 @@ pub async fn note_read_many(
     vault: &Vault,
     params: NoteReadManyParams,
 ) -> Result<Json<NoteReadManyOutput>, ErrorData> {
+    read_many_checked(vault, params, || Ok(())).await.map(Json)
+}
+
+/// Return None on cancellation, never a partial success. Stop between operations
+/// so an admitted read can finish, including closing its SFTP handle.
+pub(super) async fn read_many(
+    vault: &Vault,
+    params: NoteReadManyParams,
+    is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Option<NoteReadManyOutput>, ErrorData> {
+    let cancelled = is_cancelled.clone();
+    let result = read_many_checked(vault, params, move || {
+        if cancelled() {
+            Err(VaultError::Other("batch read cancelled".into()))
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    // Cancellation during the last read must also suppress a success or error.
+    if is_cancelled() {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
+async fn read_many_checked(
+    vault: &Vault,
+    params: NoteReadManyParams,
+    check: impl Fn() -> Result<(), VaultError> + Clone + Send + 'static,
+) -> Result<NoteReadManyOutput, ErrorData> {
     let max_files = validated_limit(
         params.max_files,
         DEFAULT_MAX_FILES,
@@ -257,7 +289,7 @@ pub async fn note_read_many(
     }
 
     let explicit_paths = params.paths.is_some();
-    let candidates: Vec<ReadCandidate> = match (params.paths, params.dir) {
+    let candidates: Vec<PathBuf> = match (params.paths, params.dir) {
         (Some(_), Some(_)) | (None, None) => {
             return Err(invalid_params(
                 "Exactly one of `paths` or `dir` must be provided",
@@ -273,34 +305,24 @@ pub async fn note_read_many(
                 )));
             }
 
-            paths
-                .into_iter()
-                .map(|path| ReadCandidate {
-                    path: PathBuf::from(&path),
-                    display_path: path,
-                })
-                .collect()
+            paths.into_iter().map(PathBuf::from).collect()
         }
         (None, Some(dir)) => {
-            let mut candidates = Vec::new();
-            for path in vault
+            check()?;
+            let mut paths = vault
                 .list_regular_files(
                     Path::new(&dir),
                     params.recursive.unwrap_or(false),
                     params.glob.as_deref(),
+                    check.clone(),
                 )
-                .await?
-            {
-                if !crate::vault::path::logical_extension(&path)
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-                {
-                    continue;
-                }
-                if let Some(display_path) = path.to_str().map(str::to_owned) {
-                    candidates.push(ReadCandidate { path, display_path });
-                }
-            }
-            candidates
+                .await?;
+            paths.retain(|path| {
+                path.to_str().is_some()
+                    && crate::vault::path::logical_extension(path)
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            });
+            paths
         }
     };
 
@@ -309,101 +331,50 @@ pub async fn note_read_many(
     let mut skipped = Vec::new();
     let mut skipped_count = 0;
     let mut content_bytes = 0;
+    check()?;
     let storage = vault.storage().await?;
+    check()?;
     let mut batch = storage.read_batch().await?;
     if explicit_paths {
         for candidate in &candidates {
+            check()?;
             if vault.is_scoped() {
-                vault.validate_path(&candidate.path).await?;
+                vault.validate_path(candidate).await?;
             } else {
-                batch.validate(&candidate.path).await?;
+                batch.validate(candidate).await?;
             }
         }
     }
 
     for candidate in candidates.iter().take(inspected_count) {
-        let prepared = if vault.is_scoped() {
-            vault
-                .canonical_existing_relative_path(&candidate.path)
-                .await
-                .map(|path| (path, None))
-        } else {
-            batch
-                .prepare(&candidate.path)
-                .await
-                .map(|target| (target.relative.clone(), Some(target)))
-        };
-        let (actual_path, target) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                record_file_error(
-                    error,
-                    &candidate.display_path,
-                    &mut skipped,
-                    &mut skipped_count,
-                )?;
-                continue;
-            }
-        };
-        let display_path = actual_path
-            .to_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| candidate.display_path.clone());
+        check()?;
         let remaining_bytes = max_bytes - content_bytes;
-
-        let stat = match &target {
-            Some(target) => batch.stat(target).await,
-            None => vault.file_stat(&actual_path).await,
+        let item = if vault.is_scoped() {
+            vault
+                .read_scoped_batch_note(candidate, explicit_paths, remaining_bytes)
+                .await
+        } else {
+            batch.read(candidate, remaining_bytes).await
         };
-        let stat = match stat {
-            Ok(stat) => stat,
-            Err(error) => {
-                record_file_error(error, &display_path, &mut skipped, &mut skipped_count)?;
-                continue;
-            }
-        };
-        if stat.size > remaining_bytes as u64 {
-            record_skipped(
-                &mut skipped,
-                &mut skipped_count,
-                display_path,
-                NoteReadManySkipReason::ByteLimit,
-            );
-            continue;
-        }
-
-        let content = match &target {
-            Some(target) => batch.read(target, remaining_bytes).await,
-            None => vault.read_note_bounded(&actual_path, remaining_bytes).await,
+        let (display_path, content) = match item {
+            Ok(item) => (
+                item.path
+                    .into_os_string()
+                    .into_string()
+                    .unwrap_or_else(|_| candidate.to_string_lossy().into_owned()),
+                item.content,
+            ),
+            Err(error) => (candidate.to_string_lossy().into_owned(), Err(error)),
         };
         let content = match content {
             Ok(content) => content,
-            Err(VaultError::SemanticResourceLimit { .. }) => {
-                record_skipped(
-                    &mut skipped,
-                    &mut skipped_count,
-                    display_path,
-                    NoteReadManySkipReason::ByteLimit,
-                );
-                continue;
-            }
             Err(error) => {
-                record_file_error(error, &display_path, &mut skipped, &mut skipped_count)?;
+                record_file_error(error, display_path, &mut skipped, &mut skipped_count)?;
                 continue;
             }
         };
-        let note_bytes = content.len();
-        if note_bytes > remaining_bytes {
-            record_skipped(
-                &mut skipped,
-                &mut skipped_count,
-                display_path,
-                NoteReadManySkipReason::ByteLimit,
-            );
-            continue;
-        }
-
-        content_bytes += note_bytes;
+        debug_assert!(content.len() <= remaining_bytes);
+        content_bytes += content.len();
         notes.push(NoteReadManyItem {
             path: display_path,
             content,
@@ -419,17 +390,17 @@ pub async fn note_read_many(
             .skip(inspected_count)
             .take(detail_slots)
             .map(|candidate| NoteReadManySkipped {
-                path: candidate.display_path.clone(),
+                path: candidate.to_string_lossy().into_owned(),
                 reason: NoteReadManySkipReason::FileLimit,
             }),
     );
 
-    Ok(Json(NoteReadManyOutput {
+    Ok(NoteReadManyOutput {
         notes,
         skipped,
         skipped_count,
         content_bytes,
-    }))
+    })
 }
 
 fn validated_limit(
@@ -457,11 +428,12 @@ fn invalid_params(message: impl Into<String>) -> ErrorData {
 
 fn record_file_error(
     error: VaultError,
-    path: &str,
+    path: String,
     skipped: &mut Vec<NoteReadManySkipped>,
     skipped_count: &mut usize,
 ) -> Result<(), ErrorData> {
     let reason = match error {
+        VaultError::SemanticResourceLimit { .. } => NoteReadManySkipReason::ByteLimit,
         VaultError::NoteNotFound(_) | VaultError::AccessDenied { .. } => {
             NoteReadManySkipReason::NotFound
         }
@@ -483,20 +455,11 @@ fn record_file_error(
         }
         other => return Err(other.into()),
     };
-    record_skipped(skipped, skipped_count, path.to_owned(), reason);
-    Ok(())
-}
-
-fn record_skipped(
-    skipped: &mut Vec<NoteReadManySkipped>,
-    skipped_count: &mut usize,
-    path: String,
-    reason: NoteReadManySkipReason,
-) {
     *skipped_count += 1;
     if skipped.len() < MAX_SKIPPED_DETAILS {
         skipped.push(NoteReadManySkipped { path, reason });
     }
+    Ok(())
 }
 
 pub async fn note_create(vault: &Vault, params: NoteCreateParams) -> Result<String, ErrorData> {
@@ -513,7 +476,8 @@ pub async fn note_create(vault: &Vault, params: NoteCreateParams) -> Result<Stri
 pub async fn note_write(vault: &Vault, params: NoteWriteParams) -> Result<String, ErrorData> {
     vault
         .write_note(Path::new(&params.path), &params.content)
-        .await?;
+        .await
+        .map_err(super::edit_error)?;
     Ok(format!("Written to: {}", params.path))
 }
 
@@ -523,12 +487,14 @@ pub async fn note_insert(vault: &Vault, params: NoteInsertParams) -> Result<Stri
     if position.eq_ignore_ascii_case("end") {
         vault
             .append_note(Path::new(&params.path), &params.content)
-            .await?;
+            .await
+            .map_err(super::edit_error)?;
         Ok(format!("Inserted into: {}", params.path))
     } else if position.eq_ignore_ascii_case("beginning") {
         vault
             .prepend_note(Path::new(&params.path), &params.content)
-            .await?;
+            .await
+            .map_err(super::edit_error)?;
         Ok(format!("Inserted into: {}", params.path))
     } else {
         Err(ErrorData::new(
@@ -546,7 +512,10 @@ pub async fn note_patch(vault: &Vault, params: NotePatchParams) -> Result<String
         target: params.target,
         content: params.content,
     };
-    vault.patch_note(Path::new(&params.path), &request).await?;
+    vault
+        .patch_note(Path::new(&params.path), &request)
+        .await
+        .map_err(super::edit_error)?;
     Ok(format!("Patched: {}", params.path))
 }
 
@@ -694,6 +663,49 @@ mod tests {
     }
 
     // ── note_read_many ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cancelled_read_many_stops_before_the_next_path_or_file() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, NAME_LOOKUP_SCANS};
+
+        let dir = tempfile::tempdir().unwrap();
+        create_test_vault(dir.path());
+        std::fs::write(dir.path().join("first.md"), "one").unwrap();
+        std::fs::write(dir.path().join("second.md"), "two").unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+
+        let explicit = || NoteReadManyParams {
+            paths: Some(vec!["first.md".into(), "second.md".into()]),
+            ..Default::default()
+        };
+        NAME_LOOKUP_SCANS.set(0);
+        EXACT_FILE_OPENS.set(0);
+        let result = read_many(&vault, explicit(), || NAME_LOOKUP_SCANS.get() > 0)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(NAME_LOOKUP_SCANS.get(), 1);
+        assert_eq!(EXACT_FILE_OPENS.get(), 0);
+
+        for params in [
+            explicit(),
+            NoteReadManyParams {
+                max_files: Some(1),
+                ..explicit()
+            },
+            NoteReadManyParams {
+                dir: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            EXACT_FILE_OPENS.set(0);
+            let result = read_many(&vault, params, || EXACT_FILE_OPENS.get() > 0)
+                .await
+                .unwrap();
+            assert!(result.is_none(), "must not return a partial batch");
+            assert_eq!(EXACT_FILE_OPENS.get(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn read_many_validates_selectors_limits_and_paths() {

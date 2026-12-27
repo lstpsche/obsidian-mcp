@@ -7,6 +7,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+// A concurrent child can keep a dropped listener alive until exec even with
+// close-on-exec set. On macOS the flag is also set after socket creation.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+static FIXTURE_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn bind_available_tcp(endpoint: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
     #[cfg(windows)]
     let occupied = endpoint.port() != 0 && platform::has_overlapping_listener(endpoint)?;
@@ -112,6 +117,8 @@ fn platform_listener_pids(endpoint: SocketAddr) -> io::Result<Vec<u32>> {
     let lsof = "/usr/sbin/lsof";
     #[cfg(not(target_os = "macos"))]
     let lsof = "lsof";
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    let _launch = FIXTURE_LAUNCH.blocking_lock();
     let output = std::process::Command::new(lsof)
         .args(["-nP", &selector, "-sTCP:LISTEN", "-Fpn"])
         .output()?;
@@ -343,7 +350,10 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
+    use rustix::process::Pid;
     use std::ffi::{CStr, OsStr, c_void};
+    use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -398,6 +408,7 @@ mod platform {
         token: AuditToken,
         pid_path: PidPath,
         send_signal: SendSignal,
+        exit: OwnedFd,
     }
 
     impl Process {
@@ -436,10 +447,25 @@ mod platform {
                     c"proc_signal_with_audittoken",
                 )?)
             };
+            // Darwin can stop resolving the audit token before closing the listener.
+            // Subscribe before verifying the token and sending either signal.
+            let exit = kqueue()?;
+            let event = Event::new(
+                EventFilter::Proc {
+                    pid: Pid::from_raw(pid)
+                        .ok_or_else(|| io::Error::other("invalid listener process ID"))?,
+                    flags: ProcessEvents::EXIT,
+                },
+                EventFlags::ADD,
+                std::ptr::null_mut(),
+            );
+            // SAFETY: this process filter references no file descriptors or user data.
+            unsafe { kevent(&exit, &[event], &mut [] as &mut [Event], None)? };
             Ok(Self {
                 token,
                 pid_path,
                 send_signal,
+                exit,
             })
         }
 
@@ -472,14 +498,13 @@ mod platform {
 
         pub(super) fn wait(&self, timeout: Duration) -> io::Result<bool> {
             let deadline = Instant::now() + timeout;
-            loop {
-                match self.executable() {
-                    Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(true),
-                    Err(err) => return Err(err),
-                    Ok(_) if Instant::now() >= deadline => return Ok(false),
-                    Ok(_) => std::thread::sleep(Duration::from_millis(50)),
-                }
-            }
+            let mut events = [std::mem::MaybeUninit::<Event>::uninit()];
+            Ok(rustix::io::retry_on_intr(|| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                // SAFETY: the queue contains only the exit filter installed in open.
+                let (ready, _) = unsafe { kevent(&self.exit, &[], &mut events, Some(remaining)) }?;
+                Ok(!ready.is_empty())
+            })?)
         }
     }
 }
@@ -643,6 +668,10 @@ mod platform {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../tests/common/accept.rs"]
+mod accept;
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
@@ -707,11 +736,7 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             #[cfg(unix)]
             {
-                let (mut probe, _) = listener.accept().unwrap();
-                probe.set_nonblocking(false).unwrap();
-                probe
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let mut probe = super::accept::pending_connection(&listener);
                 assert_eq!(std::io::Read::read(&mut probe, &mut [0]).unwrap(), 0);
             }
             #[cfg(windows)]
@@ -727,6 +752,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for endpoint in ["127.0.0.1:0", "[::1]:0"] {
+            #[cfg(unix)]
+            let _launch = FIXTURE_LAUNCH.lock().await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 let listener = bind_available_tcp(endpoint.parse().unwrap())
                     .unwrap()
@@ -815,7 +842,7 @@ mod tests {
             if let Some(directory) = handoff {
                 command.env("OBSIDIAN_TEST_LISTENER_HANDOFF", directory);
             }
-            let mut child = command
+            command
                 .args([
                     "--exact",
                     "http_process::tests::process_listener_fixture",
@@ -823,9 +850,12 @@ mod tests {
                 ])
                 .env("OBSIDIAN_TEST_PROCESS_LISTENER", bind)
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            let mut child = {
+                #[cfg(unix)]
+                let _launch = FIXTURE_LAUNCH.blocking_lock();
+                command.spawn().unwrap()
+            };
             let stderr = BufReader::new(child.stderr.take().unwrap());
             let (send, receive) = std::sync::mpsc::channel();
             std::thread::spawn(move || {

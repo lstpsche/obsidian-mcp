@@ -1,7 +1,9 @@
 //! Source-bound semantic ranking and result construction shared by both transports.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
+use std::ops::Range;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -9,6 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use icu_casemap::CaseMapper;
+use icu_properties::{
+    CodePointMapData,
+    props::{GeneralCategory, GeneralCategoryGroup},
+};
 
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
@@ -17,7 +24,7 @@ use crate::models::{
 };
 
 use super::embeddings::{CosineQuery, NoteEmbeddingEntry};
-use super::search_utils::{compile_query_word_regex, normalize_bm25_scores};
+use super::search_utils::{compile_literal_regex, normalize_bm25_scores};
 use super::source;
 
 pub(crate) type CapturedEntries = HashMap<OsString, Arc<NoteEmbeddingEntry>>;
@@ -26,13 +33,29 @@ pub(crate) type CapturedEntries = HashMap<OsString, Arc<NoteEmbeddingEntry>>;
 #[derive(Clone)]
 pub(crate) struct RankedNote {
     pub path: PathBuf,
-    pub score: f32,
-    pub evidence: SemanticEvidence,
-    pub entry: Arc<NoteEmbeddingEntry>,
+    pub(super) score: f32,
+    cosine_similarity: f32,
+    entry: Arc<NoteEmbeddingEntry>,
+    chunk_index: usize,
 }
 
-pub(crate) fn paths(entries: &CapturedEntries) -> HashSet<OsString> {
-    entries.keys().cloned().collect()
+impl RankedNote {
+    pub(crate) fn source_revision(&self) -> &str {
+        &self.entry.source_revision
+    }
+
+    pub(super) fn evidence(&self) -> SemanticEvidence {
+        // The index and its immutable entry come from the same observation.
+        // Copy heading text only when rendering a selected result.
+        let chunk = &self.entry.chunks[self.chunk_index];
+        SemanticEvidence {
+            scope: chunk.scope,
+            cosine_similarity: self.cosine_similarity,
+            range: chunk.range,
+            heading_path: chunk.heading_path.clone(),
+            section_range: chunk.section_range,
+        }
+    }
 }
 
 fn best_note(
@@ -41,7 +64,7 @@ fn best_note(
     query: &CosineQuery<'_>,
 ) -> VaultResult<RankedNote> {
     let mut winner = None;
-    for chunk in &entry.chunks {
+    for (index, chunk) in entry.chunks.iter().enumerate() {
         let score = query.similarity(&chunk.vector);
         if !score.is_finite() {
             return Err(VaultError::Embedding(format!(
@@ -49,34 +72,21 @@ fn best_note(
                 path.display()
             )));
         }
-        if winner.as_ref().is_none_or(|(previous, previous_start)| {
+        if winner.as_ref().is_none_or(|(previous, previous_start, _)| {
             score > *previous || (score == *previous && chunk.range.start_byte < *previous_start)
         }) {
-            winner = Some((score, chunk.range.start_byte));
+            winner = Some((score, chunk.range.start_byte, index));
         }
     }
-    let (score, start) = winner.ok_or_else(|| {
+    let (score, _, chunk_index) = winner.ok_or_else(|| {
         VaultError::Embedding(format!("no complete semantic input for {}", path.display()))
     })?;
-    let chunk = entry
-        .chunks
-        .iter()
-        .find(|chunk| chunk.range.start_byte == start)
-        .ok_or_else(|| {
-            VaultError::Embedding("semantic winner is absent from its observation".into())
-        })?;
-    let evidence = SemanticEvidence {
-        scope: chunk.scope,
-        cosine_similarity: score,
-        range: chunk.range,
-        heading_path: chunk.heading_path.clone(),
-        section_range: chunk.section_range,
-    };
     Ok(RankedNote {
         path,
         score,
-        evidence,
+        cosine_similarity: score,
         entry,
+        chunk_index,
     })
 }
 
@@ -90,6 +100,7 @@ fn finish_ranking(mut hits: Vec<RankedNote>, top_k: usize) -> Vec<RankedNote> {
     if hits.len() > top_k {
         hits.select_nth_unstable_by(top_k, compare);
         hits.truncate(top_k);
+        hits.shrink_to_fit();
     }
     hits.sort_unstable_by(compare);
     hits
@@ -101,10 +112,10 @@ pub(crate) fn rank_semantic(
     top_k: usize,
 ) -> VaultResult<Vec<RankedNote>> {
     let query = CosineQuery::new(query);
-    let hits = entries
-        .into_iter()
-        .map(|(path, entry)| best_note(PathBuf::from(path), entry, &query))
-        .collect::<VaultResult<Vec<_>>>()?;
+    let mut hits = Vec::with_capacity(entries.len());
+    for (path, entry) in entries {
+        hits.push(best_note(PathBuf::from(path), entry, &query)?);
+    }
     Ok(finish_ranking(hits, top_k))
 }
 
@@ -115,6 +126,9 @@ pub(crate) fn rank_hybrid(
     alpha: f32,
     top_k: usize,
 ) -> VaultResult<Vec<RankedNote>> {
+    if !alpha.is_finite() {
+        return Err(VaultError::Embedding("hybrid weight must be finite".into()));
+    }
     let query = CosineQuery::new(query);
     let mut hits = Vec::with_capacity(lexical.len());
     for (path, lexical_score) in normalize_bm25_scores(lexical) {
@@ -125,7 +139,7 @@ pub(crate) fn rank_hybrid(
             ))
         })?;
         let mut hit = best_note(path, Arc::clone(entry), &query)?;
-        hit.score = alpha * lexical_score + (1.0 - alpha) * hit.evidence.cosine_similarity;
+        hit.score = alpha * lexical_score + (1.0 - alpha) * hit.cosine_similarity;
         hits.push(hit);
     }
     Ok(finish_ranking(hits, top_k))
@@ -167,9 +181,8 @@ async fn render_source(
     .map_err(|error| VaultError::Other(format!("semantic source rendering task failed: {error}")))
 }
 
-/// Render authenticated context through the same source boundary as explicit
-/// note reads. Raw storage batches must not bypass physical-path or hard-link
-/// admission, and authorization errors must not become readable hit metadata.
+/// Render scoped context through its source boundary. Private readers also
+/// require the exact scored key and revision, including for preview-only hits.
 pub(crate) async fn render_many_authorized(
     vault: &super::Vault,
     hits: Vec<RankedNote>,
@@ -179,7 +192,13 @@ pub(crate) async fn render_many_authorized(
     use futures_util::TryStreamExt;
 
     futures_util::stream::iter(hits.into_iter().map(|hit| async move {
-        let snapshot = vault.read_source_snapshot(&hit.path).await;
+        let snapshot = if vault.read_scope.is_some() {
+            Ok(vault
+                .read_private_ranked(&hit.path, &hit.entry.source_revision)
+                .await?)
+        } else {
+            vault.read_source_snapshot(&hit.path).await
+        };
         match snapshot {
             Err(error @ (VaultError::AccessDenied { .. } | VaultError::Authorization(_))) => {
                 Err(error)
@@ -431,7 +450,8 @@ pub(crate) fn render_snapshot(
     include_content: bool,
 ) -> SemanticNoteResult {
     let mut result = SemanticNoteResult {
-        path: hit.path.clone(),
+        evidence: hit.evidence(),
+        path: hit.path,
         title: hit.entry.title.clone(),
         score: hit.score,
         tags: hit.entry.tags.clone(),
@@ -440,7 +460,6 @@ pub(crate) fn render_snapshot(
         source_revision: hit.entry.source_revision.clone(),
         source_bytes: hit.entry.source_bytes,
         source_status: SourceStatus::Current,
-        evidence: hit.evidence,
         preview: None,
         context_error: None,
     };
@@ -460,6 +479,11 @@ pub(crate) fn render_snapshot(
                 if result.source_bytes != raw.len() {
                     return Err(VaultError::InvalidSourceRange(
                         "indexed source length does not match the observed revision".into(),
+                    ));
+                }
+                if hit.entry.body_range != snapshot.body_range() {
+                    return Err(VaultError::InvalidSourceRange(
+                        "indexed body range does not match the observed Markdown body".into(),
                     ));
                 }
                 if let Some(section) = result.evidence.section_range {
@@ -517,24 +541,138 @@ pub(crate) fn render(
     )
 }
 
+const PREVIEW_CHARS: usize = 300;
+
+/// Choose a compact group of distinct terms. Byte offsets are relative to the
+/// scored passage, while window widths and term lengths count characters.
+fn preview_focus(text: &str, query: &str) -> Option<Range<usize>> {
+    // Strip surrounding punctuation, preserving marks, symbols and common
+    // identifier, option and tag prefixes.
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let punctuation = |c| {
+        c == '`'
+            || (!matches!(c, '-' | '_' | '#')
+                && GeneralCategoryGroup::Punctuation.contains(categories.get(c)))
+    };
+    let mut terms: Vec<_> = query
+        .split_whitespace()
+        .map(|term| term.trim_matches(punctuation))
+        .filter(|term| !term.is_empty() && term.chars().nth(PREVIEW_CHARS).is_none())
+        .collect();
+    // In a literal alternation, prefer an identifier to one of its prefixes.
+    terms.sort_unstable_by_key(|term| (Reverse(term.len()), *term));
+    terms.dedup();
+    // Literal focus is optional for semantic hits. Without it, show the
+    // start of the scored passage, including when the terms exceed regex limits.
+    let regex = compile_literal_regex(terms.iter().copied()).ok()??;
+    if terms.len() == 1 {
+        return regex.find(text).map(|hit| hit.range());
+    }
+
+    // Only the latest occurrence of a term is needed for the tightest span
+    // ending at the current hit. Repetition adds no weight.
+    let mut latest = HashMap::new();
+    let mut window = VecDeque::new();
+    let mut coverage = 0;
+    let mut best = (0, Reverse(usize::MAX));
+    let mut focus = None;
+    let case = CaseMapper::new();
+    let (mut end_byte, mut end_char) = (0, 0);
+    let mut previous_match = "";
+    let mut hits = regex.find_iter(text).peekable();
+    while let Some(hit) = hits.next() {
+        // Keep the first hit for scoring and the last for the next term.
+        // Repeats can only lose other terms or widen the span. ASCII case
+        // changes preserve both the folded key and the character count.
+        let matched = hit.as_str();
+        if matched.eq_ignore_ascii_case(previous_match)
+            && hits
+                .peek()
+                .is_some_and(|next| matched.eq_ignore_ascii_case(next.as_str()))
+        {
+            continue;
+        }
+        previous_match = matched;
+        let start_char = end_char + text[end_byte..hit.start()].chars().count();
+        let term_chars = matched.chars().count();
+        end_char = start_char + term_chars;
+        end_byte = hit.end();
+        let term = case.fold_string(matched);
+        if let Some(previous) = latest.insert(term, start_char)
+            && let Ok(index) = window.binary_search_by_key(&previous, |&(pos, _, _)| pos)
+            && let Some((_, _, old_weight)) = window.remove(index)
+        {
+            coverage -= old_weight;
+        }
+        // Favor longer literals such as identifiers over a collection of
+        // short words with the same combined length.
+        let weight = term_chars * term_chars;
+        window.push_back((start_char, hit.start(), weight));
+        coverage += weight;
+
+        while let Some(&(first_char, first_byte, old_weight)) = window.front() {
+            let span = end_char - first_char;
+            // Reserve half the excerpt for context around the terms.
+            if span <= PREVIEW_CHARS / 2 || first_char == start_char {
+                let score = (coverage, Reverse(span));
+                if score > best {
+                    best = score;
+                    focus = Some(first_byte..end_byte);
+                }
+                break;
+            }
+            window.pop_front();
+            coverage -= old_weight;
+        }
+    }
+    focus
+}
+
 fn preview_range(raw: &str, evidence: SourceRange, query: &str) -> SourceRange {
-    const MAX_CHARS: usize = 300;
     let text = &raw[evidence.start_byte..evidence.end_byte];
-    let found = compile_query_word_regex(query)
-        .and_then(|regex| regex.find(text).map(|matched| matched.start()));
-    let target = found.map_or(0, |position| text[..position].chars().count());
-    let start_char = target.saturating_sub(MAX_CHARS / 2);
-    let mut start = text
+    if text.chars().nth(PREVIEW_CHARS).is_none() {
+        return evidence;
+    }
+    let focus = preview_focus(text, query).unwrap_or(0..0);
+    let room = PREVIEW_CHARS - text[focus.clone()].chars().count();
+
+    // Shift only as far as necessary to keep complete lines around a hit.
+    // This can preserve both a leading prohibition and a trailing condition.
+    let same_line = |&c: &char| !matches!(c, '\n' | '\r');
+    let before = text[..focus.start]
+        .chars()
+        .rev()
+        .take(room + 1)
+        .take_while(same_line)
+        .count();
+    let after = text[focus.end..]
+        .chars()
+        .take(room + 1)
+        .take_while(same_line)
+        .count();
+    let mut left = room / 2;
+    if before + after <= room {
+        left = left.clamp(before, room - after);
+    }
+    let mut start = text[..focus.start]
         .char_indices()
-        .nth(start_char)
-        .map_or(text.len(), |(position, _)| position);
+        .rev()
+        .nth(left)
+        .map_or(0, |(position, ch)| position + ch.len_utf8());
     let end_at_limit = |start| {
         text[start..]
             .char_indices()
-            .nth(MAX_CHARS)
+            .nth(PREVIEW_CHARS)
             .map_or(text.len(), |(position, _)| start + position)
     };
     let mut end = end_at_limit(start);
+    if end == text.len() {
+        start = text
+            .char_indices()
+            .rev()
+            .nth(PREVIEW_CHARS - 1)
+            .map_or(0, |(byte, _)| byte);
+    }
     if text[start..end].trim_start().is_empty() {
         let content_start = text.len() - text.trim_start().len();
         if content_start < text.len() {
@@ -557,8 +695,7 @@ mod tests {
     fn note_entry(raw: &str, ends: &[usize], vectors: &[[f32; 2]]) -> NoteEmbeddingEntry {
         assert_eq!(ends.len(), vectors.len());
         assert_eq!(ends.last().copied(), Some(raw.len()));
-        let body_start =
-            super::super::frontmatter::extract_raw_frontmatter(raw).map_or(0, |(_, start)| start);
+        let body_start = super::super::frontmatter::body_start(raw);
         let body_range = SourceRange {
             start_byte: body_start,
             end_byte: raw.len(),
@@ -606,13 +743,13 @@ mod tests {
 
     fn capture(notes: Vec<(&str, NoteEmbeddingEntry)>) -> CapturedEntries {
         let mut store = EmbeddingStore::new(2);
-        let mut allowed = HashSet::new();
+        let mut allowed = Vec::new();
         for (name, entry) in notes {
             let path = PathBuf::from(name);
-            allowed.insert(path.as_os_str().to_owned());
+            allowed.push(path.as_os_str().to_owned());
             store.insert_note(path, entry).unwrap();
         }
-        store.capture_entries(&allowed)
+        store.capture_entries(allowed)
     }
 
     #[test]
@@ -633,9 +770,28 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, Path::new("long.md"));
         assert_eq!(hits[1].path, Path::new("short.md"));
-        assert_eq!(hits[0].evidence.range.start_byte, 0);
-        assert_eq!(hits[0].evidence.cosine_similarity, 1.0);
+        let evidence = hits[0].evidence();
+        assert_eq!(evidence.range.start_byte, 0);
+        assert_eq!(evidence.cosine_similarity, 1.0);
         assert!(rank_semantic(captured, &[1.0, 0.0], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn small_semantic_pages_release_space_for_discarded_notes() {
+        let entry = Arc::new(note_entry("ab", &[1, 2], &[[0.0, 1.0], [1.0, 0.0]]));
+        const NOTES: usize = 4096;
+        let captured = (0..NOTES)
+            .map(|n| (OsString::from(format!("{n:04}.md")), Arc::clone(&entry)))
+            .collect();
+        let hits = rank_semantic(captured, &[1.0, 0.0], 3).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].path, Path::new("0002.md"));
+        assert_eq!(hits[2].evidence().range.start_byte, 1);
+        assert!(
+            hits.capacity() < NOTES,
+            "retained {} slots",
+            hits.capacity()
+        );
     }
 
     #[test]
@@ -649,7 +805,7 @@ mod tests {
             let hits = rank_semantic(captured.clone(), &[1.0, 0.0], 2).unwrap();
             assert_eq!(hits[0].path, Path::new("a.md"));
             assert_eq!(hits[1].path, Path::new("m.md"));
-            assert!(hits.iter().all(|hit| hit.evidence.range.start_byte == 0));
+            assert!(hits.iter().all(|hit| hit.evidence().range.start_byte == 0));
         }
     }
 
@@ -706,6 +862,153 @@ mod tests {
         assert_eq!(full.source_revision, source::source_revision(&raw));
         assert!(full.snippet.is_none());
         assert!(full.preview.is_none());
+    }
+
+    #[test]
+    fn fitting_passage_includes_the_start_even_when_the_match_is_last() {
+        let prefix = "⚓ Outside the evidence\n";
+        let passage = format!("{}marker", "界".repeat(294));
+        let raw = format!("{prefix}{passage}\nOutside the evidence");
+        let end = prefix.len() + passage.len();
+        let entry = note_entry(
+            &raw,
+            &[prefix.len(), end, raw.len()],
+            &[[0.0, 1.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        let hit = rank_semantic(capture(vec![("report.md", entry)]), &[1.0, 0.0], 1)
+            .unwrap()
+            .remove(0);
+        let result = render_snapshot(Ok(source::SourceSnapshot::new(raw)), hit, "marker", false);
+        assert_eq!(result.snippet.as_deref(), Some(passage.as_str()));
+        let preview = result.preview.unwrap();
+        assert!(preview.complete_evidence);
+        assert_eq!(preview.range, result.evidence.range);
+        assert_eq!(preview.range.start_byte, prefix.len());
+        assert_eq!(preview.range.end_byte, end);
+    }
+
+    fn preview_text<'a>(text: &'a str, query: &str) -> &'a str {
+        let evidence = SourceRange {
+            start_byte: 0,
+            end_byte: text.len(),
+        };
+        let found = preview_range(text, evidence, query);
+        &text[found.start_byte..found.end_byte]
+    }
+
+    #[test]
+    fn oversized_literal_sets_reject_highlighting_but_keep_semantic_evidence() {
+        let suffix = "s".repeat(220);
+        let query = (0..512)
+            .map(|i| format!("{i:05}{suffix}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = super::super::search_utils::compile_ranked_query_regex(
+            &query,
+            Some(&[crate::models::SearchField::Tags]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            VaultError::InvalidRegex {
+                source: regex::Error::CompiledTooBig(_),
+                ..
+            }
+        ));
+        assert!(error.lexical_input_hint().unwrap().contains("Shorten"));
+        let start = "界".repeat(PREVIEW_CHARS);
+        let text = format!("{start} 00000{suffix}");
+        assert_eq!(preview_text(&text, &query), start);
+    }
+
+    #[test]
+    fn previews_prefer_distinct_terms_and_break_ties_by_proximity_then_source_order() {
+        let gap = "界".repeat(350);
+        let repeated = "насос НАСОС Насос ".repeat(100);
+        let spread = format!("насос {} клапан", " ".repeat(90));
+        let close = "насос и клапан";
+        let text = format!("{repeated}{gap}{spread}{gap}A: {close}{gap}B: {close}{gap}");
+        let snippet = preview_text(&text, "насос, клапан?");
+        assert!(snippet.contains("A: насос и клапан"));
+        assert!(!snippet.contains("B:"));
+        assert_eq!(snippet.chars().count(), 300);
+    }
+
+    #[test]
+    fn repeated_hits_keep_both_ends_and_count_the_characters_in_between() {
+        let first = "вход PUMP";
+        let last = "pump выход";
+        let text = format!("{first} {} {last}", "pump 💧 Pump ".repeat(100));
+        let end = text.len();
+        assert_eq!(preview_focus(&text, "вход pump"), Some(0..first.len()));
+        let last_range = end - last.len()..end;
+        assert_eq!(preview_focus(&text, "pump выход"), Some(last_range.clone()));
+        assert_eq!(preview_focus(&text, "вход pump выход"), Some(last_range));
+
+        // These three hits fold to the same key, but only SS is two characters.
+        assert_eq!(preview_focus("ß SS ß", "ß ss"), Some(3..5));
+    }
+
+    #[test]
+    fn previews_prefer_identifiers_over_short_common_words_and_prefixes() {
+        let answer = "Set the WORKER_PAUSE_UNTIL flag in the scheduler.";
+        let text = format!(
+            "How do I set the worker count?\n{}{}",
+            " ".repeat(400),
+            answer
+        );
+        let preview = preview_text(&text, "How do I set worker and `worker_pause_until`?");
+        assert!(preview.contains(answer));
+        assert_eq!(preview.chars().count(), 300);
+    }
+
+    #[test]
+    fn previews_keep_literal_symbols_and_combining_marks_in_query_terms() {
+        let gap = "界".repeat(350);
+        for (decoy, term) in [
+            ("init", "__init__"),
+            ("inspect", "--inspect"),
+            ("cafe", "cafe\u{301}"),
+            ("launch", "🚀"),
+        ] {
+            let text = format!("{decoy}{gap}target: {term}{gap}");
+            let snippet = preview_text(&text, &format!("`{term}`？"));
+            assert!(snippet.contains("target:"), "{term}");
+        }
+    }
+
+    #[test]
+    fn previews_preserve_prohibitions_and_qualifiers_on_fitting_lines() {
+        let padding = "外".repeat(330);
+        for instruction in [
+            "Do not remove the striped cover from the cabinet marked with the serial number \
+             printed on the removable panel on the left side of the workshop model representing \
+             the auxiliary compressor.",
+            "List the auxiliary compressor on the inventory sheet for the workshop model with \
+             the replacement cover and the spare labels from the blue storage box, but only \
+             after the supervisor has confirmed the serial number.",
+        ] {
+            let text = format!("{padding}\r\n{instruction}\r\n{padding}");
+            let snippet = preview_text(&text, "auxiliary compressor");
+            assert!(snippet.contains(instruction), "{snippet}");
+            assert_eq!(snippet.chars().count(), 300);
+        }
+    }
+
+    #[test]
+    fn late_match_backfills_only_from_the_primary_span() {
+        let primary = format!("{}marker", "🌱".repeat(400));
+        let raw = format!("marker{primary}marker");
+        let evidence = SourceRange {
+            start_byte: 6,
+            end_byte: 6 + primary.len(),
+        };
+        let preview = preview_range(&raw, evidence, "marker");
+        assert_eq!(preview.end_byte, evidence.end_byte);
+        assert_eq!(
+            &raw[preview.start_byte..preview.end_byte],
+            format!("{}marker", "🌱".repeat(294))
+        );
     }
 
     #[test]
@@ -769,6 +1072,31 @@ mod tests {
             let result = render(dir.path(), hit, "tail", include_content);
             assert_eq!(result.source_status, SourceStatus::Unavailable);
             assert_eq!(result.score, 1.0);
+            assert!(
+                result.content.is_none() && result.snippet.is_none() && result.preview.is_none()
+            );
+            assert_eq!(result.context_error.unwrap().code, "invalid_source_range");
+        }
+    }
+
+    #[test]
+    fn bom_legacy_range_cannot_render_frontmatter_as_body() {
+        let raw = "\u{feff}---\nkey: metadata\n---\ntext";
+        let mut entry = note_entry(raw, &[raw.len()], &[[1.0, 0.0]]);
+        entry.body_range.start_byte = 0;
+        entry.chunks[0].range = entry.body_range;
+        let captured = capture(vec![("note.md", entry)]);
+        for include in [false, true] {
+            let hit = rank_semantic(captured.clone(), &[1.0, 0.0], 1)
+                .unwrap()
+                .remove(0);
+            let result = render_snapshot(
+                Ok(source::SourceSnapshot::new(raw.into())),
+                hit,
+                "text",
+                include,
+            );
+            assert_eq!(result.source_status, SourceStatus::Unavailable);
             assert!(
                 result.content.is_none() && result.snippet.is_none() && result.preview.is_none()
             );
@@ -952,9 +1280,10 @@ mod tests {
         ];
         let hits = rank_hybrid(&captured, &lexical, &[1.0, 0.0], 0.25, 2).unwrap();
         assert_eq!(hits[0].path, Path::new("semantic.md"));
-        assert_eq!(hits[0].evidence.cosine_similarity, 1.0);
+        assert_eq!(hits[0].evidence().cosine_similarity, 1.0);
         assert_eq!(hits[0].score, 0.75);
         assert_eq!(hits[1].score, 0.25);
+        assert!(rank_hybrid(&captured, &lexical, &[1.0, 0.0], f32::NAN, 2).is_err());
         let missing = vec![(PathBuf::from("pending.md"), 1.0)];
         assert!(rank_hybrid(&captured, &missing, &[1.0, 0.0], 0.25, 1).is_err());
     }

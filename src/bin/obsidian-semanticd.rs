@@ -22,8 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paths = semantic_home_paths(&semantic_home);
     let endpoint =
         resolve_endpoint_from_env().unwrap_or_else(|| home::default_ipc_endpoint(&paths));
-    let model_name =
-        std::env::var("OBSIDIAN_SEMANTIC_MODEL").unwrap_or_else(|_| DEFAULT_MODEL_NAME.to_string());
+    let model_name = obsidian_mcp::config::daemon_model_from_env()?;
 
     tracing::info!(
         endpoint = %endpoint.endpoint_string(),

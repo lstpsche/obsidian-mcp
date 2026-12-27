@@ -620,6 +620,36 @@ async fn mixed_tools_and_direct_calls_preserve_reader_authority() {
 }
 
 #[tokio::test]
+async fn editor_inserts_reject_a_joined_frontmatter_delimiter() {
+    let fixture = AccessFixture::new();
+    let path = "Shared/draft.md";
+    let header = "---\ntags: [work]\n---";
+    std::fs::write(fixture.vault.join(path), header).unwrap();
+    let server = Server::start_fixture(fixture, true).await;
+    for position in ["beginning", "end"] {
+        let response = server
+            .call(
+                "editor",
+                "note_insert",
+                json!({"path":path,"position":position,"content":"entry"}),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("line break")
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(server.fixture.vault.join(path)).unwrap(),
+        header
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn editors_share_permitted_mutations_and_cannot_cross_denials() {
     let server = Server::start().await;
     for client in ["editor", "assistant"] {
@@ -2002,6 +2032,15 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
             .unwrap()
             .contains("delegated-response-marker")
     );
+    let response = captured
+        .server
+        .call(
+            "editor",
+            "note_write",
+            json!({"path":"Shared/visible-path-marker.md","content":"invalid-edit-body","dry_run":true}),
+        )
+        .await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
     let session = captured.server.initialize("reader").await;
     let notification = captured.server.client
         .post(format!("{}/mcp", captured.server.url))
@@ -2022,22 +2061,47 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
         .unwrap();
     let response = http_rpc::rpc_response(response).await;
     assert!(response.get("error").is_none());
-    for (filter, status) in [
-        ("private-single-filter-canary", StatusCode::BAD_REQUEST),
-        ("note_read,private-list-filter-canary", StatusCode::OK),
-        ("!private-deny-filter-canary", StatusCode::OK),
-    ] {
-        let response = captured
-            .server
-            .request("reader", "tools/list", json!({}), http_rpc::MODERN)
-            .header("X-Obsidian-Tools", filter)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
+    for version in [http_rpc::MODERN, LEGACY] {
+        for (filter, status) in [
+            ("private-single-filter-canary", StatusCode::BAD_REQUEST),
+            (
+                "note_read,!private-mixed-filter-canary",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("private-embedded-filter-canary!", StatusCode::BAD_REQUEST),
+            ("note_read,private-list-filter-canary", StatusCode::OK),
+            ("!private-deny-filter-canary", StatusCode::OK),
+        ] {
+            let mut request = captured
+                .server
+                .request("reader", "tools/list", json!({}), version)
+                .header("X-Obsidian-Tools", filter);
+            if version == LEGACY {
+                request = request.header("Mcp-Session-Id", &session);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(
+                    response.text().await.unwrap(),
+                    "Invalid X-Obsidian-Tools filter"
+                );
+            } else {
+                let catalog = http_rpc::rpc_response(response).await;
+                let tools = catalog["result"]["tools"].as_array().unwrap();
+                assert!(tools.iter().any(|tool| tool["name"] == "note_read"));
+                assert!(!tools.iter().any(|tool| tool["name"] == "note_write"));
+                assert_eq!(tools.len() == 1, filter.starts_with("note_read,"));
+            }
+        }
     }
     let stderr = captured.finish().await;
     assert!(stderr.contains("authenticated invocation finished"));
+    assert!(stderr.lines().any(|line| {
+        line.contains("authenticated invocation finished")
+            && line.contains("note_write")
+            && line.contains("failed")
+    }));
     assert!(stderr.contains("protected index build"));
     #[cfg(unix)]
     assert!(stderr.contains("protected vault traversal"));
@@ -2045,11 +2109,14 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
         token.as_str(),
         "visible-path-marker",
         "delegated-response-marker",
+        "invalid-edit-body",
         "denied-path-marker",
         "unterminated-yaml-marker",
         "denied-parse-source-marker",
         "notification-source-marker",
         "private-single-filter-canary",
+        "private-mixed-filter-canary",
+        "private-embedded-filter-canary",
         "private-list-filter-canary",
         "private-deny-filter-canary",
         "private-native",

@@ -120,7 +120,9 @@ A malformed or unsupported response fails the affected operation and scan. An in
 | `OBSIDIAN_SFTP_POLL_INTERVAL_SECS` | `300` | Metadata/tree polling interval |
 | `OBSIDIAN_SFTP_VERIFY_INTERVAL_SECS` | `3600` | Full content verification interval |
 
-Values must be integers from 1 to 86400; verification cannot be more frequent than the polling interval. These intervals are targets plus actual scan duration. Disconnection and failed scans make freshness unknown. Full content verification transfers note contents even when metadata does not change; a 20 MiB vault verified every hour transfers about 480 MiB over a continuously running day before other traffic.
+Use integers from 1 to 86400. The verification interval must be at least as long as the polling interval. The server checks whether verification is due at the start of each poll. With a 300-second poll and a 450-second verification interval, expect a full scan about every 600 seconds when scans are quick. Choose a multiple of the polling interval for more predictable timing.
+
+Scan time adds to the polling interval. Disconnection and failed scans make freshness unknown. Full verification transfers note contents even when metadata stays the same. A 20 MiB vault verified every hour transfers about 480 MiB over a continuously running day before other traffic.
 
 Metadata polling also transfers directory listings when nothing changes. Its cost grows with the number and length of file names, including attachments. A synthetic vault with 10,000 notes in 104 directories transferred about 1.30 MB of SFTP data per unchanged metadata scan. At the five-minute default, that is up to about 373 MB per continuously running day, compared with 3.73 GB at a 30-second interval, before SSH and network overhead. Actual scan duration reduces the number of scans; this example is a bandwidth measurement, not a timing guarantee. Full note-content verification adds separate traffic.
 

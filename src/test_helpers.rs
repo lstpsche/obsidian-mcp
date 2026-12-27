@@ -4,6 +4,7 @@ use std::path::Path;
 
 use rmcp::model::CallToolResult;
 
+use crate::access::ReadScope;
 use crate::config::{Config, ToolFilter};
 
 thread_local! {
@@ -14,6 +15,21 @@ thread_local! {
 
 pub(crate) fn count_io(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
     counter.set(counter.get() + 1);
+}
+
+pub(crate) fn private_scope(scope_id: &str, granted: &str) -> ReadScope {
+    ReadScope {
+        version: 1,
+        tenant_id: "tenant".into(),
+        star_label: "star".into(),
+        workspace_id: "T1".into(),
+        audience_kind: "dm".into(),
+        audience_id: "U1".into(),
+        purpose: "conversation".into(),
+        scope_id: scope_id.into(),
+        allowed_prefixes: vec![format!("{granted}/")],
+        expires_at: 4_000_000_000.0,
+    }
 }
 
 pub fn test_config(vault_root: &Path) -> Config {

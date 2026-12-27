@@ -36,15 +36,23 @@ tokio::task_local! {
 const AUTO_WATCH_DISABLED: &str =
     "automatic semantic daemon startup is disabled when OBSIDIAN_WATCH is false";
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(code) = handle_cli_flags().await {
-        std::process::exit(code);
-    }
+struct Startup {
+    config: Config,
+    semantic_runtime_config: SemanticRuntimeConfig,
+    access: Option<access_startup::ConfiguredAccess>,
+    memory_authorizer: Option<memory_http::Authorizer>,
+    http: Option<StreamableHttpServerConfig>,
+}
 
-    let (args, access_options) = access_startup::AccessOptions::parse(std::env::args_os().skip(1))?;
+/// Launchers and foreground servers validate the same settings before
+/// replacing a listener or initializing any source indexes or inference.
+fn load_startup(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Startup, Box<dyn std::error::Error>> {
+    let (args, access_options) = access_startup::AccessOptions::parse(args)?;
     let cli = parse_cli_args(args.into_iter())?;
-    let mut config = Config::load(&cli)?;
+    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
+    let mut config = Config::load_for_mode(&cli, semantic_runtime_config.mode)?;
     let private_memory = std::env::var_os("OBSIDIAN_MEMORY_AUTHORIZER_URL").is_some()
         || std::env::var_os("OBSIDIAN_MEMORY_KEY_FILE").is_some();
     if private_memory && matches!(config.transport, Transport::Stdio) {
@@ -53,16 +61,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if private_memory && config.sftp_location()?.is_some() {
         return Err("private memory authorization requires a local vault source".into());
     }
-    let mut semantic_runtime_config = SemanticRuntimeConfig::load_from_env();
     let access = access_options.configure(&mut config, &mut semantic_runtime_config)?;
     if private_memory && semantic_runtime_config.mode != SemanticMode::Local {
         return Err("private memory authorization requires OBSIDIAN_SEMANTIC_MODE=local".into());
     }
     select_source_semantic_mode(&config, &mut semantic_runtime_config)?;
+    // Managed startup passes a string to the child, so check the original
+    // setting before it can be replaced by the passive configuration default.
+    if semantic_runtime_config.daemon_endpoint_override.is_none()
+        && (semantic_runtime_config.mode == SemanticMode::Daemon
+            || (semantic_runtime_config.mode == SemanticMode::Auto && config.watch))
+    {
+        obsidian_mcp::config::daemon_model_from_env()?;
+    }
     let memory_authorizer = memory_http::Authorizer::from_env()?;
     if memory_authorizer.is_some() && !config.http_host.is_loopback() {
         return Err("private memory HTTP reader must bind to loopback".into());
     }
+    let http = match config.transport {
+        Transport::Stdio => None,
+        Transport::Http => Some(http_server_config(access.is_some())?),
+    };
+    Ok(Startup {
+        config,
+        semantic_runtime_config,
+        access,
+        memory_authorizer,
+        http,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = handle_cli_flags().await {
+        std::process::exit(code);
+    }
+
+    let Startup {
+        config,
+        semantic_runtime_config,
+        access,
+        memory_authorizer,
+        http,
+    } = load_startup(std::env::args_os().skip(1))?;
 
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(&config.log_level))
@@ -109,8 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let disabled_tools = config.tool_filter.disabled_tools();
 
-    match config.transport {
-        Transport::Stdio => {
+    match http {
+        None => {
             let vault = match access.as_ref().and_then(|access| access.client.clone()) {
                 Some(client) => {
                     tokio::task::spawn_blocking(move || vault.with_access(client)).await??
@@ -123,10 +164,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
             server.waiting().await?;
         }
-        Transport::Http => {
+        Some(mcp_config) => {
             serve_http(
                 vault,
-                config.hybrid_alpha,
+                mcp_config,
                 semantic_runtime,
                 disabled_tools,
                 &config,
@@ -180,7 +221,7 @@ fn http_server_config(enforce_origin: bool) -> Result<StreamableHttpServerConfig
 
 async fn serve_http(
     vault: Vault,
-    hybrid_alpha: f32,
+    mcp_config: StreamableHttpServerConfig,
     semantic_runtime: SemanticRuntime,
     server_disabled: HashSet<String>,
     config: &Config,
@@ -192,7 +233,7 @@ async fn serve_http(
         session::local::LocalSessionManager, tower::StreamableHttpService,
     };
 
-    let mcp_config = http_server_config(access_store.is_some())?;
+    let hybrid_alpha = config.hybrid_alpha;
     let memory_required = memory_authorizer.is_some();
     let health_vault = vault.clone();
     let access_required = access_store.is_some();
@@ -239,12 +280,16 @@ async fn serve_http(
             mcp_config,
         );
 
-    let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
-        .layer(middleware::from_fn(tool_filter_middleware));
+    let mcp_router =
+        Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                access_required || memory_required,
+                tool_filter_middleware,
+            ));
     let mcp_router = if let Some(authorizer) = memory_authorizer {
         mcp_router.layer(middleware::from_fn_with_state(
-            authorizer,
+            (authorizer, Arc::clone(&sessions)),
             memory_http::middleware,
         ))
     } else {
@@ -301,47 +346,29 @@ async fn serve_http(
 }
 
 async fn tool_filter_middleware(
+    axum::extract::State(authenticated): axum::extract::State<bool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let authenticated = request
-        .extensions()
-        .get::<obsidian_mcp::access::store::AuthorizedClient>()
-        .is_some();
-    let disabled = match request.headers().get("X-Obsidian-Tools") {
-        Some(header) => {
-            let filter = header
-                .to_str()
-                .map_err(|error| format!("Invalid X-Obsidian-Tools encoding: {error}"))
-                .and_then(|raw| {
-                    if authenticated {
-                        ToolFilter::parse_authenticated(raw)
-                    } else {
-                        ToolFilter::parse(raw)
-                    }
-                });
-            match filter {
-                Ok(filter) => filter.disabled_tools(),
-                Err(error) => {
-                    if authenticated {
-                        tracing::warn!(
-                            category = "invalid_tools_filter",
-                            "rejected client tool filter"
-                        );
-                        return (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "Invalid X-Obsidian-Tools filter",
-                        )
-                            .into_response();
-                    }
-                    tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
-                    return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
-                }
-            }
+    let disabled = match ToolFilter::from_headers(request.headers(), authenticated) {
+        Ok(filter) => filter.disabled_tools(),
+        Err(_) if authenticated => {
+            tracing::warn!(
+                category = "invalid_tools_filter",
+                "rejected client tool filter"
+            );
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "Invalid X-Obsidian-Tools filter",
+            )
+                .into_response();
         }
-        None => HashSet::new(),
+        Err(error) => {
+            tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
+            return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
+        }
     };
 
     REQUEST_DISABLED_TOOLS
@@ -638,13 +665,14 @@ fn print_help() {
          USAGE:\n    \
              {name} [OPTIONS] [VAULT_PATH]          Run with stdio transport (default)\n    \
              {name} --http [OPTIONS] [VAULT_PATH]   Run with Streamable HTTP transport\n    \
-             {name} serve [OPTIONS] [VAULT_PATH]    Start HTTP server in background\n    \
+             {name} serve [OPTIONS] [VAULT_PATH]    Start or replace HTTP server in background\n    \
              {name} stop [--host ADDR] [--port PORT]              Stop a running HTTP server\n    \
-             {name} restart [OPTIONS] [VAULT_PATH]  Restart HTTP server (stop + serve)\n    \
+             {name} restart [OPTIONS] [VAULT_PATH]  Same as serve\n    \
              {name} upgrade [--dry-run]             Safely upgrade Cargo-installed binaries\n    \
              {name} access setup VAULT_PATH         Set up optional authenticated clients\n\
          \n\
-         The 'serve' and 'restart' commands daemonize and log to a platform-specific file:\n    \
+         'serve' and 'restart' replace this installation's server at the selected address,\n\
+         even for a different vault. Use a separate port for each vault. Log files:\n    \
              macOS:   ~/Library/Logs/obsidian-mcp.log\n    \
              Linux:   $XDG_STATE_HOME/obsidian-mcp/obsidian-mcp.log\n    \
              Windows: %LOCALAPPDATA%/obsidian-mcp/obsidian-mcp.log\n\
@@ -671,9 +699,12 @@ fn print_help() {
              OBSIDIAN_WATCH          Watch local files or poll SFTP [default: true]\n    \
              OBSIDIAN_LOG_LEVEL      Tracing log level              [default: info]\n    \
              OBSIDIAN_TANTIVY        Enable BM25 full-text index    [default: true]\n    \
-             OBSIDIAN_EMBEDDINGS     Enable semantic embeddings     [default: false]\n    \
-             OBSIDIAN_EMBEDDINGS_MODEL  HuggingFace model name      [default: BAAI/bge-small-en-v1.5]\n    \
-             OBSIDIAN_HYBRID_ALPHA   BM25/semantic blend weight     [default: 0.25]\n    \
+             OBSIDIAN_SEMANTIC_MODE  Owner: auto | daemon | local   [default: auto]\n    \
+             OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS Whole daemon call in ms [default: 2000]\n    \
+             OBSIDIAN_SEMANTIC_MODEL    Daemon model               [default: BAAI/bge-small-en-v1.5]\n    \
+             OBSIDIAN_EMBEDDINGS     Enable in-process embeddings   [default: false]\n    \
+             OBSIDIAN_EMBEDDINGS_MODEL  In-process model           [default: BAAI/bge-small-en-v1.5]\n    \
+             OBSIDIAN_SEMANTIC_ALPHA BM25/semantic blend weight     [default: 0.25]\n    \
              OBSIDIAN_EMBEDDING_PROVIDER  Backend: local | api      [default: infer from features]\n    \
              OBSIDIAN_EMBEDDING_API_KEY   API auth key              (or OPENAI_API_KEY)\n    \
              OBSIDIAN_EMBEDDING_API_BASE  API base URL              [default: https://api.openai.com/v1]\n    \
@@ -870,15 +901,11 @@ async fn run_windows_upgrade_helper() -> i32 {
     }
 }
 
-/// Resolve the HTTP bind endpoint without requiring a vault path.
-fn resolve_endpoint_from_args() -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
+    // Stopping a server only needs its endpoint, even if its vault is gone.
     let (args, _) = access_startup::AccessOptions::parse(std::env::args_os().skip(2))?;
     let cli = parse_cli_args(args.into_iter())?;
-    obsidian_mcp::config::resolve_http_endpoint(&cli).map_err(Into::into)
-}
-
-fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = resolve_endpoint_from_args()?;
+    let endpoint = obsidian_mcp::config::resolve_http_endpoint(&cli)?;
     if http_process::stop(endpoint, &std::env::current_exe()?)? {
         println!("server on {endpoint} stopped");
     } else {
@@ -891,28 +918,33 @@ fn stop_server() -> Result<(), Box<dyn std::error::Error>> {
 /// Replace a running instance of this installation at the requested bind address.
 fn daemonize() -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--http").args(std::env::args_os().skip(2));
 
-    let endpoint = resolve_endpoint_from_args()?;
+    let startup = load_startup(cmd.get_args().map(std::ffi::OsStr::to_owned))?;
+    let config = &startup.config;
+    let endpoint = std::net::SocketAddr::new(config.http_host, config.http_port);
     if endpoint.port() == 0 {
         return Err(
             "serve and restart require a fixed port; use --http for an ephemeral port".into(),
         );
     }
-    http_process::stop(endpoint, &exe)?;
+    Vault::validate_startup(config, startup.access.is_some())
+        .map_err(|error| format!("cannot prepare vault: {error}"))?;
+    drop(startup);
 
     let log_file = daemon_log_path()?;
     if let Some(parent) = log_file.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot prepare HTTP log directory: {error}"))?;
     }
     let stderr_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_file)?;
+        .open(&log_file)
+        .map_err(|error| format!("cannot open HTTP log file: {error}"))?;
 
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--http")
-        .args(std::env::args_os().skip(2))
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
 
@@ -944,6 +976,7 @@ fn daemonize() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    http_process::stop(endpoint, &exe)?;
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     if let Err(reason) = wait_for_http_child(&mut child, endpoint) {

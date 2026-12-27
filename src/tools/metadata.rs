@@ -17,7 +17,7 @@ use crate::vault::Vault;
 pub struct NoteInspectParams {
     /// Path to the note, relative to vault root.
     pub path: String,
-    /// View to return: `"metadata"` (default) for rich note metadata, or `"targets"` for patchable headings/blocks/frontmatter fields.
+    /// Use `"metadata"` (default) for rich note metadata or `"targets"` for candidate headings, blocks and frontmatter fields.
     pub view: Option<String>,
     /// Optional bounded projection. Currently only ["headings"] is supported.
     #[schemars(length(min = 1, max = 1))]
@@ -163,8 +163,11 @@ async fn note_inspect_metadata(
     note_path: &str,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let path = Path::new(note_path);
-    let meta = vault.get_note_metadata(path).await?;
-    let backlinks = vault.backlinks(path).await?;
+    let (meta, backlinks_count) = vault
+        .with_indexed_note(path, |index, note| {
+            (note.clone(), index.backlink_count(&note.path))
+        })
+        .await?;
 
     let output = NoteMetadataOutput {
         path: meta.path,
@@ -174,7 +177,7 @@ async fn note_inspect_metadata(
         headings: meta.headings,
         outgoing_links: meta.links,
         block_refs: meta.block_refs,
-        backlinks_count: backlinks.len(),
+        backlinks_count,
         stat: meta.stat,
     };
 
@@ -199,6 +202,7 @@ async fn note_inspect_targets(
 
 /// Parameters for the `frontmatter` tool.
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FrontmatterParams {
     /// Action to perform: `"get"` (return all frontmatter), `"set"` (upsert a field), or `"remove"` (delete a field).
     pub action: String,
@@ -243,7 +247,10 @@ pub async fn frontmatter(
                 None::<serde_json::Value>,
             )
         })?;
-        vault.set_frontmatter_field(path, key, value).await?;
+        vault
+            .set_frontmatter_field(path, key, value)
+            .await
+            .map_err(super::edit_error)?;
         let message = format!("Set frontmatter field '{key}' on '{}'", params.path);
         super::output::with_text(
             &FrontmatterOutput::Set {
@@ -259,7 +266,10 @@ pub async fn frontmatter(
                 None::<serde_json::Value>,
             )
         })?;
-        vault.remove_frontmatter_field(path, key).await?;
+        vault
+            .remove_frontmatter_field(path, key)
+            .await
+            .map_err(super::edit_error)?;
         let message = format!("Removed frontmatter field '{key}' from '{}'", params.path);
         super::output::with_text(
             &FrontmatterOutput::Remove {

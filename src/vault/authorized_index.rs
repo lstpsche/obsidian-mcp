@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::access::clients::ClientPolicy;
 use crate::error::{VaultError, VaultResult};
 
-use super::index::{AuthorizedSnapshot, VaultIndex};
+use super::index::{AuthorizedSnapshot, IndexedRevision, VaultIndex};
 use super::source::source_revision;
 use super::tantivy_index::TantivyIndex;
 
@@ -33,7 +33,7 @@ impl AuthorizedProjection {
 struct ProjectionState {
     observed_generation: Option<u64>,
     fingerprint: Option<[u8; 32]>,
-    revisions: HashMap<OsString, String>,
+    revisions: HashMap<OsString, IndexedRevision>,
     contents: Arc<HashMap<OsString, Arc<str>>>,
     projection: Option<Arc<AuthorizedProjection>>,
 }
@@ -166,10 +166,10 @@ impl AuthorizedProjectionRegistry {
                 let path = Path::new(key);
                 let content = read_source(path)?;
                 let observed = source_revision(&content);
-                if &observed != expected {
+                if observed != expected.hash.as_ref() {
                     return Err(VaultError::SourceChanged {
                         path: path.to_owned(),
-                        expected_revision: expected.clone(),
+                        expected_revision: expected.hash.to_string(),
                         current_revision: observed,
                     });
                 }
@@ -185,7 +185,9 @@ impl AuthorizedProjectionRegistry {
             .cloned()
             .collect::<Vec<_>>();
         let contents = Arc::new(contents);
-        let next_index = VaultIndex::from_authorized_snapshot(&snapshot, Arc::clone(&contents));
+        let generation = snapshot.generation;
+        let revisions = snapshot.revisions.clone();
+        let next_index = VaultIndex::from_authorized_snapshot(snapshot, Arc::clone(&contents));
         let projection = match &state.projection {
             Some(projection) => Arc::clone(projection),
             None => Arc::new(AuthorizedProjection {
@@ -201,14 +203,14 @@ impl AuthorizedProjectionRegistry {
         let was_ready = projection.is_ready();
         if let Some(tantivy) = &projection.tantivy {
             if !was_ready {
-                tantivy.replace_all_documents(&snapshot.notes, &contents)?;
+                tantivy.replace_all_documents(next_index.notes(), &contents)?;
             } else if !changed.is_empty() || !removed.is_empty() {
                 for key in &removed {
                     tantivy.remove_file_batch(Path::new(key))?;
                 }
                 for key in &changed {
-                    let metadata = snapshot
-                        .notes
+                    let metadata = next_index
+                        .notes()
                         .get(key)
                         .ok_or_else(|| projection_error("authorized metadata is missing"))?;
                     let content = contents
@@ -232,9 +234,9 @@ impl AuthorizedProjectionRegistry {
             .index
             .write()
             .map_err(|_| projection_error("authorized index lock poisoned"))? = next_index;
-        state.observed_generation = Some(snapshot.generation);
+        state.observed_generation = Some(generation);
         state.fingerprint = Some(fingerprint);
-        state.revisions = snapshot.revisions;
+        state.revisions = revisions;
         state.contents = contents;
         state.projection = Some(Arc::clone(&projection));
         projection.ready.store(true, Ordering::Release);
@@ -292,6 +294,7 @@ fn fingerprint(snapshot: &AuthorizedSnapshot) -> VaultResult<[u8; 32]> {
                 .revisions
                 .get(path)
                 .ok_or_else(|| projection_error("authorized source revision is missing"))?
+                .hash
                 .as_bytes(),
         );
         let stat = serde_json::to_vec(&snapshot.notes[path].stat)

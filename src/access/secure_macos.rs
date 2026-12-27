@@ -296,6 +296,9 @@ mod tests {
             "everyone allow delete_child,writesecurity",
         );
         assert!(validate(&directory, false).is_err());
+        // The deny-delete entry also applies to the test process.
+        protect(&directory).unwrap();
+        temporary.close().unwrap();
     }
 
     #[test]

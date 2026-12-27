@@ -362,7 +362,11 @@ impl StdioServer {
         api_port: u16,
         policy: ClientIndex<'_>,
     ) -> Self {
-        let mut child = mcp_command(root, home, endpoint, mode, api_port, policy)
+        Self::start_command(mcp_command(root, home, endpoint, mode, api_port, policy)).await
+    }
+
+    async fn start_command(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -521,6 +525,105 @@ async fn wait_for_health(child: &mut Child, client: &SemanticDaemonClient) {
     })
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_selected_owner_model_must_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let api = ControlledProvider::start(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let root = home.join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.md"), "quokka").unwrap();
+    let endpoint = isolated_endpoint(home);
+    let local = || {
+        mcp_command(
+            &root,
+            home,
+            &endpoint,
+            "local",
+            api.port,
+            ClientIndex {
+                max_input_tokens: 128,
+                watch: false,
+                exclude_paths: "",
+            },
+        )
+    };
+    let daemon = || daemon_command(&home.join("semantic"), &endpoint, api.port, 128, 2, "");
+    let invalid = std::ffi::OsStr::from_bytes(b"private-model-\xff");
+    let mut automatic = local();
+    automatic.env("OBSIDIAN_SEMANTIC_MODE", "auto");
+    let mut managed = local();
+    managed
+        .env("OBSIDIAN_SEMANTIC_MODE", "daemon")
+        .env_remove("OBSIDIAN_SEMANTIC_ENDPOINT")
+        .env("OBSIDIAN_SEMANTIC_DAEMON_PATH", home.join("missing"));
+    for (name, mut command) in [
+        ("OBSIDIAN_EMBEDDINGS_MODEL", local()),
+        ("OBSIDIAN_EMBEDDINGS_MODEL", automatic),
+        ("OBSIDIAN_SEMANTIC_MODEL", daemon()),
+        ("OBSIDIAN_SEMANTIC_MODEL", managed),
+    ] {
+        let output = timeout(
+            Duration::from_secs(10),
+            command
+                .env(name, invalid)
+                .env("OBSIDIAN_EMBEDDING_API_MODEL", " ")
+                .env_remove("OPENAI_MODEL")
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(name) && error.contains("UTF-8"), "{error}");
+        assert!(!error.contains("private-model"));
+    }
+    assert!(api.requests().is_empty());
+
+    let mut command = local();
+    command
+        .env("OBSIDIAN_EMBEDDINGS_MODEL", invalid)
+        .env("OBSIDIAN_EMBEDDING_API_MODEL", " ")
+        .env("OPENAI_MODEL", "mcp-local");
+    let mut server = StdioServer::start_command(command).await;
+    server.wait_for_ready("local").await;
+    server.stop().await;
+    assert_eq!(api.requests()[0]["model"], "mcp-local");
+
+    let mut child = daemon()
+        .env("OBSIDIAN_SEMANTIC_MODEL", invalid)
+        .env("OPENAI_MODEL", invalid)
+        .spawn()
+        .unwrap();
+    let client = SemanticDaemonClient::new(endpoint.clone(), DaemonConnectPolicy::default());
+    wait_for_health(&mut child, &client).await;
+    let mut command = local();
+    command
+        .env("OBSIDIAN_SEMANTIC_MODE", "daemon")
+        .env("OBSIDIAN_EMBEDDINGS_MODEL", invalid)
+        .env_remove("OBSIDIAN_EMBEDDING_API_MODEL")
+        .env_remove("OPENAI_MODEL");
+    let mut server = StdioServer::start_command(command).await;
+    let query = json!({"query":"quokka","top_k":1});
+    let first = server.tool("search_semantic", query.clone()).await;
+    if first.get("error").is_some() {
+        assert_warming(&first);
+    } else {
+        assert_note_found(&first);
+    }
+    server.wait_for_ready("daemon").await;
+    assert_note_found(&server.tool("search_semantic", query).await);
+    server.stop().await;
+    let requests = api.requests();
+    assert!(requests.len() >= 3);
+    assert!(requests[1..].iter().all(|r| r["model"] == "probe"));
+    child.kill().await.unwrap();
 }
 
 async fn tool_search(vault: &Vault, runtime: &SemanticRuntime, hybrid: bool) -> Value {
@@ -1392,8 +1495,21 @@ async fn local_embedding_checkpoints_are_isolated_by_policy() {
     std::fs::write(root.join("shared.md"), "quokka LOCAL_SHARED").unwrap();
     std::fs::write(root.join("Private/one.md"), "quokka LOCAL_PRIVATE").unwrap();
     let endpoint = isolated_endpoint(directory.path());
-    let mut broad = StdioServer::start(&root, directory.path(), &endpoint, "local", api.port).await;
+    // Both clients use a fixed source. A watcher event during inference can
+    // supersede an in-flight batch even when the file bytes are unchanged.
+    let mut broad = StdioServer::start_with_options(
+        &root,
+        directory.path(),
+        &endpoint,
+        "local",
+        api.port,
+        128,
+        false,
+    )
+    .await;
     broad.wait_for_ready_notes("local", 2).await;
+    assert_eq!(api.count_inputs_containing("LOCAL_SHARED"), 1);
+    assert_eq!(api.count_inputs_containing("LOCAL_PRIVATE"), 1);
     let broad_cache = wait_for_checkpoints(directory.path(), 1)
         .await
         .pop()
@@ -1582,6 +1698,90 @@ fn oversized_note() -> String {
 }
 
 #[tokio::test]
+async fn incomplete_semantic_index_warns_before_prefetch_and_top_k() {
+    for mode in ["local", "daemon"] {
+        let provider = ControlledProvider::start(false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.md"), "quokka habitat").unwrap();
+        // This heading exceeds the embedding context limit. The note stays searchable by text.
+        std::fs::write(
+            root.join("other.md"),
+            format!("# {}\n\npenguin", "h".repeat(17 * 1024)),
+        )
+        .unwrap();
+        let endpoint = isolated_endpoint(directory.path());
+        let mut daemon = if mode == "daemon" {
+            let client =
+                SemanticDaemonClient::new(endpoint.clone(), DaemonConnectPolicy::default());
+            let mut child =
+                spawn_daemon(&directory.path().join("semantic"), &endpoint, provider.port);
+            wait_for_health(&mut child, &client).await;
+            Some(child)
+        } else {
+            None
+        };
+        let mut server =
+            StdioServer::start(&root, directory.path(), &endpoint, mode, provider.port).await;
+        let tools = server.call("tools/list", json!({})).await;
+        let schema = tool_output_schema(&tools, "search_semantic");
+        let first = server
+            .tool("search_semantic", json!({"query":"quokka"}))
+            .await;
+        if first.get("error").is_some() {
+            assert_warming(&first);
+        }
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let info = server.embedding_info().await;
+                assert_eq!(info["source"], mode);
+                let status = &info["status"];
+                if status["phase"] == "degraded" && status["indexed_notes"] == 1 {
+                    assert_eq!(status["total_notes"], 2);
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("one vector and one failed note");
+        for (query, hybrid, hits) in [
+            ("quokka", false, 1),
+            ("quokka", true, 1),
+            ("penguin", true, 0),
+        ] {
+            let response = server
+                .tool(
+                    "search_semantic",
+                    json!({"query":query,"lexical_prefetch":hybrid,"top_k":1}),
+                )
+                .await;
+            let value = validated_output(&schema, &response);
+            assert_eq!(
+                value["coverage"],
+                json!({"total_notes":2,"vector_notes":1}),
+                "{mode}: {response}"
+            );
+            assert_eq!(value["results"].as_array().unwrap().len(), hits);
+            let blocks = response["result"]["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 2);
+            let text: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text.as_array().unwrap().len(), hits);
+            assert!(blocks[1]["text"].as_str().unwrap().contains("1 of 2"));
+            assert!(!response.to_string().contains("other.md"));
+        }
+        let text = server.tool("search_text", json!({"query":"penguin"})).await;
+        assert_eq!(structured_result(&text)["results"][0]["path"], "other.md");
+        server.stop().await;
+        if let Some(child) = daemon.as_mut() {
+            child.kill().await.unwrap();
+            child.wait().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn hybrid_query_capacity_is_checked_before_empty_lexical_results() {
     let query = "missing ".repeat(200);
     let measured_tokens = tiktoken_rs::cl100k_base()
@@ -1653,6 +1853,22 @@ async fn hybrid_query_capacity_is_checked_before_empty_lexical_results() {
                     )),
                 "{mode}: {response}"
             );
+        }
+        for expression in ["private::term", "private (term)*^2", "private term^2*^2"] {
+            let invalid = server
+                .tool(
+                    "search_semantic",
+                    json!({"query":expression,"top_k":1,"lexical_prefetch":true}),
+                )
+                .await;
+            assert_eq!(invalid["error"]["code"], -32602, "{mode}: {invalid}");
+            assert!(
+                invalid["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("search_regex")
+            );
+            assert!(!invalid.to_string().contains("private"));
         }
         let valid = server
             .tool(

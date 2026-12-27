@@ -124,8 +124,7 @@ impl SourceSnapshot {
 
     pub fn body_range(&self) -> SourceRange {
         SourceRange {
-            start_byte: super::frontmatter::extract_raw_frontmatter(&self.content)
-                .map_or(0, |(_, offset)| offset),
+            start_byte: super::frontmatter::body_start(&self.content),
             end_byte: self.content.len(),
         }
     }

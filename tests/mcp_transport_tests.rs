@@ -192,6 +192,139 @@ async fn http_child_exit_reports_startup_diagnostics() {
 }
 
 #[tokio::test]
+async fn invalid_settings_refuse_startup_without_echoing_values() {
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    let vault = temporary_vault();
+    #[cfg(unix)]
+    let invalid_text = OsStr::from_bytes(b"test-secret\xff");
+    let cases = [
+        (
+            "OBSIDIAN_EMBEDDING_PROVIDER",
+            OsStr::new("test-secret"),
+            "local or api",
+        ),
+        (
+            "OBSIDIAN_TOOLS",
+            OsStr::new("test-secret,!note_write"),
+            "tool list",
+        ),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("NaN"), "finite"),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("1e40"), "finite"),
+        ("OBSIDIAN_HYBRID_ALPHA", OsStr::new("test-secret"), "finite"),
+        #[cfg(unix)]
+        ("OBSIDIAN_SEMANTIC_ALPHA", invalid_text, "UTF-8"),
+        #[cfg(unix)]
+        ("OBSIDIAN_TOOLS", invalid_text, "UTF-8"),
+        #[cfg(unix)]
+        ("OBSIDIAN_EMBEDDING_PROVIDER", invalid_text, "UTF-8"),
+        #[cfg(unix)]
+        ("OBSIDIAN_HTTP_HOST", invalid_text, "UTF-8"),
+    ];
+    for (name, value, diagnosis) in cases {
+        let output = timeout(
+            Duration::from_secs(10),
+            server_command(&vault)
+                .env(name, value)
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("invalid configuration must stop startup")
+        .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(name) && stderr.contains(diagnosis),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("test-secret"));
+        assert!(!vault.path().join(".obsidian-mcp").exists());
+    }
+}
+
+#[tokio::test]
+async fn semantic_alpha_takes_precedence_over_a_malformed_legacy_value() {
+    let vault = temporary_vault();
+    let mut command = server_command(&vault);
+    command
+        .env("OBSIDIAN_SEMANTIC_ALPHA", "0.5")
+        .env("OBSIDIAN_HYBRID_ALPHA", "invalid");
+    let responses = exchange_stdio(command, &legacy_stdio_messages(), false).await;
+    assert_legacy_stdio_results(&responses);
+}
+
+#[tokio::test]
+async fn rejected_replacements_leave_the_current_vault_running() {
+    let mut server = HttpServer::start("read").await;
+    let port = reqwest::Url::parse(&server.url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let candidate = temporary_vault();
+    let root = candidate.path();
+    let missing = root.join("missing");
+    let file = root.join("note.md");
+    let bad_ignore = temporary_vault();
+    let portable = bad_ignore.path().join(".obsidian-mcp");
+    std::fs::create_dir(&portable).unwrap();
+    std::fs::write(portable.join("ignore"), "[invalid\n").unwrap();
+    let bad_exclusion = ("OBSIDIAN_EXCLUDE_PATHS", "[invalid");
+    let remote = Some(std::path::Path::new("sftp://127.0.0.1:1/notes"));
+    let bad_interval = ("OBSIDIAN_SFTP_POLL_INTERVAL_SECS", "0");
+    #[cfg(has_embeddings)]
+    let use_embeddings = ("OBSIDIAN_EMBEDDINGS", "true");
+    let bad_filter = ("OBSIDIAN_TOOLS", "note_read,!note_write");
+    let bad_host = ("OBSIDIAN_HTTP_ALLOWED_HOSTS", "*");
+    let stdio_token = ("OBSIDIAN_ACCESS_TOKEN_FILE", "unused");
+    for (command, vault, home, settings) in [
+        ("serve", None, root, None),
+        ("restart", Some(missing.as_path()), root, None),
+        ("serve", Some(root), file.as_path(), None),
+        ("restart", Some(root), root, Some(bad_filter)),
+        ("serve", Some(root), root, Some(bad_host)),
+        ("restart", Some(root), root, Some(stdio_token)),
+        ("serve", Some(root), root, Some(bad_exclusion)),
+        ("restart", Some(bad_ignore.path()), root, None),
+        // A bad log directory prevents even a faulty preflight from starting SSH.
+        ("restart", remote, file.as_path(), Some(bad_interval)),
+        #[cfg(has_embeddings)]
+        ("serve", remote, file.as_path(), Some(use_embeddings)),
+        #[cfg(has_embeddings)]
+        ("serve", Some(root), root, Some(use_embeddings)),
+    ] {
+        let mut launcher = http_listening::isolated_command(env!("CARGO_BIN_EXE_obsidian-mcp"));
+        launcher
+            .args([command, "--host", "127.0.0.1", "--port", &port])
+            .args(vault)
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", home)
+            .env("LOCALAPPDATA", home)
+            .env("OBSIDIAN_SEMANTIC_MODE", "local")
+            .env("OBSIDIAN_EMBEDDING_BATCH_SIZE", "0")
+            .envs(settings);
+        let output = launcher.output().await.unwrap();
+        assert!(!output.status.success(), "{launcher:?}");
+        assert!(server.child.try_wait().unwrap().is_none(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("[invalid"));
+        if settings == Some(bad_interval) {
+            assert!(error.contains(bad_interval.0), "{error}");
+        }
+        #[cfg(has_embeddings)]
+        if settings == Some(use_embeddings) {
+            assert!(error.contains("OBSIDIAN_EMBEDDING_BATCH_SIZE"), "{error}");
+        }
+        assert!(!root.join(".obsidian-mcp").exists());
+    }
+    server.initialize("read").await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn invalid_lifecycle_options_leave_the_configured_listener_running() {
     let mut server = HttpServer::start("read").await;
     let endpoint = reqwest::Url::parse(&server.url).unwrap();
@@ -384,6 +517,52 @@ async fn legacy_http_preserves_sessions_and_result_shape() {
         std::fs::read_to_string(server.vault.path().join("note.md")).unwrap(),
         NOTE
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_tool_filters_stop_http_requests_before_dispatch() {
+    let server = HttpServer::start("full").await;
+    let response = server
+        .request(
+            "initialize",
+            legacy_stdio_messages()[0]["params"].clone(),
+            LEGACY,
+        )
+        .header("X-Obsidian-Tools", "note_read,!note_write")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key("Mcp-Session-Id"));
+
+    let session = server.initialize("full").await;
+    for version in [MODERN, LEGACY] {
+        for headers in [
+            &["note_read,!note_write"][..],
+            &["note_read!"],
+            &["full", "note_read"],
+        ] {
+            let mut request = server.request(
+                "tools/call",
+                json!({"name":"note_create","arguments":{"path":"forbidden.md","content":"no"}}),
+                version,
+            );
+            if version == LEGACY {
+                request = request.header("Mcp-Session-Id", &session);
+            }
+            for value in headers {
+                request = request.header("X-Obsidian-Tools", *value);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{version} {headers:?}"
+            );
+            assert!(!server.vault.path().join("forbidden.md").exists());
+        }
+    }
     server.stop().await;
 }
 
@@ -626,6 +805,112 @@ async fn exchange_stdio(mut command: Command, messages: &[Value], pipelined: boo
             .success()
     );
     responses
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn obsidian_launcher_gets_an_encoded_split_uri_and_no_mcp_streams() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let vault = temporary_vault();
+    let path = "Notes & plans/Stage #1.md";
+    std::fs::create_dir(vault.path().join("Notes & plans")).unwrap();
+    std::fs::write(vault.path().join(path), NOTE).unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let launcher = bin.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    std::fs::write(
+        &launcher,
+        r#"#!/bin/sh
+uri="$1"
+for stream in /dev/stdin /dev/stdout /dev/stderr; do
+    [ "$stream" -ef /dev/null ] || uri="inherited $stream"
+done
+printf '%s' "$uri" > "$RECEIPT"
+: > "$RECEIPT.done"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = server_command(&vault);
+    command
+        .env("PATH", bin.path())
+        .env("RECEIPT", bin.path().join("uri"))
+        .stderr(Stdio::piped());
+    let request = modern_stdio_request(
+        1,
+        "tools/call",
+        json!({"name":"open_in_obsidian", "arguments":{"path":path, "new_leaf":true}}),
+    );
+    let responses = exchange_stdio(command, &[request], false).await;
+    assert!(stdio_response(&responses, 1)["result"]["structuredContent"]["message"].is_string());
+    timeout(Duration::from_secs(5), async {
+        while !bin.path().join("uri.done").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let name = vault.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("uri")).unwrap(),
+        format!(
+            "obsidian://open?vault={name}&file=Notes%20%26%20plans%2FStage%20%231.md&paneType=split"
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_size_limit_rejects_writes_before_the_destination_changes() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    let vault = temporary_vault();
+    let mut command = server_command(&vault);
+    let mut limit = getrlimit(Resource::Fsize);
+    limit.current = Some(4096);
+    // SAFETY: only setrlimit runs between fork and exec in the test child.
+    unsafe {
+        command.pre_exec(move || setrlimit(Resource::Fsize, limit).map_err(Into::into));
+    }
+
+    let fits = "é".repeat(2048);
+    let oversized = format!("{fits}x");
+    let call = |id, name, path, content| {
+        modern_stdio_request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": {"path": path, "content": content}}),
+        )
+    };
+    let requests = [
+        call(1, "note_write", "note.md", &oversized),
+        call(2, "note_create", "pending/group/large.md", &oversized),
+        call(3, "note_insert", "note.md", &fits),
+        call(4, "note_write", "exact.md", &fits),
+    ];
+    let responses = exchange_stdio(command, &requests, false).await;
+    for id in 1..=3 {
+        let response = stdio_response(&responses, id);
+        assert_eq!(
+            response["error"]["data"]["kind"], "resource_limit",
+            "{response}"
+        );
+        assert_eq!(response["error"]["data"]["outcome"], "not_dispatched");
+    }
+    assert!(stdio_response(&responses, 4).get("result").is_some());
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("note.md")).unwrap(),
+        NOTE
+    );
+    assert!(!vault.path().join("pending").exists());
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("exact.md")).unwrap(),
+        fits
+    );
 }
 
 #[cfg(unix)]
@@ -907,6 +1192,11 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["outputSchema"]["type"], "object", "{name}");
+        if matches!(name, "search_text" | "search_regex") {
+            let group = &tool["inputSchema"]["properties"]["group_matches"];
+            assert_eq!(group["type"], "boolean");
+            assert_eq!(group["default"], false);
+        }
         jsonschema::meta::validate(&tool["inputSchema"]).unwrap();
         jsonschema::meta::validate(&tool["outputSchema"]).unwrap();
         jsonschema::validator_for(&tool["inputSchema"]).unwrap();
@@ -962,8 +1252,16 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
             json!({"action":"remove","path":"schema.md","key":"value"}),
         ),
         ("search_text", json!({"query":"Schema"})),
+        (
+            "search_text",
+            json!({"query":"Schema","group_matches":true}),
+        ),
         ("search_text", json!({"query":"doesnotexist"})),
         ("search_regex", json!({"pattern":"Schema"})),
+        (
+            "search_regex",
+            json!({"pattern":"(?i)schema","group_matches":true}),
+        ),
         ("search_metadata", json!({"type":"tag","tag":"schema"})),
         (
             "search_metadata",
@@ -1010,6 +1308,15 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
         assert!(response.get("error").is_none(), "{name}: {response}");
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         validate_output(tool, &response["result"]);
+        if arguments["group_matches"] == true {
+            let mut invalid = response["result"]["structuredContent"].clone();
+            let also = &invalid["results"][0]["matches"][0]["also"];
+            assert!(!also.as_array().unwrap().is_empty());
+            for positions in [json!([]), json!([{"line":0}])] {
+                invalid["results"][0]["matches"][0]["also"] = positions;
+                assert!(!jsonschema::is_valid(&tool["outputSchema"], &invalid));
+            }
+        }
         covered.insert(name);
     }
     assert_eq!(covered.len(), 17); // Desktop launch and semantic inference require separate fixtures.
@@ -1042,6 +1349,100 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
             response["result"].get("structuredContent").is_none(),
             "errors must not masquerade as successful output"
         );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn search_limits_apply_to_selected_snippets_across_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = "Intro\r\n🌱needle石\nβneedle!\n".to_owned() + &"needle\n".repeat(8191);
+    for path in ["a.md", "b.md"] {
+        std::fs::write(dir.path().join(path), &note).unwrap();
+    }
+    let server = HttpServer::start_with_vault("full", "127.0.0.1", dir, None).await;
+    for (name, mut args) in [
+        ("search_text", json!({"query":"needle","context_length":1})),
+        (
+            "search_regex",
+            json!({"pattern":"need.e","context_length":1}),
+        ),
+    ] {
+        let call = |args: &Value| {
+            server
+                .request("tools/call", json!({"name":name,"arguments":args}), MODERN)
+                .send()
+        };
+        let rejected = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(rejected["error"]["code"], -32602);
+        assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_matches_per_file")
+        );
+        assert!(rejected.get("result").is_none());
+
+        args["group_matches"] = json!(true);
+        let grouped = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(grouped["error"], rejected["error"]);
+        args["group_matches"] = json!(false);
+
+        args["max_matches_per_file"] = json!(0);
+        let invalid = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_matches_per_file")
+        );
+
+        args["max_matches_per_file"] = json!(2);
+        let response = rpc_response(call(&args).await.unwrap()).await;
+        let result = &response["result"];
+        let hits = result["structuredContent"]["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert_eq!(
+                hit["matches"],
+                json!([
+                    {"line":1, "context":"🌱needle石", "match_start":1, "match_end":7},
+                    {"line":2, "context":"βneedle!", "match_start":1, "match_end":7}
+                ])
+            );
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            result["structuredContent"]["results"]
+        );
+
+        args["group_matches"] = json!(true);
+        let disjoint = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(disjoint["result"], *result);
+        args["context_length"] = json!(2);
+        let grouped = rpc_response(call(&args).await.unwrap()).await;
+        let mut expected = result["structuredContent"]["results"].clone();
+        for hit in expected.as_array_mut().unwrap() {
+            hit["matches"] = json!([{
+                "line":1,"context":"\n🌱needle石\nβneedle!\n","match_start":2,"match_end":8,
+                "also":[{"line":2,"match_start":11,"match_end":17}]
+            }]);
+        }
+        assert_eq!(grouped["result"]["structuredContent"]["results"], expected);
+        let text = grouped["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+
+        // Under the match cap, each file fits separately but not together.
+        args["max_matches_per_file"] = json!(750);
+        args["context_length"] = json!(2000);
+        let rejected = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+        args["group_matches"] = json!(false);
+        let separate = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(separate["error"], rejected["error"]);
     }
     server.stop().await;
 }
@@ -1205,6 +1606,8 @@ async fn serve_and_restart_replace_the_selected_http_instance() {
             .env("LOCALAPPDATA", log_home.path())
             .env("OBSIDIAN_WATCH", "false")
             .env("OBSIDIAN_EMBEDDINGS", "false")
+            .env("OBSIDIAN_EMBEDDING_BATCH_SIZE", "0")
+            .env("OBSIDIAN_EXCLUDE_PATHS", "Archive/")
             .env("OBSIDIAN_SEMANTIC_MODE", "local")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

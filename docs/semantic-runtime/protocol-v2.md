@@ -66,7 +66,7 @@ Daemon-specific server errors:
 - `-32010` incompatible API version
 - `-32011` required capability unavailable
 - `-32020` daemon unavailable
-- `-32030` vault warming or degraded
+- `-32030` semantic index unavailable during warmup or degradation
 - `-32031` vault not attached
 - `-32040` bootstrap required
 
@@ -229,10 +229,9 @@ Response result:
 }
 ```
 
-Send exactly one selector. `index_scope` looks up an already active matching view, while `attachment_id` inspects that live holder. The response may include `last_error`. `ready` means a compatible snapshot is
-queryable; `phase` independently describes reconciliation as `warming`, `ready`,
-or `degraded`. Existing vectors may still need refresh, so `indexed_notes` is not
-a completed-work counter.
+Send exactly one selector. `index_scope` looks up an already active matching view, while `attachment_id` inspects that live holder. The response may include `last_error`.
+
+In both `ensure_vault` and `vault_status`, `ready` means a compatible snapshot can serve queries. The independent `phase` describes reconciliation and checkpoint publication as `warming`, `ready` or `degraded`. It can remain `warming` with `ready: true` and `pending_notes: 0` while a cache save completes. Existing vectors may still need refresh, so `indexed_notes` is not a completed-work counter.
 
 Counters remain note-based: `indexed_notes` counts complete committed note collections, and `pending_notes` counts distinct note paths. A note whose next revision has only some chunks computed remains pending; partial per-note collections are never published. Transient provider failures use the managed queue's backoff. Permanent input/configuration/resource failures remain visibly degraded until a new source generation or corrected owner configuration.
 
@@ -285,7 +284,8 @@ Response result:
 
 ```json
 {
-  "results": []
+  "results": [],
+  "coverage": { "total_notes": 0, "vector_notes": 0 }
 }
 ```
 
@@ -320,7 +320,8 @@ Response result:
 
 ```json
 {
-  "results": []
+  "results": [],
+  "coverage": { "total_notes": 0, "vector_notes": 0 }
 }
 ```
 
@@ -369,6 +370,10 @@ Any incompatible combination must fail fast at `health` with `-32010`.
 
 `search_semantic` and `search_hybrid` accept optional `allowed_paths`, an array of exact vault-relative index paths. Omission searches the attached indexing scope. An empty array permits no results. The daemon intersects request paths with that view before semantic ranking or lexical prefetch. A request can narrow its results without changing the attached view’s document permissions.
 
-An expired holder or unattached view returns `-32031` (`ERR_VAULT_NOT_ATTACHED`). Clients reattach with `ensure_vault` and may retry the query once. Warming or degraded contexts retain `-32030` (`ERR_VAULT_NOT_READY`) and their structured status; they must not trigger a competing local index.
+Both search methods return optional `coverage` alongside `results`. The daemon counts distinct paths in the intersection (`total_notes`) and captured entries for these paths (`vector_notes`) before prefetch, scoring or truncation. These counts describe the search snapshot, independent of checkpoint progress. Empty queries and a zero limit skip capture. Older daemons omit the counts.
+
+MCP checks that the hit count does not exceed `vector_notes`, that `vector_notes` does not exceed `total_notes`, and that the total fits the requested path set. It uses its own distinct requested path count as the denominator so a note missing from the daemon catalog is counted as missing. MCP exposes the counts only for incomplete coverage.
+
+An expired holder or unattached view returns `-32031` (`ERR_VAULT_NOT_ATTACHED`). Clients reattach with `ensure_vault` and may retry the query once. A warming or degraded index can serve queries while it has a queryable snapshot. Otherwise, a search that requires the index returns `-32030` (`ERR_VAULT_NOT_READY`) with structured status. This error must not trigger a competing local index.
 
 Health and shutdown remain available to old v2 maintenance clients. A content client requiring scoped indexing surfaces a capability error for an older external owner. A capability, policy or version failure cannot trigger a competing local index. After observing an owner with stricter rules than the local vault, MCP also refuses to widen its indexing policy following an outage.

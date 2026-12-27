@@ -22,8 +22,10 @@ Set `OBSIDIAN_EMBEDDING_API_PROFILE` in the daemon's launch environment for cust
 
 MCP `auto` and `daemon` modes keep local inference dormant while using the daemon.
 In `auto`, genuine daemon unavailability may activate a configured local backend;
-that fallback stays selected until MCP restarts. Warming and query timeouts do
-not activate local inference. `local` mode starts the in-process backend directly.
+that fallback stays selected until MCP restarts. Each in-flight request keeps
+its own daemon result, even if another request selects the local backend.
+Warming and query timeouts do not activate local inference. `local` mode starts
+the in-process backend directly.
 The existing daemon-call timeout is separate from the provider's API timeout and
 must accommodate slow query embedding when using a self-hosted endpoint.
 
@@ -143,7 +145,11 @@ The local backend uses its loaded tokenizer's effective input capacity, normally
 
 ### Requests and retries
 
-Request item, token and serialized-byte limits are enforced independently. Local inference dispatches at most 32 prepared inputs per request, with an aggregate token ceiling of 32 times the loaded per-input capacity. Reconciliation batch size continues to count notes; a note producing many chunks does not multiply the local inference request size. API-only builds include tokenizer support and use the external model without bundling ONNX or downloading model weights.
+The MCP server can retry the connection and the health probe before submitting a daemon search. Once a semantic or hybrid search starts writing to the connection, a timeout or transport failure ends that call. The daemon might already have submitted the query to the provider. An explicit unattached-vault reply still permits one reattachment and a fresh search on the replacement holder.
+
+Request item, token and serialized-byte limits apply independently. Local inference accepts at most 32 prepared inputs per request, with an aggregate token ceiling of 32 times the loaded per-input capacity. Reconciliation batch size counts notes. A long note can span several requests.
+
+Local indexing groups consecutive inputs to limit padding. It targets at most 2,048 token positions per request, counted as the longest input length times the number of inputs. A longer valid input runs alone. Dynamically quantized models keep their existing grouping because their values depend on the other inputs in the batch. API requests follow their provider limits. API-only builds include tokenizer support and use the external model without bundling ONNX or downloading model weights.
 
 API dimension probes and search queries retry transient transport failures, HTTP 429 and server errors for at most four attempts within one `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` budget, including queueing, waits and requests. Numeric `Retry-After` delays are honored only when another attempt fits that budget; otherwise the request fails with its cause. Permanent HTTP errors and complete invalid responses are not retried; an incomplete response body remains a transport failure. Document requests make one attempt per dispatch; the indexing coordinator owns their backoff and retained progress, waiting at least as long as any numeric provider retry delay. Transient source-read and validated local-inference failures also use managed backoff. Invalid source, configuration and resource failures remain explicit until the source or owner configuration changes. Provider query failures do not select a competing local owner.
 
@@ -156,6 +162,8 @@ Embedding cache schema 2 records complete per-note collections, exact source rev
 A cached note is reused only with a matching backend, canonical model, vector dimension, tokenizer fingerprint, effective input capacity, preparation/partition policy, request parameters and, for API backends, the endpoint fingerprint. Schema-1 prefix embeddings are rebuilt automatically from notes rather than relabeled as complete coverage. The first rebuild embeds more text and may increase API requests, token use and cache size. A partition policy update triggers re-embedding of each affected scope, including notes with unchanged source.
 
 The local checkpoint is `{mcp_data}/embeddings/scopes/<scope_id>/embeddings.bin`. The daemon checkpoint is `<semantic-home>/vaults/<vault_id>/scopes/<scope_id>/embeddings.bin`. Scoped indexes rebuild from permitted notes on first use and leave unscoped files intact. Checkpoints contain complete note collections, including while the whole vault is still reconciling.
+
+A store change and its pending checkpoint become visible together. The phase stays `warming` while publication is pending, or `degraded` on error. Search can use a queryable snapshot throughout. Only the coordinator writes the store and clears the pending checkpoint after successful publication. Retirement can cancel unfinished work. A `ready` observation covers the reconciled store at that instant, excluding later changes and independent writers.
 
 Compatible cached notes whose complete raw source revision is unchanged skip preparation, tokenization and inference. Changed notes reuse exact unchanged chunk inputs while refreshing source revisions and ranges. A later request failure preserves the previous complete note collection. Supported resource limits produce explicit failures and preserve the prior complete note collection; they never turn oversized input into a partially complete success.
 
@@ -175,11 +183,14 @@ Reconciliation publishes one complete note revision at a time, and note-level st
 | Prepared title/heading context prefix per chunk | 16 KiB; mandatory context that leaves no model capacity is an error |
 | Advancing-boundary search when an initial split cannot fit | 4,096 candidate probes; failure is explicit rather than dropping source |
 | Serialized embedding request | 16 MiB, in addition to the backend's input/item/aggregate-token limits |
+| Successful embedding API response | 128 KiB plus 256 bytes per input and 32 bytes per expected vector component. Metadata and whitespace count toward the limit. The decoder requires one vector per input and checks each vector's dimension as it reads. The first probe allows up to 65,536 components. |
 | Coordinator-owned unpublished preparation and staging | 64 MiB per runtime for owned source/prepared/staged/output buffers, vectors and parser-output collections, including preparation/publication reservations; paused drafts may be evicted and rebuilt to admit other work |
 | Serialized embedding cache | 1 GiB; at most 1,000,000 notes and 1,000,000 total chunks; loading also limits notes to the current visible count plus 1,024 reconciliation entries |
 | Cached note path, note metadata and vectors | 16 KiB path; 64 KiB title/tag UTF-8 text and 4,096 tags per note; vector dimension at most 65,536 |
 | Bounded source page | 64 KiB returned content by default, at most 256 KiB |
 | Heading projection | 100 headings/64 KiB serialized projection by default; at most 1,000 headings/256 KiB per page; heading display previews at most 256 characters |
+
+The API response limit applies to a single request and uses the number of inputs actually sent. A declared or streamed body over the limit fails without a retry. An interrupted read below the limit remains a transient failure. The API response buffer is separate from the coordinator's staging budget.
 
 Source/page budgets count UTF-8 bytes, not tokens. Projection byte budgets count the compact projection object. Neither is a total MCP wire-size guarantee because text and structured output can duplicate and escape content. The staging bound covers application-owned coordinator allocations. Private pulldown-cmark, YAML and tokenizer temporary arenas receive bounded inputs/structure, but their APIs do not expose an allocator budget; those internals and ONNX workspaces are outside this cap. It is not a total process-RSS limit. API-profile files are separately capped at 1 MiB and tokenizer exports at 64 MiB. These fixed resource ceilings do not select a chunking mode or override the selected model's exact token capacity.
 

@@ -118,6 +118,7 @@ pub(crate) fn plan_batch(
     policy: &EmbeddingInputPolicy,
     limits: EmbeddingRequestLimits,
     empty_request_bytes: usize,
+    padded_token_budget: Option<usize>,
     mut count: impl FnMut(&str) -> VaultResult<usize>,
 ) -> VaultResult<usize> {
     if texts.is_empty() {
@@ -129,10 +130,19 @@ pub(crate) fn plan_batch(
         ));
     }
     let mut total_tokens = 0usize;
+    let mut longest = 0usize;
     let mut request_bytes = empty_request_bytes;
     let mut accepted = 0usize;
     for text in texts.iter().take(limits.max_inputs) {
         let tokens = validate_input(text, policy, &mut count)?;
+        // Local inference pads every row to the longest input. A single
+        // valid input can always run alone, even for long-context models.
+        longest = longest.max(tokens);
+        if accepted > 0
+            && padded_token_budget.is_some_and(|budget| longest > budget / (accepted + 1))
+        {
+            break;
+        }
         let encoded_len = serialized_input_len(text)?;
         let next_tokens = total_tokens.checked_add(tokens).ok_or_else(|| {
             VaultError::EmbeddingConfiguration("embedding request token count overflow".into())
@@ -200,7 +210,7 @@ pub(crate) fn validate_batch(
     empty_request_bytes: usize,
     count: impl FnMut(&str) -> VaultResult<usize>,
 ) -> VaultResult<()> {
-    let accepted = plan_batch(texts, policy, limits, empty_request_bytes, count)?;
+    let accepted = plan_batch(texts, policy, limits, empty_request_bytes, None, count)?;
     if accepted != texts.len() {
         return Err(VaultError::SemanticResourceLimit {
             resource: "embedding request inputs".into(),
@@ -274,11 +284,7 @@ impl ApiInputContract {
         let actual_base = normalize_api_base(base)?;
         let (tokenizer, capacity, revision, request) = if let Some(path) = profile_path {
             let bytes = read_bounded(path, MAX_PROFILE_BYTES, "embedding API profile")?;
-            let profile: ApiProfile = serde_json::from_slice(&bytes).map_err(|error| {
-                VaultError::EmbeddingConfiguration(format!(
-                    "invalid embedding API profile: {error}"
-                ))
-            })?;
+            let profile: ApiProfile = parse_api_json(bytes, "embedding API profile")?;
             if profile.version != 1 || profile.profile_revision.trim().is_empty() {
                 return Err(VaultError::EmbeddingConfiguration(
                     "embedding API profile requires version 1 and a nonempty profile_revision"
@@ -318,11 +324,7 @@ impl ApiInputContract {
                             "embedding tokenizer SHA-256 mismatch or invalid digest".into(),
                         ));
                     }
-                    let tokenizer = tokenizers::Tokenizer::from_bytes(bytes).map_err(|error| {
-                        VaultError::EmbeddingConfiguration(format!(
-                            "invalid embedding tokenizer: {error}"
-                        ))
-                    })?;
+                    let tokenizer = parse_api_json(bytes, "embedding tokenizer")?;
                     TokenCounter::hugging_face(tokenizer, add_special_tokens)?
                 }
             };
@@ -445,6 +447,22 @@ fn digest_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "embeddings-api")]
+fn parse_api_json<T: serde::de::DeserializeOwned>(
+    bytes: Vec<u8>,
+    resource: &str,
+) -> VaultResult<T> {
+    // Parser messages can include private field names or values in vault status.
+    serde_json::from_slice(&bytes).map_err(|error| {
+        VaultError::EmbeddingConfiguration(format!(
+            "invalid {resource} ({:?}) at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ))
+    })
+}
+
+#[cfg(feature = "embeddings-api")]
 fn read_bounded(path: &Path, limit: usize, resource: &str) -> VaultResult<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|error| {
@@ -501,11 +519,11 @@ mod tests {
             max_request_bytes: 100,
         };
         assert_eq!(
-            plan_batch(&["a b c", "d e", "f"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a b c", "d e", "f"], &policy(), limits, 2, None, count).unwrap(),
             2
         );
         assert_eq!(
-            plan_batch(&["a b c", "d e f"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a b c", "d e f"], &policy(), limits, 2, None, count).unwrap(),
             1
         );
         let limits = EmbeddingRequestLimits {
@@ -513,10 +531,10 @@ mod tests {
             ..limits
         };
         assert_eq!(
-            plan_batch(&["a", "b"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a", "b"], &policy(), limits, 2, None, count).unwrap(),
             1
         );
-        assert!(plan_batch(&["\"\"\""], &policy(), limits, 2, count).is_err());
+        assert!(plan_batch(&["\"\"\""], &policy(), limits, 2, None, count).is_err());
     }
 
     #[test]
@@ -529,7 +547,7 @@ mod tests {
             max_request_bytes: 32,
         };
         assert!(matches!(
-            plan_batch(&[&text], &policy(), limits, 2, count),
+            plan_batch(&[&text], &policy(), limits, 2, None, count),
             Err(VaultError::SemanticResourceLimit { resource, actual, limit: 32 })
                 if resource == "embedding request bytes" && actual == 6 * 65_536 + 4
         ));
@@ -631,6 +649,25 @@ mod tests {
 
     #[cfg(feature = "embeddings-api")]
     #[test]
+    fn malformed_api_profile_reports_position_without_field_names_or_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        for value in [
+            serde_json::json!({"test-secret":true}),
+            serde_json::json!({"version":"test-secret"}),
+        ] {
+            std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            let error = ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("invalid embedding API profile"));
+            assert!(error.to_string().contains("line 2 column"));
+            assert!(!format!("{error:?}").contains("test-secret"));
+        }
+    }
+
+    #[cfg(feature = "embeddings-api")]
+    #[test]
     fn request_settings_cannot_alias_a_profile_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
@@ -677,5 +714,16 @@ mod tests {
         profile["tokenizer"]["sha256"] = "0".repeat(64).into();
         std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
         assert!(ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path)).is_err());
+
+        let invalid = br#"{"version":"test-secret"}"#;
+        std::fs::write(dir.path().join("tokenizer.json"), invalid).unwrap();
+        profile["tokenizer"]["sha256"] = digest_hex(invalid).into();
+        std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let error = ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("invalid embedding tokenizer"));
+        assert!(error.to_string().contains("line 1 column"));
+        assert!(!format!("{error:?}").contains("test-secret"));
     }
 }

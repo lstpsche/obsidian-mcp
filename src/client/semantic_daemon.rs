@@ -266,6 +266,7 @@ impl SemanticDaemonClient {
     ) -> VaultResult<SearchResult> {
         self.search(attachment, query, top_k, include_content, None, None)
             .await
+            .map(SearchResult::from)
     }
 
     pub async fn search_hybrid(
@@ -286,6 +287,7 @@ impl SemanticDaemonClient {
             Some((prefetch, alpha)),
         )
         .await
+        .map(SearchResult::from)
     }
 
     /// Both direct calls and MCP queries route to the held view. MCP also
@@ -298,7 +300,7 @@ impl SemanticDaemonClient {
         include_content: bool,
         allowed_paths: Option<&[String]>,
         hybrid: Option<(usize, f32)>,
-    ) -> VaultResult<SearchResult> {
+    ) -> VaultResult<crate::models::SemanticPage<protocol::SemanticHit>> {
         let attachment_id = attachment.result.attachment_id.clone();
         let vault_root = attachment.root.clone();
         let query = query.to_owned();
@@ -353,7 +355,11 @@ impl SemanticDaemonClient {
     ) -> VaultResult<(R, DaemonStream)> {
         let mut retries = 0;
         loop {
-            let result = self.call_once(method, &params).await;
+            let mut query_started = false;
+            let result = self.call_once(method, &params, &mut query_started).await;
+            if query_started {
+                return result;
+            }
             match result {
                 Err(error) if retries < self.inner.policy.retries && is_retryable_error(&error) => {
                     retries += 1;
@@ -370,6 +376,7 @@ impl SemanticDaemonClient {
         &self,
         method: &str,
         params: &impl Serialize,
+        query_started: &mut bool,
     ) -> VaultResult<(R, DaemonStream)> {
         let connect_and_send = async {
             let mut stream = self.connect().await?;
@@ -388,6 +395,9 @@ impl SemanticDaemonClient {
                 *self.inner.health.lock().await = Some(health);
                 accepted?;
             }
+            // A timeout can drop this future after the daemon has the query.
+            // Retrying then could start a second billable provider request.
+            *query_started = matches!(method, "search_semantic" | "search_hybrid");
             let id = self.send_request(&mut stream, method, params).await?;
             Ok((stream, id))
         };
@@ -951,6 +961,55 @@ mod tests {
             health.is_ok(),
             "call should eventually succeed with retries"
         );
+    }
+
+    #[tokio::test]
+    async fn queries_retry_a_lost_probe_but_never_replay_a_submitted_search() {
+        for (method, lose_reply) in [("search_semantic", true), ("search_hybrid", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("semanticd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let client = SemanticDaemonClient::new(
+                IpcEndpoint::UnixSocket(socket),
+                DaemonConnectPolicy {
+                    timeout: Duration::from_secs(1),
+                    retries: 2,
+                    retry_backoff: Duration::ZERO,
+                },
+            );
+            let mut submitted = false;
+            let server = async {
+                // Close the first health probe. The client must reconnect.
+                let (stream, _) = listener.accept().await.unwrap();
+                let probe = crate::test_daemon_rpc::request(&mut BufReader::new(stream)).await;
+                assert_eq!(probe["method"], "health");
+
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let query = crate::test_daemon_rpc::scoped_request(
+                    &mut BufReader::new(reader),
+                    &mut writer,
+                )
+                .await;
+                assert_eq!(query["method"], method);
+                submitted = true;
+                if lose_reply {
+                    drop(writer);
+                }
+                // A missing reply or a held reply must end this call without reconnecting.
+                listener.accept().await.unwrap();
+            };
+            let result = tokio::select! {
+                reply = client.call::<_, Value>(method, json!({})) => reply,
+                _ = server => panic!("{method} was retried after submission"),
+            };
+            assert!(submitted);
+            if lose_reply {
+                assert!(matches!(result, Err(VaultError::DaemonIpc(_))));
+            } else {
+                assert!(matches!(result, Err(VaultError::DaemonTimeout { .. })));
+            }
+        }
     }
 
     #[tokio::test]

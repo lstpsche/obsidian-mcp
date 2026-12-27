@@ -1,4 +1,4 @@
-//! Vault layer — pure filesystem operations on an Obsidian vault.
+//! Vault layer for a local or remote folder of Markdown notes.
 //!
 //! Knows nothing about MCP; provides the data model and I/O primitives
 //! that tool handlers delegate to.
@@ -39,10 +39,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use storage::{SourceStatus, Storage};
+use storage::{SourceStatus, Storage, native as source_work};
 
-use chrono::{Local, NaiveDate};
 use futures_util::{FutureExt, StreamExt, stream};
+use jiff::{ZonedDateTime, civil::Date};
 use notify_debouncer_mini::Debouncer;
 
 use crate::access::ReadScope;
@@ -50,12 +50,15 @@ use crate::access::store::AuthorizedClient;
 use crate::config::Config;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    DocumentMap, FileStat, NoteMetadata, NotePeriod, PatchRequest, SearchField, SearchMatch,
-    SearchResult, VaultStats, WikiLink,
+    DocumentMap, FileStat, NoteMetadata, NotePeriod, PatchRequest, SearchField, SearchResult,
+    VaultStats, WikiLink,
 };
+#[cfg(has_embeddings)]
+use crate::models::{SemanticCoverage, SemanticPage};
 
 use self::exclude::ExcludeSet;
 use self::index::VaultIndex;
+use self::search_utils::{LexicalResult, SnippetBudget, Snippets};
 use self::tantivy_index::TantivyIndex;
 use self::watcher::ChangeWatcher;
 
@@ -70,12 +73,61 @@ type EmbeddingLoaderFuture = std::pin::Pin<
 #[cfg(not(has_embeddings))]
 type EmbeddingLoaderFuture = ();
 
-async fn source_work<T: Send + 'static>(
-    work: impl FnOnce() -> VaultResult<T> + Send + 'static,
-) -> VaultResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| VaultError::Other(format!("source processing task failed: {error}")))?
+fn private_read_error(path: &Path, error: VaultError) -> VaultError {
+    match error {
+        VaultError::NoteNotFound(_)
+        | VaultError::DirectoryNotFound(_)
+        | VaultError::AccessDenied { .. }
+        | VaultError::SemanticResourceLimit { .. } => VaultError::NoteNotFound(path.to_owned()),
+        #[cfg(unix)]
+        VaultError::Io(ref io) if io.raw_os_error() == Some(libc::ELOOP) => {
+            VaultError::NoteNotFound(path.to_owned())
+        }
+        VaultError::Io(ref io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            VaultError::NoteNotFound(path.to_owned())
+        }
+        other => other,
+    }
+}
+
+/// Only skip an indexed native key when it vanished or changed type. A read
+/// failure on a selected note would otherwise look like a successful search.
+fn skip_changed_search_candidate(path: &Path, error: VaultError) -> VaultResult<()> {
+    use crate::error::StorageErrorKind;
+    use std::io::ErrorKind;
+
+    if fs::skip_changed_entry(&error) {
+        return Ok(());
+    }
+    let VaultError::Io(source) = error else {
+        return Err(error);
+    };
+    let kind = match source.kind() {
+        ErrorKind::InvalidData => StorageErrorKind::InvalidSource,
+        ErrorKind::PermissionDenied => StorageErrorKind::PermissionDenied,
+        _ => StorageErrorKind::Unavailable,
+    };
+    // Preserve native diagnostics, but never echo arbitrary decoder text.
+    let message = match source.kind() {
+        ErrorKind::InvalidData => "note is not valid UTF-8".to_owned(),
+        _ if source.raw_os_error().is_some() => source.to_string(),
+        kind => kind.to_string(),
+    };
+    Err(VaultError::storage(
+        "read",
+        path.to_string_lossy(),
+        kind,
+        message,
+    ))
 }
 
 async fn read_search_matches(
@@ -83,52 +135,36 @@ async fn read_search_matches(
     path: &Path,
     max_bytes: Option<usize>,
     regex: regex::Regex,
-    context_len: usize,
+    mut snippets: SnippetBudget,
     reservation: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> VaultResult<Vec<SearchMatch>> {
+) -> VaultResult<Snippets> {
+    // Admission may have waited for buffers. Once sent, finish the whole read.
+    snippets.check_cancelled()?;
     let read = match max_bytes {
         Some(max_bytes) => batch.read_exact_bounded(path, max_bytes).await,
         None => batch.read_observed(path).await,
     };
     let content = match read {
         Ok(content) => content,
-        Err(error) if error.is_not_found() || matches!(batch, storage::ObservedBatch::Local(_)) => {
-            return Ok(Vec::new());
+        Err(error) if matches!(batch, storage::ObservedBatch::Local(_)) => {
+            skip_changed_search_candidate(path, error)?;
+            return Ok(Snippets::default());
         }
+        Err(error) if error.is_not_found() => return Ok(Snippets::default()),
         Err(error) => return Err(error),
     };
     source_work(move || {
         let _reservation = reservation;
-        Ok(match_source_content(&content, &regex, context_len))
+        snippets.find_matches(&content, &regex)
     })
     .await
-}
-
-fn match_source_content(
-    content: &str,
-    regex: &regex::Regex,
-    context_len: usize,
-) -> Vec<SearchMatch> {
-    regex
-        .find_iter(content)
-        .map(|matched| {
-            let (context, match_start, match_end, line) =
-                index::extract_match_context(content, matched.start(), matched.end(), context_len);
-            SearchMatch {
-                line,
-                context,
-                match_start,
-                match_end,
-            }
-        })
-        .collect()
 }
 
 fn listing_bound_exceeded<T>(read: &VaultResult<T>) -> bool {
     matches!(
         read,
-        Err(VaultError::SemanticResourceLimit { limit, .. })
-            if *limit < storage::sftp::MAX_READ_BYTES
+        Err(error @ VaultError::SemanticResourceLimit { limit, .. })
+            if *limit < storage::sftp::MAX_READ_BYTES && !error.is_search_result_limit()
     )
 }
 
@@ -376,14 +412,42 @@ fn optional_cell<T>(value: Option<T>) -> OnceLock<T> {
     }
 }
 
-/// Indexed fields used by bulk vault listings.
-pub(crate) struct NoteListMetadata {
-    pub(crate) title: String,
-    pub(crate) tags: Vec<String>,
-    pub(crate) stat: FileStat,
-}
-
 impl Vault {
+    /// Check the source settings needed at startup without creating state,
+    /// connecting to SFTP, starting inference or building an index.
+    /// Call after selecting the source and access profile. Set `authenticated`
+    /// when opening with [`Self::open_authenticated`].
+    pub fn validate_startup(config: &Config, authenticated: bool) -> VaultResult<()> {
+        if config.sftp_location()?.is_some() {
+            ExcludeSet::build(config.exclude_patterns.clone())?;
+            crate::config::source::SftpSettings::from_env()?;
+        } else {
+            let root = Self::local_root(config, authenticated)?;
+            // Startup creates .obsidian-mcp before resolving machine data. Even a
+            // missing alias can become valid then, so check only existing roots.
+            let machine = match config.mcp_data_dir.as_deref() {
+                Some(path) if path.try_exists()? => Some(path),
+                _ => None,
+            };
+            data::effective_policy(&root, machine, &config.exclude_patterns)?;
+        }
+        // Authenticated owners prepare embeddings later for each read policy.
+        #[cfg(has_embeddings)]
+        if config.embeddings && !authenticated {
+            crate::config::embedding_batch_size_from_env().map_err(VaultError::Embedding)?;
+        }
+        Ok(())
+    }
+
+    fn local_root(config: &Config, authenticated: bool) -> VaultResult<fs::VaultRoot> {
+        let root = fs::VaultRoot::open(&config.vault_path)?;
+        Ok(if authenticated {
+            root.restricted_content()
+        } else {
+            root
+        })
+    }
+
     /// Open a vault: validate the path, build the index, and optionally start the watcher.
     pub async fn open(config: &Config) -> VaultResult<Self> {
         Self::open_inner(config, None, true, None).await
@@ -412,18 +476,20 @@ impl Vault {
         if let Some(location) = config.sftp_location()? {
             return Self::open_remote(config, location).await;
         }
-        let filesystem = fs::VaultRoot::open(&config.vault_path)?;
-        let filesystem = if authenticated_config.is_some() {
-            filesystem.restricted_content()
-        } else {
-            filesystem
-        };
+        let filesystem = Self::local_root(config, authenticated_config.is_some())?;
         let root = filesystem.path().to_path_buf();
         let (data, exclude) = data::initialize(
             &filesystem,
             config.mcp_data_dir.as_deref(),
             &config.exclude_patterns,
         )?;
+        // Apply delegated-file admission to indexing, the watcher and inference
+        // as well as direct audience reads.
+        let filesystem = if exclude.private_memory() {
+            filesystem.restricted_content()
+        } else {
+            filesystem
+        };
         let mcp_home = root.join(".obsidian-mcp");
         let mcp_data = data.path();
         let exclude = Arc::new(exclude);
@@ -592,10 +658,10 @@ impl Vault {
                 })?,
                 None => lock.await,
             }?;
-            let retained = vault.clone();
-            let result = storage::with_source_deadline(deadline, operation(vault.clone())).await;
-            if let Err(error) = &result {
-                retained.reconcile_after_mutation_error(error);
+            let mut result =
+                storage::with_source_deadline(deadline, operation(vault.clone())).await;
+            if let Err(error) = &mut result {
+                vault.reconcile_after_mutation_error(error).await;
             }
             result
         });
@@ -621,9 +687,6 @@ impl Vault {
             )
             .with_mutation_outcome(crate::error::MutationOutcome::Committed);
         }
-        if !self.is_remote() {
-            return error;
-        }
         let kind = match &error {
             VaultError::Storage { kind, .. } => *kind,
             VaultError::FrontmatterParse { .. }
@@ -645,16 +708,33 @@ impl Vault {
         }
     }
 
-    fn reconcile_after_mutation_error(&self, error: &VaultError) {
-        if !self.is_remote()
+    async fn reconcile_after_mutation_error(&self, error: &mut VaultError) {
+        use crate::error::{MutationOutcome, StorageErrorKind};
+
+        let VaultError::Storage {
+            kind,
+            outcome,
+            path,
+            message,
+            ..
+        } = error
+        else {
+            return;
+        };
+        if !self.is_remote() {
+            // A native write carries the exact physical key opened for mutation.
+            // Refresh it under the same mutex, even when watching is disabled.
+            if *outcome == MutationOutcome::Unknown
+                && let Err(repair) = self.reindex(Path::new(path)).await
+            {
+                message.push_str(&format!(" Index refresh failed: {repair}"));
+            }
+            return;
+        }
+        if *kind == StorageErrorKind::IdentityChanged
             || !matches!(
-                error,
-                VaultError::Storage {
-                    kind,
-                    outcome: crate::error::MutationOutcome::Unknown
-                        | crate::error::MutationOutcome::Committed,
-                    ..
-                } if *kind != crate::error::StorageErrorKind::IdentityChanged
+                outcome,
+                MutationOutcome::Unknown | MutationOutcome::Committed
             )
         {
             return;
@@ -769,6 +849,13 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_is_file(path).await;
         }
+        if self.read_scope.is_some() {
+            return match self.read_private(path).await {
+                Ok(_) => Ok(true),
+                Err(error) if error.is_not_found() => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         self.storage().await?.is_file(path).await
     }
     fn require_catalog(&self) -> VaultResult<()> {
@@ -802,11 +889,25 @@ impl Vault {
         F: FnOnce(Vault) -> VaultResult<T> + Send + 'static,
     {
         let vault = self.clone();
-        if self.is_authenticated() {
+        if self.is_scoped() {
             source_work(move || work(vault)).await
         } else {
             work(vault)
         }
+    }
+
+    /// Compute one result from a single authorized catalog observation.
+    pub(crate) async fn with_catalog_index<T, F>(&self, work: F) -> VaultResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&VaultIndex) -> VaultResult<T> + Send + 'static,
+    {
+        let vault = self.clone();
+        source_work(move || {
+            vault.require_catalog()?;
+            work(&vault.read_index())
+        })
+        .await
     }
 
     async fn require_catalog_async(&self) -> VaultResult<()> {
@@ -1000,7 +1101,7 @@ impl Vault {
                             }
                             .into();
                             s.error = catalog_error;
-                            s.last_scan = Some(chrono::Utc::now());
+                            s.last_scan = Some(jiff::Timestamp::now());
                             if full {
                                 s.last_verification = s.last_scan
                             }
@@ -1132,9 +1233,7 @@ impl Vault {
                 .ok_or_else(|| VaultError::InvalidPath("invalid checkpoint path".into()))?,
         )?;
         let storage = Storage::Sftp(remote);
-        let mut index = VaultIndex::for_source(Arc::clone(&policy));
-        index.begin_source_batch();
-        *self.write_index() = index;
+        *self.write_index() = VaultIndex::for_source(Arc::clone(&policy));
         let _ = self.inner.exclude.set(policy);
         let _ = self.inner.mcp_data.set(base.join(&relative));
         #[cfg(has_embeddings)]
@@ -1514,7 +1613,7 @@ impl Vault {
     async fn expand_template(
         &self,
         template_path: &Path,
-        date: &NaiveDate,
+        date: &Date,
         title: &str,
     ) -> VaultResult<String> {
         let path = if self.is_remote() && path::logical_extension(template_path).is_none() {
@@ -1677,69 +1776,105 @@ impl Vault {
             return self.check_access_result(path).await;
         }
         if self.read_scope.is_some() {
-            self.read_source_snapshot(path)
-                .await?
-                .check_revision(path, Some(revision))?;
+            self.read_private_ranked(path, revision).await?;
         }
         Ok(())
     }
 
-    #[cfg(has_embeddings)]
-    fn check_scoped_revision_native(&self, path: &Path, revision: &str) -> VaultResult<()> {
-        let raw = self.read_scoped_native(path, Some(source::MAX_SOURCE_BYTES))?;
-        source::SourceSnapshot::new(raw).check_revision(path, Some(revision))?;
-        Ok(())
+    /// A scored key is physical. Check origin and revision on the exact bytes
+    /// used for the result, without disclosing a replacement's revision.
+    async fn read_private_ranked(
+        &self,
+        path: &Path,
+        revision: &str,
+    ) -> VaultResult<source::SourceSnapshot> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        let revision = revision.to_owned();
+        source_work(move || {
+            let (raw, _) = vault.read_private_observed(&path, Some(source::MAX_SOURCE_BYTES))?;
+            let snapshot = source::SourceSnapshot::new(raw);
+            if snapshot.source_revision != revision {
+                return Err(VaultError::NoteNotFound(path));
+            }
+            Ok(snapshot)
+        })
+        .await
     }
 
     fn read_scoped_native(&self, path: &Path, max_bytes: Option<usize>) -> VaultResult<String> {
         if self.is_authenticated() {
             return self.read_access_native(path, max_bytes);
         }
-        self.check_scope_path(path)?;
-        let filesystem = self.inner.filesystem.as_ref().ok_or_else(|| {
+        self.read_private_native(path, max_bytes)
+            .map(|(_, raw, _)| raw)
+    }
+
+    fn private_source(&self) -> VaultResult<(&ReadScope, fs::VaultRoot)> {
+        let scope = self
+            .read_scope
+            .as_deref()
+            .ok_or_else(|| VaultError::Authorization("private memory scope is missing".into()))?;
+        let root = self.inner.filesystem.as_ref().ok_or_else(|| {
             VaultError::Other("private memory scopes require a local vault".into())
         })?;
-        let actual = filesystem.resolve_existing(path)?.relative;
-        self.check_scope_path(&actual)?;
-        let content = match max_bytes {
-            Some(max_bytes) => filesystem.read_exact_bounded(&actual, max_bytes)?,
-            None => filesystem.read_observed(&actual)?,
-        };
-        self.check_content_scope(&actual, &content)?;
-        Ok(content)
+        Ok((scope, root.restricted_content()))
     }
 
-    fn check_scope_path(&self, path: &Path) -> VaultResult<()> {
-        if self
-            .read_scope
-            .as_ref()
-            .is_some_and(|scope| !scope.allows_path(path))
-        {
-            return Err(VaultError::NoteNotFound(path.to_owned()));
+    /// Check the caller spelling, native entry and physical target. Until the
+    /// exact origin is known, conceal alias targets and content diagnostics.
+    fn read_private_native(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<(PathBuf, String, FileStat)> {
+        let (scope, root) = self.private_source()?;
+        let hidden = || VaultError::NoteNotFound(path.to_owned());
+        if !scope.allows_path(path) {
+            return Err(hidden());
         }
-        Ok(())
+        let conceal = |error| private_read_error(path, error);
+        let (requested, resolved) = root.resolve_access_existing(path).map_err(conceal)?;
+        if !scope.allows_path(&requested) {
+            return Err(hidden());
+        }
+        let actual = resolved.relative;
+        let (content, stat) = self
+            .read_private_observed(&actual, max_bytes)
+            .map_err(conceal)?;
+        Ok((actual, content, stat))
     }
 
-    fn check_content_scope(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let Some(scope) = &self.read_scope else {
-            return Ok(());
-        };
-        let metadata = frontmatter::parse_frontmatter(content)
-            .map_err(|_| VaultError::NoteNotFound(path.to_owned()))?;
-        if scope.expires_at <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0
-            || !scope.allows_path(path)
+    /// Index keys are already physical. Never re-resolve them after a rename
+    /// or let a replacement alias borrow the former key's eligibility.
+    fn read_private_observed(
+        &self,
+        path: &Path,
+        max_bytes: Option<usize>,
+    ) -> VaultResult<(String, FileStat)> {
+        let (scope, root) = self.private_source()?;
+        let hidden = || VaultError::NoteNotFound(path.to_owned());
+        if !scope.allows_path(path) {
+            return Err(hidden());
+        }
+        let (content, stat) = match max_bytes {
+            Some(limit) => root.read_exact_bounded_with_stat(path, limit),
+            None => root.read_observed_with_stat(path),
+        }
+        .map_err(|error| private_read_error(path, error))?;
+        let metadata = frontmatter::parse_frontmatter(&content).map_err(|_| hidden())?;
+        if scope.expires_at <= jiff::Timestamp::now().as_millisecond() as f64 / 1000.0
             || !scope.allows_frontmatter(metadata.as_ref())
         {
-            return Err(VaultError::NoteNotFound(path.to_owned()));
+            return Err(hidden());
         }
-        Ok(())
+        Ok((content, stat))
     }
 
-    async fn check_read_scope(&self, path: &Path) -> VaultResult<()> {
-        if self.read_scope.is_none() {
-            return Ok(());
-        }
-        self.read_note(path).await.map(|_| ())
+    async fn read_private(&self, path: &Path) -> VaultResult<(PathBuf, String, FileStat)> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        source_work(move || vault.read_private_native(&path, None)).await
     }
 
     /// Vault root path (canonicalized).
@@ -1783,7 +1918,12 @@ impl Vault {
         }
     }
 
+    /// Private queries build their lexical index from the current audience view.
+    /// Never expose the shared source index on these handles.
     pub fn tantivy(&self) -> Option<&TantivyIndex> {
+        if self.read_scope.is_some() {
+            return None;
+        }
         self.selected_tantivy().map(Arc::as_ref)
     }
 
@@ -1795,35 +1935,41 @@ impl Vault {
         recursive: bool,
         glob: Option<&str>,
     ) -> VaultResult<Vec<PathBuf>> {
-        if self.is_authenticated() {
-            return self.access_list_files(dir, recursive, glob, false).await;
-        }
-        let files = self
-            .storage()
-            .await?
-            .list_files(dir, recursive, glob)
-            .await?;
-        self.filter_scoped_listing(files).await
+        self.list_entries(dir, recursive, glob, false, || Ok(()))
+            .await
     }
 
-    async fn filter_scoped_listing(&self, files: Vec<PathBuf>) -> VaultResult<Vec<PathBuf>> {
-        if !self.is_scoped() {
-            return Ok(files);
-        }
-        let vault = self.clone();
-        source_work(move || {
-            let index = vault.read_index();
-            Ok(files
+    /// Join listed paths to their exact indexed keys. For a private audience,
+    /// membership and metadata must come from the same authorized observation.
+    pub(crate) async fn list_with_metadata<T: Send + 'static>(
+        &self,
+        dir: &Path,
+        recursive: bool,
+        glob: Option<&str>,
+        entry: impl Fn(PathBuf, Option<&NoteMetadata>) -> Option<T> + Send + 'static,
+    ) -> VaultResult<Vec<T>> {
+        let collect = move |index: &VaultIndex, paths: Vec<PathBuf>| {
+            paths
                 .into_iter()
-                .filter(|path| {
-                    index.notes().keys().any(|note| {
-                        let note = Path::new(note);
-                        note == path || note.starts_with(path)
-                    })
+                .filter_map(|path| {
+                    let note = index.get_note(&path);
+                    entry(path, note)
                 })
-                .collect())
-        })
-        .await
+                .collect()
+        };
+        if self.read_scope.is_some() {
+            let dir = path::normalize_relative(dir)?;
+            let matcher = fs::listing_glob(glob)?;
+            return self
+                .with_catalog_index(move |index| {
+                    let paths = index.visible_entries(&dir, recursive, matcher.as_ref(), false)?;
+                    Ok(collect(index, paths))
+                })
+                .await;
+        }
+        let paths = self.list_files(dir, recursive, glob).await?;
+        self.with_catalog_index(move |index| Ok(collect(index, paths)))
+            .await
     }
 
     pub(crate) async fn list_regular_files(
@@ -1831,16 +1977,55 @@ impl Vault {
         dir: &Path,
         recursive: bool,
         glob: Option<&str>,
+        check: impl Fn() -> VaultResult<()> + Send + 'static,
+    ) -> VaultResult<Vec<PathBuf>> {
+        self.list_entries(dir, recursive, glob, true, check).await
+    }
+
+    async fn list_entries(
+        &self,
+        dir: &Path,
+        recursive: bool,
+        glob: Option<&str>,
+        regular_only: bool,
+        check: impl Fn() -> VaultResult<()> + Send + 'static,
     ) -> VaultResult<Vec<PathBuf>> {
         if self.is_authenticated() {
-            return self.access_list_files(dir, recursive, glob, true).await;
+            return self
+                .access_list_files(dir, recursive, glob, regular_only)
+                .await;
         }
-        let files = self
-            .storage()
-            .await?
-            .list_regular_files(dir, recursive, glob)
-            .await?;
-        self.filter_scoped_listing(files).await
+        if self.read_scope.is_some() {
+            let dir = path::normalize_relative(dir)?;
+            let matcher = fs::listing_glob(glob)?;
+            return self
+                .catalog_work(move |vault| {
+                    vault.require_catalog()?;
+                    vault.try_read_index(check)?.visible_entries(
+                        &dir,
+                        recursive,
+                        matcher.as_ref(),
+                        regular_only,
+                    )
+                })
+                .await;
+        }
+        let source = self.storage().await?;
+        if regular_only {
+            source.list_regular_files(dir, recursive, glob).await
+        } else {
+            source.list_files(dir, recursive, glob).await
+        }
+    }
+
+    /// The caller has already listed this directory. Private paths are logical
+    /// prefixes of visible notes, not additional files to open or authorize.
+    pub(crate) async fn listing_root(&self, dir: &Path) -> VaultResult<PathBuf> {
+        if self.read_scope.is_some() || dir.as_os_str().is_empty() {
+            path::normalize_relative(dir)
+        } else {
+            self.canonical_existing_relative_path(dir).await
+        }
     }
 
     pub async fn read_note(&self, path: &Path) -> VaultResult<String> {
@@ -1868,6 +2053,35 @@ impl Vault {
             .await
     }
 
+    /// Authorize one batch entry and return the exact spelling and bytes
+    /// together. A private origin must be proven before exposing a size result.
+    pub(crate) async fn read_scoped_batch_note(
+        &self,
+        path: &Path,
+        explicit: bool,
+        limit: usize,
+    ) -> VaultResult<storage::BatchNote> {
+        let vault = self.clone();
+        let path = path.to_owned();
+        source_work(move || {
+            if vault.is_authenticated() {
+                return vault.read_access_entry(&path, Some(limit));
+            }
+            let bound = Some(source::MAX_SOURCE_BYTES);
+            let (path, content) = if explicit {
+                let (actual, content, _) = vault.read_private_native(&path, bound)?;
+                (actual, content)
+            } else {
+                // Audience listings contain exact source keys, never aliases.
+                let (content, _) = vault.read_private_observed(&path, bound)?;
+                (path, content)
+            };
+            let content = fs::check_read_size(&path, content.len() as u64, limit).map(|()| content);
+            Ok(storage::BatchNote { path, content })
+        })
+        .await
+    }
+
     /// Observe one bounded raw note revision for source-bound context reads.
     pub async fn read_source_snapshot(&self, path: &Path) -> VaultResult<source::SourceSnapshot> {
         let raw = self
@@ -1882,7 +2096,9 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_file_stat(path).await;
         }
-        self.check_read_scope(path).await?;
+        if self.read_scope.is_some() {
+            return self.read_private(path).await.map(|(_, _, stat)| stat);
+        }
         self.storage().await?.file_stat(path).await
     }
 
@@ -1932,38 +2148,33 @@ impl Vault {
     }
 
     async fn append_note_inner(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let storage = self.storage().await?;
-        let existing = match self.read_note(path).await {
-            Ok(existing) => Some(existing),
-            Err(VaultError::NoteNotFound(_)) => None,
+        let actual = if self.is_remote() {
+            self.append_remote(path, content).await?
+        } else {
+            self.append_source(path, content).await?
+        };
+        self.reindex(&actual)
+            .await
+            .map_err(|error| self.committed_error(&actual, error))
+    }
+
+    async fn append_remote(&self, path: &Path, content: &str) -> VaultResult<PathBuf> {
+        let raw = match self.read_note(path).await {
+            Ok(raw) => raw,
+            Err(VaultError::NoteNotFound(_)) => {
+                let content = validate_source(content.to_owned()).await?;
+                return self.create_source(path, &content).await;
+            }
             Err(error) => return Err(error),
         };
         let append = content.to_owned();
-        let (combined, expected) = source_work(move || {
-            let expected = existing.as_ref().map(|raw| source::source_revision(raw));
-            let combined = existing.unwrap_or_default() + &append;
-            frontmatter::parse_frontmatter(&combined)?;
-            Ok((combined, expected))
+        let (combined, revision) = source_work(move || {
+            let revision = source::source_revision(&raw);
+            let combined = frontmatter::checked_append(raw, &append)?;
+            Ok((combined, revision))
         })
         .await?;
-        let actual_path = if self.is_authenticated() {
-            self.append_source(path, content).await?
-        } else if let Some(root) = storage.local_root() {
-            let root = root.clone();
-            let path = path.to_owned();
-            let content = content.to_owned();
-            source_work(move || root.append_file(&path, &content)).await?
-        } else if let Some(expected) = expected {
-            storage
-                .write_file_if_revision(path, &combined, &expected)
-                .await?
-        } else {
-            storage.create_file(path, &combined).await?
-        };
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        self.replace_source(path, &combined, &revision).await
     }
 
     /// Create a new note. Returns `AlreadyExists` if the path is occupied.
@@ -1978,9 +2189,7 @@ impl Vault {
         let content = content.to_owned();
         let frontmatter = frontmatter.cloned();
         self.run_mutation(move |vault| async move {
-            vault
-                .create_note_inner(&path, &content, frontmatter.as_ref())
-                .await
+            vault.create_note_inner(&path, content, frontmatter).await
         })
         .await
     }
@@ -1988,10 +2197,10 @@ impl Vault {
     async fn create_note_inner(
         &self,
         path: &Path,
-        content: &str,
-        frontmatter: Option<&serde_json::Value>,
+        mut content: String,
+        frontmatter: Option<serde_json::Value>,
     ) -> VaultResult<()> {
-        if let Some(value) = frontmatter
+        if let Some(value) = &frontmatter
             && !value.is_object()
         {
             return Err(VaultError::InvalidFrontmatter {
@@ -1999,10 +2208,12 @@ impl Vault {
                 actual: frontmatter::json_type_name(value),
             });
         }
-        let body = content.to_owned();
-        let frontmatter = frontmatter.cloned();
         let full_content = source_work(move || {
-            let content = frontmatter::rebuild_content(frontmatter.as_ref(), &body);
+            if let Some(fields) = frontmatter {
+                let header = frontmatter::rebuild_content(Some(&fields), "");
+                let (bom, _) = frontmatter::split_bom(&content);
+                content.insert_str(bom.len(), &header);
+            }
             frontmatter::parse_frontmatter(&content)?;
             Ok(content)
         })
@@ -2016,38 +2227,38 @@ impl Vault {
 
     /// Prepend content after frontmatter (or at the start if none exists).
     pub async fn prepend_note(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let path = path.to_owned();
         let content = content.to_owned();
-        self.run_mutation(
-            move |vault| async move { vault.prepend_note_inner(&path, &content).await },
-        )
+        self.transform_note(path, move |_, mut existing| {
+            let start = frontmatter::checked_body_start(&existing, &content)?;
+            existing.insert_str(start, &content);
+            Ok(existing)
+        })
         .await
     }
 
-    async fn prepend_note_inner(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let existing = self.read_note(path).await?;
-        let content = content.to_owned();
-        let (new_content, expected) = source_work(move || {
-            let expected = source::source_revision(&existing);
-            let new_content = match frontmatter::extract_raw_frontmatter(&existing) {
-                Some((_, body_start)) => {
-                    let mut result = String::with_capacity(existing.len() + content.len());
-                    result.push_str(&existing[..body_start]);
-                    result.push_str(&content);
-                    result.push_str(&existing[body_start..]);
-                    result
-                }
-                None => format!("{content}{existing}"),
-            };
-            frontmatter::parse_frontmatter(&new_content)?;
-            Ok((new_content, expected))
+    /// Publish only if the raw note still matches the revision used to compute the edit.
+    async fn transform_note(
+        &self,
+        path: &Path,
+        transform: impl FnOnce(&Path, String) -> VaultResult<String> + Send + 'static,
+    ) -> VaultResult<()> {
+        let path = path.to_owned();
+        self.run_mutation(move |vault| async move {
+            let raw = vault.read_for_update(&path).await?;
+            let (path, updated, revision) = source_work(move || {
+                let snapshot = source::SourceSnapshot::new(raw);
+                let updated = transform(&path, snapshot.content)?;
+                frontmatter::parse_frontmatter(&updated)?;
+                Ok((path, updated, snapshot.source_revision))
+            })
+            .await?;
+            let actual = vault.replace_source(&path, &updated, &revision).await?;
+            vault
+                .reindex(&actual)
+                .await
+                .map_err(|error| vault.committed_error(&actual, error))
         })
-        .await?;
-        let actual_path = self.replace_source(path, &new_content, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        .await
     }
 
     pub async fn delete_note(&self, path: &Path) -> VaultResult<()> {
@@ -2083,28 +2294,11 @@ impl Vault {
     // ── patch delegation ───────────────────────────────────────────────
 
     pub async fn patch_note(&self, path: &Path, request: &PatchRequest) -> VaultResult<()> {
-        let path = path.to_owned();
         let request = request.clone();
-        self.run_mutation(move |vault| async move { vault.patch_note_inner(&path, &request).await })
-            .await
-    }
-
-    async fn patch_note_inner(&self, path: &Path, request: &PatchRequest) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let request = request.clone();
-        let source_path = path.to_owned();
-        let (patched, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let patched = patch::apply_patch(&content, &request, &source_path)?;
-            frontmatter::parse_frontmatter(&patched)?;
-            Ok((patched, expected))
+        self.transform_note(path, move |path, content| {
+            patch::apply_patch(&content, &request, path)
         })
-        .await?;
-        let actual_path = self.replace_source(path, &patched, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        .await
     }
 
     // ── frontmatter delegation ─────────────────────────────────────────
@@ -2120,60 +2314,19 @@ impl Vault {
         key: &str,
         value: serde_json::Value,
     ) -> VaultResult<()> {
-        let path = path.to_owned();
         let key = key.to_owned();
-        self.run_mutation(move |vault| async move {
-            vault.set_frontmatter_field_inner(&path, &key, value).await
+        self.transform_note(path, move |_, content| {
+            frontmatter::set_frontmatter_field(&content, &key, value)
         })
         .await
-    }
-
-    async fn set_frontmatter_field_inner(
-        &self,
-        path: &Path,
-        key: &str,
-        value: serde_json::Value,
-    ) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let key = key.to_owned();
-        let (updated, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let updated = frontmatter::set_frontmatter_field(&content, &key, value)?;
-            frontmatter::parse_frontmatter(&updated)?;
-            Ok((updated, expected))
-        })
-        .await?;
-        let actual_path = self.replace_source(path, &updated, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
     }
 
     pub async fn remove_frontmatter_field(&self, path: &Path, key: &str) -> VaultResult<()> {
-        let path = path.to_owned();
         let key = key.to_owned();
-        self.run_mutation(move |vault| async move {
-            vault.remove_frontmatter_field_inner(&path, &key).await
+        self.transform_note(path, move |_, content| {
+            frontmatter::remove_frontmatter_field(&content, &key)
         })
         .await
-    }
-
-    async fn remove_frontmatter_field_inner(&self, path: &Path, key: &str) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let key = key.to_owned();
-        let (updated, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let updated = frontmatter::remove_frontmatter_field(&content, &key)?;
-            frontmatter::parse_frontmatter(&updated)?;
-            Ok((updated, expected))
-        })
-        .await?;
-        let actual_path = self.replace_source(path, &updated, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
     }
 
     // ── index delegation (read-lock) ───────────────────────────────────
@@ -2187,34 +2340,25 @@ impl Vault {
     }
 
     pub async fn get_note_metadata(&self, path: &Path) -> VaultResult<NoteMetadata> {
-        self.require_catalog_async().await?;
-        let actual_path = self.canonical_existing_relative_path(path).await?;
-        self.read_index()
-            .get_note(&actual_path)
-            .cloned()
-            .ok_or(VaultError::NoteNotFound(actual_path))
+        self.with_indexed_note(path, |_, note| note.clone()).await
     }
 
-    /// Look up metadata for exact index paths under a single read lock.
-    ///
-    /// This intentionally skips filesystem path resolution and is only for paths
-    /// already returned by vault APIs such as [`Vault::list_files`]. Raw caller
-    /// paths must continue to use [`Vault::get_note_metadata`].
-    pub(crate) fn get_indexed_note_metadata_batch<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a Path>,
-    ) -> Vec<Option<NoteListMetadata>> {
-        let index = self.read_index();
-        paths
-            .into_iter()
-            .map(|path| {
-                index.get_note(path).map(|metadata| NoteListMetadata {
-                    title: metadata.title.clone(),
-                    tags: metadata.tags.clone(),
-                    stat: metadata.stat.clone(),
-                })
-            })
-            .collect()
+    /// Resolve untrusted caller input once. Use one catalog observation for the
+    /// requested note and all the links or counts derived from it.
+    pub(crate) async fn with_indexed_note<T, F>(&self, path: &Path, work: F) -> VaultResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&VaultIndex, &NoteMetadata) -> T + Send + 'static,
+    {
+        self.require_catalog_async().await?;
+        let actual = self.canonical_existing_relative_path(path).await?;
+        self.with_catalog_index(move |index| {
+            let note = index
+                .get_note(&actual)
+                .ok_or(VaultError::NoteNotFound(actual))?;
+            Ok(work(index, note))
+        })
+        .await
     }
 
     pub async fn get_document_map(&self, path: &Path) -> VaultResult<DocumentMap> {
@@ -2245,8 +2389,27 @@ impl Vault {
         fuzzy: bool,
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
+        self.search_text_with_limit(
+            query,
+            SnippetBudget::unbounded(context_len),
+            max_results,
+            fuzzy,
+            fields,
+        )
+        .await
+        .map(search_utils::separate_results)
+    }
+
+    pub(crate) async fn search_text_with_limit(
+        &self,
+        query: &str,
+        snippets: SnippetBudget,
+        max_results: usize,
+        fuzzy: bool,
+        fields: Option<&[SearchField]>,
+    ) -> VaultResult<Vec<LexicalResult>> {
         self.search_with_reconciliation(|| {
-            self.search_text_once(query, context_len, max_results, fuzzy, fields)
+            self.search_text_once(query, snippets.clone(), max_results, fuzzy, fields)
         })
         .await
     }
@@ -2254,15 +2417,16 @@ impl Vault {
     async fn search_text_once(
         &self,
         query: &str,
-        context_len: usize,
+        snippets: SnippetBudget,
         max_results: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if let Some(tv) = self.selected_tantivy() {
             return self
-                .tantivy_search_with_context(tv, query, context_len, max_results, fuzzy, fields)
+                .tantivy_search_with_context(tv, query, snippets, max_results, fuzzy, fields)
                 .await;
         }
         if query.is_empty() {
@@ -2276,52 +2440,43 @@ impl Vault {
                 pattern: query.into(),
                 source,
             })?;
-        self.scan_compiled_regex(regex, context_len, Some(max_results))
-            .await
-    }
-    pub(crate) async fn search_text_with_limit(
-        &self,
-        query: &str,
-        context_len: usize,
-        max_results: usize,
-        fuzzy: bool,
-        fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
-        self.search_text_with_options(query, context_len, max_results, fuzzy, fields)
+        self.scan_compiled_regex(regex, snippets, Some(max_results))
             .await
     }
     pub(crate) async fn search_regex_with_limit(
         &self,
         pattern: &str,
-        context_len: usize,
+        snippets: SnippetBudget,
         max_results: usize,
-    ) -> VaultResult<Vec<SearchResult>> {
-        self.scan_regex(pattern, context_len, Some(max_results))
-            .await
+    ) -> VaultResult<Vec<LexicalResult>> {
+        self.scan_regex(pattern, snippets, Some(max_results)).await
     }
     pub async fn search_regex(
         &self,
         pattern: &str,
         context_len: usize,
     ) -> VaultResult<Vec<SearchResult>> {
-        self.scan_regex(pattern, context_len, None).await
+        self.scan_regex(pattern, SnippetBudget::unbounded(context_len), None)
+            .await
+            .map(search_utils::separate_results)
     }
     async fn scan_regex(
         &self,
         pattern: &str,
-        context_len: usize,
+        snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
-        self.search_with_reconciliation(|| self.scan_regex_once(pattern, context_len, limit))
+    ) -> VaultResult<Vec<LexicalResult>> {
+        self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets.clone(), limit))
             .await
     }
 
     async fn scan_regex_once(
         &self,
         pattern: &str,
-        context_len: usize,
+        snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if pattern.len() > 1000 {
             return Err(VaultError::InvalidRegex {
@@ -2338,32 +2493,37 @@ impl Vault {
                 pattern: pattern.into(),
                 source,
             })?;
-        self.scan_compiled_regex(regex, context_len, limit).await
+        self.scan_compiled_regex(regex, snippets, limit).await
     }
 
     async fn scan_compiled_regex(
         &self,
         regex: regex::Regex,
-        context_len: usize,
+        snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
+        let control = snippets.clone();
         let mut paths = self
-            .read_index()
-            .notes()
-            .keys()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
+            .catalog_work(move |vault| {
+                Ok(vault
+                    .try_read_index(|| control.check_cancelled())?
+                    .notes()
+                    .keys()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
         paths.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
         let source = self.storage().await?;
         Ok(self
-            .search_source_matches(&source, paths, regex, context_len, limit)
+            .search_source_matches(&source, paths, regex, snippets, limit)
             .await?
             .into_iter()
-            .filter(|(_, matches)| !matches.is_empty())
-            .map(|(path, matches)| SearchResult {
+            .filter(|(_, matches)| !matches.windows.is_empty())
+            .map(|(path, matches)| LexicalResult {
                 path,
                 matches,
                 score: None,
@@ -2380,6 +2540,7 @@ impl Vault {
     pub fn search_semantic(&self, query: &str, top_k: usize) -> VaultResult<Vec<(PathBuf, f32)>> {
         Ok(self
             .search_semantic_ranked(query, top_k)?
+            .results
             .into_iter()
             .map(|hit| (hit.path, hit.score))
             .collect())
@@ -2390,10 +2551,10 @@ impl Vault {
         &self,
         query: &str,
         top_k: usize,
-    ) -> VaultResult<Vec<semantic_results::RankedNote>> {
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
         self.require_semantic_catalog()?;
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
         let runtime = self.selected_embedding_runtime(true)?.ok_or_else(|| {
             VaultError::Embedding("embeddings not enabled (OBSIDIAN_EMBEDDINGS=false)".into())
@@ -2404,46 +2565,15 @@ impl Vault {
         } else {
             snapshot
         };
-        let current_paths = self
-            .read_index()
-            .notes()
-            .keys()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>();
-        let mut entries = snapshot.capture_entries(&current_paths);
-        self.filter_scoped_semantic_entries(&mut entries);
+        let (coverage, entries, _) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
             snapshot.validate_query(query)?;
-            self.require_semantic_catalog()?;
-            if self.is_authenticated() && !current_paths.is_empty() {
-                let status = runtime.status();
-                if status.last_error.is_some()
-                    || status.phase == embedding_runtime::EmbeddingPhase::Degraded
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Unavailable,
-                        "authorized semantic corpus is unavailable",
-                    ));
-                }
-                if status.phase == embedding_runtime::EmbeddingPhase::Warming
-                    && status.pending_notes > 0
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Warming,
-                        "authorized semantic corpus is warming",
-                    ));
-                }
-            }
-            return Ok(Vec::new());
+            return self.empty_semantic_page(&runtime, coverage);
         }
         let query_vector = snapshot.embed_query(query)?;
         let ranked = semantic_results::rank_semantic(entries, &query_vector, top_k)?;
         self.require_semantic_catalog()?;
-        Ok(ranked)
+        Ok(coverage.with_results(ranked))
     }
 
     #[cfg(has_embeddings)]
@@ -2545,6 +2675,7 @@ impl Vault {
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         Ok(self
             .search_hybrid_ranked(query, top_k, prefetch_count, alpha)?
+            .results
             .into_iter()
             .map(|hit| (hit.path, hit.score))
             .collect())
@@ -2557,10 +2688,10 @@ impl Vault {
         top_k: usize,
         prefetch_count: usize,
         alpha: f32,
-    ) -> VaultResult<Vec<semantic_results::RankedNote>> {
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
         self.require_semantic_catalog()?;
         if query.is_empty() || top_k == 0 {
-            return Ok(Vec::new());
+            return Ok(SemanticPage::empty());
         }
 
         let tv = self.selected_tantivy().ok_or_else(|| {
@@ -2576,42 +2707,22 @@ impl Vault {
             snapshot
         };
         snapshot.validate_query(query)?;
-        let current_paths = self.read_index().notes().keys().cloned().collect();
-        let mut entries = snapshot.capture_entries(&current_paths);
-        self.filter_scoped_semantic_entries(&mut entries);
+        let (coverage, entries, audience) = self.capture_semantic_entries(&snapshot);
         if entries.is_empty() {
-            self.require_semantic_catalog()?;
-            if self.is_authenticated() && !current_paths.is_empty() {
-                let status = runtime.status();
-                if status.last_error.is_some()
-                    || status.phase == embedding_runtime::EmbeddingPhase::Degraded
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Unavailable,
-                        "authorized semantic corpus is unavailable",
-                    ));
-                }
-                if status.phase == embedding_runtime::EmbeddingPhase::Warming
-                    && status.pending_notes > 0
-                {
-                    return Err(VaultError::storage(
-                        "search",
-                        "",
-                        crate::error::StorageErrorKind::Warming,
-                        "authorized semantic corpus is warming",
-                    ));
-                }
-            }
-            return Ok(Vec::new());
+            return self.empty_semantic_page(&runtime, coverage);
         }
-        let allowed = semantic_results::paths(&entries);
         let prefetch = prefetch_count.max(top_k);
-        let bm25_hits = tv.search_for_paths(query, prefetch, Some(&allowed))?;
+        let bm25_hits = match audience {
+            Some(view) => view.audience_lexical_index(|| Ok(()))?.search_for_paths(
+                query,
+                prefetch,
+                Some(entries.keys()),
+            )?,
+            None => tv.search_for_paths(query, prefetch, Some(entries.keys()))?,
+        };
         if bm25_hits.is_empty() {
             self.require_semantic_catalog()?;
-            return Ok(Vec::new());
+            return Ok(coverage.with_results(Vec::new()));
         }
 
         let query_vec = snapshot.embed_query(query)?;
@@ -2623,7 +2734,7 @@ impl Vault {
             top_k,
         )?;
         self.require_semantic_catalog()?;
-        Ok(ranked)
+        Ok(coverage.with_results(ranked))
     }
 
     pub fn search_by_tag(&self, tag: &str) -> VaultResult<Vec<NoteMetadata>> {
@@ -2687,23 +2798,31 @@ impl Vault {
     pub async fn backlinks(&self, path: &Path) -> VaultResult<Vec<NoteMetadata>> {
         self.require_catalog_async().await?;
         let actual_path = self.canonical_existing_relative_path(path).await?;
-        Ok(self
-            .read_index()
-            .backlinks_to(&actual_path)
-            .into_iter()
-            .cloned()
-            .collect())
+        // The first reader after a path change builds the reverse graph.
+        let vault = self.clone();
+        source_work(move || {
+            Ok(vault
+                .read_index()
+                .backlinks_to(&actual_path)
+                .into_iter()
+                .cloned()
+                .collect())
+        })
+        .await
     }
 
     pub async fn outgoing_links(&self, path: &Path) -> VaultResult<Vec<WikiLink>> {
         self.require_catalog_async().await?;
         let actual_path = self.canonical_existing_relative_path(path).await?;
-        Ok(self
-            .read_index()
-            .outgoing_links(&actual_path)
-            .into_iter()
-            .cloned()
-            .collect())
+        self.catalog_work(move |vault| {
+            Ok(vault
+                .read_index()
+                .outgoing_links(&actual_path)
+                .into_iter()
+                .cloned()
+                .collect())
+        })
+        .await
     }
 
     pub fn broken_links(&self) -> VaultResult<Vec<(PathBuf, WikiLink)>> {
@@ -2737,16 +2856,17 @@ impl Vault {
         if self.is_authenticated() {
             return self.access_canonical_existing(path).await;
         }
-        let actual = self.storage().await?.resolve_existing(path).await?.relative;
-        self.check_read_scope(&actual).await?;
-        Ok(actual)
+        if self.read_scope.is_some() {
+            return self.read_private(path).await.map(|(actual, _, _)| actual);
+        }
+        Ok(self.storage().await?.resolve_existing(path).await?.relative)
     }
 
     /// Validate that a relative path doesn't escape the vault root.
-    /// Authenticated views validate caller syntax here; source operations check
+    /// Scoped views validate caller syntax here; source operations check
     /// authority and physical containment without observing hidden paths first.
     pub async fn validate_path(&self, path: &Path) -> VaultResult<()> {
-        if self.is_authenticated() {
+        if self.is_scoped() {
             let normalized = path::normalize_relative(path)?;
             path::VaultPath::parse(normalized.to_str().ok_or_else(|| {
                 VaultError::InvalidPath("vault-relative paths must be UTF-8".into())
@@ -2762,10 +2882,10 @@ impl Vault {
     pub async fn get_periodic_note(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
     ) -> VaultResult<String> {
         let config = self.periodic_config(period).await?;
-        let date = date.unwrap_or_else(|| Local::now().date_naive());
+        let date = date.unwrap_or_else(|| ZonedDateTime::now().date());
         let path = periodic::periodic_note_path(&config, &date)?;
         self.read_note(&path).await
     }
@@ -2773,7 +2893,7 @@ impl Vault {
     pub async fn create_periodic_note(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
         content_override: Option<&str>,
     ) -> VaultResult<PathBuf> {
         let period = period.clone();
@@ -2789,11 +2909,11 @@ impl Vault {
     async fn create_periodic_note_inner(
         &self,
         period: &NotePeriod,
-        date: Option<NaiveDate>,
+        date: Option<Date>,
         content_override: Option<&str>,
     ) -> VaultResult<PathBuf> {
         let config = self.periodic_config(period).await?;
-        let date = date.unwrap_or_else(|| Local::now().date_naive());
+        let date = date.unwrap_or_else(|| ZonedDateTime::now().date());
         let path = periodic::periodic_note_path(&config, &date)?;
 
         let content = if let Some(custom) = content_override {
@@ -2825,6 +2945,11 @@ impl Vault {
         period: &NotePeriod,
         limit: usize,
     ) -> VaultResult<Vec<PathBuf>> {
+        if self.read_scope.is_some() {
+            return Err(VaultError::Authorization(
+                "private readers cannot list periodic notes".into(),
+            ));
+        }
         let config = self.periodic_config(period).await?;
         self.list_periodic(&config, limit).await
     }
@@ -2834,7 +2959,7 @@ impl Vault {
     /// Two-phase Tantivy search: BM25 ranking then context extraction.
     ///
     /// 1. Rank: Tantivy returns top-K `(path, score)` via BM25.
-    /// 2. Context: For each hit, read the file and locate query words with a
+    /// 2. Context: For each hit, read the file and locate positive literals with a
     ///    case-insensitive regex to produce `SearchMatch` snippets.
     ///
     /// If the query matched only through stemming (no literal occurrence of
@@ -2843,73 +2968,85 @@ impl Vault {
         &self,
         tv: &Arc<TantivyIndex>,
         query: &str,
-        context_len: usize,
+        mut snippets: SnippetBudget,
         max_results: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
-        self.require_catalog_async().await?;
+    ) -> VaultResult<Vec<LexicalResult>> {
+        enum ScopedSource {
+            Audience(Arc<str>),
+            ClientRevision(String),
+        }
         let tv = Arc::clone(tv);
         let search_query = query.to_owned();
         let fields = fields.map(<[SearchField]>::to_vec);
         let vault = self.clone();
-        let (hits, revisions) = source_work(move || {
-            let index = vault.is_authenticated().then(|| vault.read_index());
-            let allowed = vault.read_scope.as_ref().map(|_| {
-                vault
-                    .read_index()
-                    .notes()
-                    .keys()
-                    .cloned()
-                    .collect::<HashSet<_>>()
-            });
+        let control = snippets.clone();
+        let (hits, sources, word_re) = source_work(move || {
+            let check = || control.check_cancelled();
+            let index = vault
+                .is_scoped()
+                .then(|| vault.try_read_index(check))
+                .transpose()?;
+            let audience = match &index {
+                Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index(check)?),
+                _ => None,
+            };
+            check()?;
+            let tv = audience.as_ref().unwrap_or(&tv);
             let hits = if fuzzy || fields.is_some() {
-                tv.search_with_options_for_paths(
-                    &search_query,
-                    max_results,
-                    fuzzy,
-                    fields.as_deref(),
-                    allowed.as_ref(),
-                )
+                tv.search_with_options(&search_query, max_results, fuzzy, fields.as_deref())
             } else {
-                tv.search_for_paths(&search_query, max_results, allowed.as_ref())
+                tv.search(&search_query, max_results)
             }?;
-            let revisions = match index {
+            let sources = match index {
                 Some(index) => hits
                     .iter()
                     .map(|(path, _)| {
-                        index
-                            .source_revision(path)
-                            .map(|revision| (path.as_os_str().to_owned(), revision.to_owned()))
+                        let source = match &index {
+                            IndexRead::Scoped(view) => {
+                                view.audience_content(path).map(ScopedSource::Audience)
+                            }
+                            IndexRead::Shared(view) => view
+                                .source_revision(path)
+                                .map(|revision| ScopedSource::ClientRevision(revision.to_owned())),
+                        };
+                        source
+                            .map(|source| (path.as_os_str().to_owned(), source))
                             .ok_or_else(|| VaultError::NoteNotFound(path.clone()))
                     })
                     .collect::<VaultResult<HashMap<_, _>>>()?,
                 None => HashMap::new(),
             };
-            Ok((hits, revisions))
+            let word_re = if snippets.context_len > 0 && !hits.is_empty() {
+                search_utils::compile_ranked_query_regex(&search_query, fields.as_deref())?
+            } else {
+                None
+            };
+            Ok((hits, sources, word_re))
         })
         .await?;
 
-        let word_re = (context_len > 0 && !hits.is_empty())
-            .then(|| search_utils::compile_query_word_regex(query))
-            .flatten();
         if self.is_scoped() {
             let vault = self.clone();
             return source_work(move || {
                 hits.into_iter()
                     .map(|(path, score)| {
-                        let content = if vault.is_authenticated() {
-                            let revision = revisions
-                                .get(path.as_os_str())
-                                .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
-                            vault.read_access_revision_native(&path, revision)?
-                        } else {
-                            vault.read_scoped_native(&path, None)?
+                        snippets.check_cancelled()?;
+                        let source = sources
+                            .get(path.as_os_str())
+                            .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
+                        let content = match source {
+                            ScopedSource::Audience(raw) => std::borrow::Cow::Borrowed(raw.as_ref()),
+                            ScopedSource::ClientRevision(revision) => std::borrow::Cow::Owned(
+                                vault.read_access_revision_native(&path, revision)?,
+                            ),
                         };
-                        let matches = word_re.as_ref().map_or_else(Vec::new, |regex| {
-                            match_source_content(&content, regex, context_len)
-                        });
-                        Ok(SearchResult {
+                        let matches = match &word_re {
+                            Some(regex) => snippets.find_matches(&content, regex)?,
+                            None => Snippets::default(),
+                        };
+                        Ok(LexicalResult {
                             path,
                             matches,
                             score: Some(score as f64),
@@ -2922,18 +3059,18 @@ impl Vault {
         let matches = if let Some(regex) = word_re {
             let source = self.storage().await?;
             let paths = hits.iter().map(|(path, _)| path.clone()).collect();
-            self.search_source_matches(&source, paths, regex, context_len, None)
+            self.search_source_matches(&source, paths, regex, snippets, None)
                 .await?
                 .into_iter()
                 .map(|(_, matches)| matches)
                 .collect::<Vec<_>>()
         } else {
-            vec![Vec::new(); hits.len()]
+            vec![Snippets::default(); hits.len()]
         };
         Ok(hits
             .into_iter()
             .zip(matches)
-            .map(|((path, score), matches)| SearchResult {
+            .map(|((path, score), matches)| LexicalResult {
                 path,
                 matches,
                 score: Some(score as f64),
@@ -2946,19 +3083,22 @@ impl Vault {
         source: &Storage,
         paths: Vec<PathBuf>,
         regex: regex::Regex,
-        context_len: usize,
+        mut snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<(PathBuf, Vec<SearchMatch>)>> {
+    ) -> VaultResult<Vec<(PathBuf, Snippets)>> {
         if self.is_scoped() {
             let vault = self.clone();
             return source_work(move || {
                 let mut results = Vec::new();
                 let mut matched = 0usize;
                 for path in paths {
+                    snippets.check_cancelled()?;
                     let content = match if vault.is_authenticated() {
                         vault.read_access_indexed_native(&path)
                     } else {
-                        vault.read_scoped_native(&path, None)
+                        vault
+                            .read_private_observed(&path, None)
+                            .map(|(content, _)| content)
                     } {
                         Ok(content) => content,
                         Err(_) if vault.read_scope.is_some() => {
@@ -2966,8 +3106,8 @@ impl Vault {
                         }
                         Err(error) => return Err(error),
                     };
-                    let matches = match_source_content(&content, &regex, context_len);
-                    matched += usize::from(!matches.is_empty());
+                    let matches = snippets.find_matches(&content, &regex)?;
+                    matched += usize::from(!matches.windows.is_empty());
                     results.push((path, matches));
                     if limit.is_some_and(|limit| matched >= limit) {
                         break;
@@ -2977,6 +3117,7 @@ impl Vault {
             })
             .await;
         }
+        snippets.check_cancelled()?;
         let batch = source.observe_batch(&paths).await?;
         let remote = source.is_remote();
         let candidates = {
@@ -2997,10 +3138,24 @@ impl Vault {
         let width = if remote { 16 } else { 1 };
         let mut results = Vec::new();
         let mut matched = 0usize;
-        for chunk in candidates.chunks(width) {
+        // Avoid another batch on a miss if the speculative bodies together
+        // fit in one SFTP read chunk. Keep large files out of the first batch
+        // once it could already satisfy the requested result count.
+        let full = width.min(candidates.len());
+        let needed = limit.unwrap_or(full).min(full);
+        let extra: usize = candidates[needed..full].iter().map(|(_, size)| size).sum();
+        let initial = if extra <= storage::sftp::CHUNK_BYTES as usize {
+            full
+        } else {
+            needed
+        };
+        let (first, rest) = candidates.split_at(initial);
+        for chunk in std::iter::once(first).chain(rest.chunks(width)) {
+            snippets.check_cancelled()?;
             let reads = stream::iter(chunk.iter().cloned().map(|(path, bytes)| {
                 let budget = Arc::clone(&self.inner.source_buffers);
                 let regex = regex.clone();
+                let snippets = snippets.clone();
                 let batch = &batch;
                 async move {
                     let reservation = if remote {
@@ -3023,18 +3178,19 @@ impl Vault {
                         &path,
                         remote.then_some(bytes),
                         regex,
-                        context_len,
+                        snippets,
                         reservation,
                     )
                     .await
                 }
             }))
             .buffered(width);
-            // Finish every launched read before returning for an ordinary limit.
+            // Drain every launched read even on cancellation or an ordinary limit.
             // Dropping dispatched protocol requests would invalidate the session.
-            let mut reads = reads.collect::<Vec<_>>().await;
-            for ((path, _), result) in chunk.iter().zip(&mut reads) {
-                if listing_bound_exceeded(result) {
+            let reads = reads.collect::<Vec<_>>().await;
+            for ((path, _), result) in chunk.iter().zip(reads) {
+                snippets.check_cancelled()?;
+                let matches = if listing_bound_exceeded(&result) {
                     let reservation = Arc::clone(&self.inner.source_buffers)
                         .acquire_many_owned((storage::sftp::MAX_READ_BYTES / 1024) as u32)
                         .await
@@ -3044,20 +3200,20 @@ impl Vault {
                                 "source content admission closed",
                             )
                         })?;
-                    *result = read_search_matches(
+                    read_search_matches(
                         &batch,
                         path,
                         Some(storage::sftp::MAX_READ_BYTES),
                         regex.clone(),
-                        context_len,
+                        snippets.clone(),
                         Some(reservation),
                     )
-                    .await;
-                }
-            }
-            for ((path, _), result) in chunk.iter().zip(reads) {
-                let matches = result?;
-                matched += usize::from(!matches.is_empty());
+                    .await?
+                } else {
+                    result?
+                };
+                snippets.include(&matches)?;
+                matched += usize::from(!matches.windows.is_empty());
                 results.push((path.clone(), matches));
                 if limit.is_some_and(|limit| matched >= limit) {
                     return Ok(results);
@@ -3085,40 +3241,122 @@ impl Vault {
     }
 
     fn read_index(&self) -> IndexRead<'_> {
+        let Ok(index) = self.try_read_index(|| Ok::<_, std::convert::Infallible>(()));
+        index
+    }
+
+    fn try_read_index<E>(&self, check: impl Fn() -> Result<(), E>) -> Result<IndexRead<'_>, E> {
+        check()?;
         if let Some(projection) = &self.projection {
-            return IndexRead::Shared(
+            return Ok(IndexRead::Shared(
                 projection
                     .index
                     .read()
                     .unwrap_or_else(|error| error.into_inner()),
-            );
+            ));
         }
         let index = self.inner.index.read().unwrap_or_else(|e| e.into_inner());
         if let Some(scope) = &self.read_scope {
-            let contents = index
+            let paths = index
                 .notes()
                 .iter()
-                .filter(|(_, metadata)| scope.allows_frontmatter(metadata.frontmatter.as_ref()))
-                .filter_map(|(path, _)| {
-                    self.read_scoped_native(Path::new(path), None)
-                        .ok()
-                        .map(|content| (path.clone(), content))
+                .filter(|(path, metadata)| {
+                    scope.allows_path(Path::new(path))
+                        && scope.allows_frontmatter(metadata.frontmatter.as_ref())
                 })
-                .collect();
-            IndexRead::Scoped(Box::new(index.read_view(contents)))
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            drop(index);
+            // Membership requires positive origin checks on current bytes.
+            // Unreadable sources have no authority to enter this audience.
+            let observations = paths.into_iter().filter_map(|path| {
+                if let Err(error) = check() {
+                    return Some(Err(error));
+                }
+                let observed = self.read_private_observed(Path::new(&path), None);
+                let (content, stat) = observed.ok()?;
+                Some(Ok((path, content, stat)))
+            });
+            let view = VaultIndex::read_view(
+                self.inner.filesystem.clone(),
+                Arc::clone(&self.inner.initial_exclude),
+                observations,
+            )?;
+            check()?;
+            Ok(IndexRead::Scoped(Box::new(view)))
         } else {
-            IndexRead::Shared(index)
+            Ok(IndexRead::Shared(index))
         }
     }
 
     #[cfg(has_embeddings)]
-    fn filter_scoped_semantic_entries(&self, entries: &mut semantic_results::CapturedEntries) {
-        if self.read_scope.is_some() {
+    fn empty_semantic_page(
+        &self,
+        runtime: &embedding_runtime::EmbeddingRuntime,
+        coverage: SemanticCoverage,
+    ) -> VaultResult<SemanticPage<semantic_results::RankedNote>> {
+        self.require_semantic_catalog()?;
+        if self.is_authenticated() && coverage.total_notes != 0 {
+            let status = runtime.status();
+            if status.last_error.is_some()
+                || status.phase == embedding_runtime::EmbeddingPhase::Degraded
+            {
+                return Err(VaultError::storage(
+                    "search",
+                    "",
+                    crate::error::StorageErrorKind::Unavailable,
+                    "authorized semantic corpus is unavailable",
+                ));
+            }
+            if status.phase == embedding_runtime::EmbeddingPhase::Warming
+                && status.pending_notes > 0
+            {
+                return Err(VaultError::storage(
+                    "search",
+                    "",
+                    crate::error::StorageErrorKind::Warming,
+                    "authorized semantic corpus is warming",
+                ));
+            }
+        }
+        Ok(coverage.with_results(Vec::new()))
+    }
+
+    #[cfg(has_embeddings)]
+    fn capture_semantic_entries(
+        &self,
+        snapshot: &embedding_runtime::EmbeddingQuerySnapshot,
+    ) -> (
+        SemanticCoverage,
+        semantic_results::CapturedEntries,
+        Option<Box<VaultIndex>>,
+    ) {
+        let index = self.read_index();
+        let paths = index.notes().keys().cloned().collect::<Vec<_>>();
+        // Release shared metadata before accessing the semantic store. Only a
+        // private view owns freshly checked bytes for hybrid lexical ranking.
+        let audience = match index {
+            IndexRead::Scoped(view) => Some(view),
+            IndexRead::Shared(guard) => {
+                drop(guard);
+                None
+            }
+        };
+        let total_notes = paths.len();
+        let mut entries = snapshot.capture_entries(paths);
+        if let Some(view) = &audience {
             entries.retain(|path, entry| {
-                self.check_scoped_revision_native(Path::new(path), &entry.source_revision)
-                    .is_ok()
+                view.source_revision(Path::new(path)) == Some(entry.source_revision.as_str())
             });
         }
+        (
+            SemanticCoverage {
+                total_notes,
+                vector_notes: entries.len(),
+            },
+            entries,
+            audience,
+        )
     }
 
     fn write_index(&self) -> std::sync::RwLockWriteGuard<'_, VaultIndex> {
@@ -3178,29 +3416,42 @@ impl Vault {
             .as_ref()
             .ok_or_else(|| VaultError::Other("missing local source".into()))?;
         let mut index = self.write_index();
-        let was_note = index.get_note(path).is_some();
-        let result = index.refresh_file(
-            filesystem,
-            path,
-            self.exclude(),
-            self.inner.tantivy.as_deref(),
+        // Refresh the edited key even if checking its siblings failed.
+        let (missing, mut result) = match index.missing_file_spellings(filesystem, path) {
+            Ok(keys) => (keys, Ok(())),
+            Err(error) => (Vec::new(), Err(error)),
+        };
+        let mut dirty = false;
+        for key in missing.iter().map(PathBuf::as_path).chain([path]) {
+            let was_note = index.get_note(key).is_some();
+            let update = if key == path {
+                index.refresh_file(
+                    filesystem,
+                    key,
+                    self.exclude(),
+                    self.inner.tantivy.as_deref(),
+                    #[cfg(has_embeddings)]
+                    self.inner.embedding_runtime.get().is_some(),
+                )
+            } else {
+                index.remove_projection(key, self.inner.tantivy.as_deref())
+            };
             #[cfg(has_embeddings)]
-            self.inner.embedding_runtime.get().is_some(),
-        );
-        #[cfg(has_embeddings)]
-        if !matches!(
-            &result,
-            Err(VaultError::Storage {
-                kind: crate::error::StorageErrorKind::ResourceLimit,
-                ..
-            })
-        ) && let Some(runtime) = self.inner.embedding_runtime.get()
-            && let Some(change) = index.embedding_change(path, was_note)
-        {
-            runtime.submit(path, change);
+            if !matches!(
+                &update,
+                Err(VaultError::Storage {
+                    kind: crate::error::StorageErrorKind::ResourceLimit,
+                    ..
+                })
+            ) && let Some(runtime) = self.inner.embedding_runtime.get()
+                && let Some(change) = index.embedding_change(key, was_note)
+            {
+                runtime.submit(key, change);
+            }
+            dirty |= update.as_ref().copied().unwrap_or(was_note);
+            result = result.and(update.map(|_| ()));
         }
         drop(index);
-        let dirty = result.as_ref().copied().unwrap_or(was_note);
         let flush = self
             .inner
             .tantivy
@@ -3225,7 +3476,6 @@ impl Vault {
     }
 
     fn publish_source(&self) -> VaultResult<()> {
-        self.write_index().finish_source_batch();
         if let Some(tv) = &self.inner.tantivy {
             let _committed = tv.publish()?;
             #[cfg(has_embeddings)]
@@ -3270,13 +3520,13 @@ impl Vault {
             observation
                 .as_ref()
                 .and_then(|(raw, _)| raw.as_ref())
-                .map(|raw| source::source_revision(raw))
+                .map(|raw| index::IndexedRevision::new(raw))
         } else {
             None
         };
         let mut index = self.write_index();
         if let (Some(revision), Some((_, stat))) = (&unchanged_revision, &observation)
-            && index.refresh_unchanged_note(path, revision, stat.clone())?
+            && index.refresh_unchanged_note(path, &revision.hash, stat.clone())?
         {
             #[cfg(has_embeddings)]
             if let Some(runtime) = self.inner.embedding_runtime.get()
@@ -3357,8 +3607,48 @@ mod tests {
 
     use super::*;
     use crate::models::{PatchOperation, PatchTargetType};
-    use crate::test_helpers::{create_test_vault, tantivy_config, test_config};
+    use crate::test_helpers::{create_test_vault, private_scope, tantivy_config, test_config};
     use unicode_normalization::UnicodeNormalization;
+
+    #[tokio::test]
+    async fn private_batch_conceals_an_invalid_replacement_after_listing() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope_id = "slack-t1-dm-u1";
+        let granted = format!("Organize/Work/{scope_id}");
+        let file = PathBuf::from(format!("{granted}/approved.md"));
+        std::fs::create_dir_all(directory.path().join(&granted)).unwrap();
+        let content = "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\n\
+                       star_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: U1\n---\n# Approved\n";
+        std::fs::write(directory.path().join(&file), content).unwrap();
+        let vault = Vault::open(&test_config(directory.path())).await.unwrap();
+        let scoped = vault
+            .with_read_scope(private_scope(scope_id, &granted))
+            .unwrap();
+        let paths = scoped
+            .list_regular_files(Path::new(""), true, None, || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(paths, std::slice::from_ref(&file));
+        assert!(matches!(
+            scoped
+                .list_recent_periodic_notes(&NotePeriod::Daily, 5)
+                .await,
+            Err(VaultError::Authorization(_))
+        ));
+        std::fs::write(directory.path().join(&file), [0xff]).unwrap();
+        for bound in [None, Some(0)] {
+            assert!(matches!(
+                scoped.read_private_observed(&file, bound),
+                Err(VaultError::NoteNotFound(path)) if path == file
+            ));
+        }
+        for explicit in [false, true] {
+            assert!(matches!(
+                scoped.read_scoped_batch_note(&file, explicit, 64).await,
+                Err(VaultError::NoteNotFound(path)) if path == file
+            ));
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3383,18 +3673,7 @@ mod tests {
         let vault = Vault::open(&test_config(directory.path())).await.unwrap();
         assert!(vault.read_note(&alias).await.unwrap().contains("# Private"));
         let scoped = vault
-            .with_read_scope(ReadScope {
-                version: 1,
-                tenant_id: "tenant".into(),
-                star_label: "star".into(),
-                workspace_id: "T1".into(),
-                audience_kind: "dm".into(),
-                audience_id: "U1".into(),
-                purpose: "conversation".into(),
-                scope_id: scope_id.into(),
-                allowed_prefixes: vec![format!("{granted}/")],
-                expires_at: 4_000_000_000.0,
-            })
+            .with_read_scope(private_scope(scope_id, &granted))
             .unwrap();
         assert!(matches!(
             scoped.read_note(&alias).await,
@@ -3509,6 +3788,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uncertain_native_write_refreshes_the_changed_key_without_a_watcher() {
+        use crate::error::{MutationOutcome, StorageErrorKind};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = Path::new("note.md");
+        std::fs::write(directory.path().join(path), "originalword").unwrap();
+        let vault = Vault::open(&tantivy_config(directory.path()))
+            .await
+            .unwrap();
+        assert!(!vault.watch_enabled());
+        for (partial, valid) in [
+            ("partialword".as_bytes(), true),
+            (b"partialword \xf0".as_slice(), false),
+        ] {
+            let file = directory.path().join(path);
+            let error = vault
+                .run_mutation(move |_| async move {
+                    // Model an I/O failure after a prefix reached the destination.
+                    std::fs::write(file, partial).unwrap();
+                    Err::<(), _>(
+                        VaultError::storage(
+                            "write",
+                            "note.md",
+                            StorageErrorKind::Unavailable,
+                            "short write",
+                        )
+                        .with_mutation_outcome(MutationOutcome::Unknown),
+                    )
+                })
+                .await
+                .unwrap_err();
+            let VaultError::Storage {
+                message, outcome, ..
+            } = error
+            else {
+                panic!("missing storage outcome");
+            };
+            assert_eq!(outcome, MutationOutcome::Unknown);
+            assert!(message.contains("short write"));
+            assert_eq!(message.contains("Index refresh failed"), !valid);
+            assert_eq!(std::fs::read(directory.path().join(path)).unwrap(), partial);
+            assert_eq!(vault.read_index().get_note(path).is_some(), valid);
+            assert!(
+                vault
+                    .search_text("originalword", 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                vault.search_text("partialword", 0).await.unwrap().len(),
+                usize::from(valid)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn committed_projection_errors_preserve_the_underlying_failure_kind() {
         use crate::error::{MutationOutcome, StorageErrorKind};
 
@@ -3598,7 +3934,7 @@ mod tests {
         assert!(!vault.watch_enabled());
         let before = vault.read_index().get_note(path).unwrap().clone();
         let mut verified_stat = before.stat.clone();
-        verified_stat.modified = Some(chrono::Utc::now() + chrono::Duration::seconds(5));
+        verified_stat.modified = Some(jiff::Timestamp::now() + std::time::Duration::from_secs(5));
         let raw = vault.read_note(path).await.unwrap();
         assert_eq!(
             vault
@@ -3636,7 +3972,7 @@ mod tests {
                 .unwrap()
                 .query_snapshot()
                 .unwrap()
-                .capture_entries(&HashSet::from([path.as_os_str().to_owned()]))
+                .capture_entries(vec![path.as_os_str().to_owned()])
                 .remove(path.as_os_str())
                 .unwrap()
         };
@@ -3866,7 +4202,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_regex_scans_skip_vanished_candidates_without_watching() {
+    async fn zero_width_matches_count_against_tool_limits_only() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("note.md"), "x".repeat(16_384)).unwrap();
+        let vault = Vault::open(&test_config(directory.path())).await.unwrap();
+        let budget = SnippetBudget::bounded(0, None);
+        let limited = vault.search_regex_with_limit("", budget, 1).await;
+        assert!(!listing_bound_exceeded(&limited));
+        assert!(limited.unwrap_err().is_search_result_limit());
+        let exact = SnippetBudget::bounded(0, Some(16_384));
+        let hits = vault.search_regex_with_limit("", exact, 1).await.unwrap();
+        assert_eq!(hits[0].matches.windows.len(), 16_384);
+        assert_eq!(
+            vault.search_regex("", 0).await.unwrap()[0].matches.len(),
+            16_385
+        );
+        let index = vault.read_index();
+        let all = index.search_regex(directory.path(), "", 0, 0).unwrap();
+        assert_eq!(all[0].matches.len(), 16_385);
+    }
+
+    #[test]
+    fn native_search_errors_report_the_cause_without_custom_io_payloads() {
+        use crate::error::StorageErrorKind;
+        use std::io::ErrorKind;
+
+        for (cause, expected) in [
+            (ErrorKind::InvalidData, StorageErrorKind::InvalidSource),
+            (
+                ErrorKind::PermissionDenied,
+                StorageErrorKind::PermissionDenied,
+            ),
+            (ErrorKind::Other, StorageErrorKind::Unavailable),
+        ] {
+            let error = std::io::Error::new(cause, "sensitive input");
+            let failure =
+                skip_changed_search_candidate(Path::new("note.md"), error.into()).unwrap_err();
+            assert!(!failure.to_string().contains("sensitive input"));
+            assert!(matches!(failure, VaultError::Storage { kind, .. } if kind == expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_search_fails_when_a_selected_note_is_no_longer_utf8() {
+        for ranked in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            std::fs::write(root.join("a.md"), "needle healthy").unwrap();
+            let path = root.join("z.md");
+            std::fs::write(&path, "needle damaged").unwrap();
+            let mut config = test_config(root);
+            config.watch = false;
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            std::fs::write(&path, [0xff]).unwrap();
+
+            let assert_invalid = |result: VaultResult<Vec<SearchResult>>| {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    VaultError::Storage {
+                        operation,
+                        path,
+                        kind: crate::error::StorageErrorKind::InvalidSource,
+                        ..
+                    } if operation == "read" && path == "z.md"
+                ));
+            };
+            assert_invalid(vault.search_regex("needle", 0).await);
+            assert_invalid(vault.search_text("needle", 20).await);
+            assert_invalid(vault.read_index().search_regex(root, "needle", 0, 0));
+            assert_invalid(vault.read_index().search_text(root, "needle", 0));
+
+            // A satisfied scan limit and a score-only ranked query require
+            // no source bytes from the damaged note.
+            let first = vault
+                .search_text_with_options("healthy", 20, 1, false, None)
+                .await
+                .unwrap();
+            assert_eq!(first[0].path, Path::new("a.md"));
+            if ranked {
+                let hits = vault.search_text("damaged", 0).await.unwrap();
+                assert_eq!(hits[0].path, Path::new("z.md"));
+                assert!(hits[0].matches.is_empty());
+            }
+            std::fs::write(&path, "needle repaired").unwrap();
+            assert_eq!(vault.search_regex("needle", 0).await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_search_skips_missing_or_nonregular_candidates() {
         for ranked in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             std::fs::write(directory.path().join("a.md"), "needle vanished").unwrap();
@@ -3878,22 +4303,41 @@ mod tests {
             assert!(!vault.is_scoped());
             std::fs::remove_file(directory.path().join("a.md")).unwrap();
 
-            for hits in [
-                vault.search_regex("needle", 40).await.unwrap(),
-                vault
-                    .search_regex_with_limit("needle", 40, 1)
-                    .await
-                    .unwrap(),
-            ] {
+            let assert_skipped = async || {
+                for hits in [
+                    vault.search_regex("needle", 40).await.unwrap(),
+                    vault
+                        .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
+                        .await
+                        .map(search_utils::separate_results)
+                        .unwrap(),
+                ] {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                if ranked {
+                    let hits = vault.search_text("vanished", 40).await.unwrap();
+                    assert_eq!(hits[0].path, Path::new("a.md"));
+                    assert!(hits[0].score.is_some());
+                    assert!(hits[0].matches.is_empty());
+                } else {
+                    let hits = vault.search_text("needle", 40).await.unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                let index = vault.read_index();
+                assert!(index.get_note(Path::new("a.md")).is_some());
+                let hits = index.search_text(directory.path(), "needle", 40).unwrap();
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].path, Path::new("z.md"));
+            };
+            assert_skipped().await;
+            #[cfg(unix)]
+            {
+                let _socket =
+                    std::os::unix::net::UnixListener::bind(directory.path().join("a.md")).unwrap();
+                assert_skipped().await;
             }
-            if !ranked {
-                let hits = vault.search_text("needle", 40).await.unwrap();
-                assert_eq!(hits.len(), 1);
-                assert_eq!(hits[0].path, Path::new("z.md"));
-            }
-            assert!(vault.read_index().get_note(Path::new("a.md")).is_some());
         }
     }
 
@@ -4047,7 +4491,7 @@ mod tests {
         symlink("folder", directory.path().join("directory-alias")).unwrap();
         let vault = Vault::open(&test_config(directory.path())).await.unwrap();
         let files = vault
-            .list_regular_files(Path::new(""), true, None)
+            .list_regular_files(Path::new(""), true, None, || Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -4068,12 +4512,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            vault.list_regular_files(Path::new(""), false, None).await,
+            vault
+                .list_regular_files(Path::new(""), false, None, || Ok(()))
+                .await,
             Err(VaultError::OutsideVault(_))
         ));
         assert_eq!(
             vault
-                .list_regular_files(Path::new(""), false, Some("alias.md"))
+                .list_regular_files(Path::new(""), false, Some("alias.md"), || Ok(()))
                 .await
                 .unwrap(),
             [PathBuf::from("alias.md")]
@@ -4112,14 +4558,14 @@ mod tests {
         assert!(vault.catalog_ready());
         assert_eq!(vault.source_status().unwrap().catalog_phase, "reconciling");
         assert_eq!(vault.search_by_tag("cached").unwrap().len(), 1);
-        let error = VaultError::storage(
+        let mut error = VaultError::storage(
             "replace",
             "note.md",
             crate::error::StorageErrorKind::Unavailable,
             "publication acknowledgment was lost",
         )
         .with_mutation_outcome(crate::error::MutationOutcome::Unknown);
-        vault.reconcile_after_mutation_error(&error);
+        vault.reconcile_after_mutation_error(&mut error).await;
         assert!(vault.inner.reconcile_needed.load(Ordering::Acquire));
         #[cfg(has_embeddings)]
         assert!(vault.require_semantic_catalog().is_err());
@@ -4134,14 +4580,16 @@ mod tests {
         // Consuming a repair request does not make the previous projection valid.
         vault.inner.reconcile_needed.store(false, Ordering::Release);
         assert!(vault.require_catalog().is_err());
-        let identity_error = VaultError::storage(
+        let mut identity_error = VaultError::storage(
             "replace",
             "note.md",
             crate::error::StorageErrorKind::IdentityChanged,
             "reopen required",
         )
         .with_mutation_outcome(crate::error::MutationOutcome::Unknown);
-        vault.reconcile_after_mutation_error(&identity_error);
+        vault
+            .reconcile_after_mutation_error(&mut identity_error)
+            .await;
         assert!(!vault.inner.reconcile_needed.load(Ordering::Acquire));
         // The background owner has not been polled; dropping the vault cancels
         // initialization without launching a connection to the fixture hostname.
@@ -4198,7 +4646,7 @@ mod tests {
     ) {
         configure_periodic_template(root, period, template);
         let vault = Vault::open(&test_config(root)).await.unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let date = Date::new(2026, 1, 2).unwrap();
 
         let result = vault.create_periodic_note(period, Some(date), None).await;
 
@@ -4239,7 +4687,7 @@ mod tests {
             let (_directory, root, _canary) = periodic_template_fixture();
             configure_periodic_template(&root, &period, Path::new("Templates/missing"));
             let vault = Vault::open(&test_config(&root)).await.unwrap();
-            let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+            let date = Date::new(2026, 1, 2).unwrap();
 
             let note = vault
                 .create_periodic_note(&period, Some(date), None)
@@ -4284,7 +4732,7 @@ mod tests {
                 .unwrap();
                 configure_periodic_template(&root, &period, Path::new(template));
                 let vault = Vault::open(&test_config(&root)).await.unwrap();
-                let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+                let date = Date::new(2026, 1, 2).unwrap();
 
                 let note = vault
                     .create_periodic_note(&period, Some(date), None)
@@ -4310,7 +4758,7 @@ mod tests {
                 let native_match = root.join("templates/daily.md").is_file();
                 configure_periodic_template(&root, &period, Path::new(template));
                 let vault = Vault::open(&test_config(&root)).await.unwrap();
-                let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+                let date = Date::new(2026, 1, 2).unwrap();
 
                 let note = vault
                     .create_periodic_note(&period, Some(date), None)
@@ -4360,7 +4808,7 @@ mod tests {
             std::os::unix::fs::symlink("inside.md", root.join("Templates/linked.md")).unwrap();
             configure_periodic_template(&root, &period, Path::new("Templates/linked"));
             let vault = Vault::open(&test_config(&root)).await.unwrap();
-            let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+            let date = Date::new(2026, 1, 2).unwrap();
 
             let note = vault
                 .create_periodic_note(&period, Some(date), None)
@@ -4523,6 +4971,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inserts_keep_a_terminal_frontmatter_delimiter_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let path = Path::new("log.md");
+        for newline in ["\n", "\r\n"] {
+            let note = format!("---{newline}status: ready{newline}---");
+            vault.write_note(path, &note).await.unwrap();
+            for text in ["entry\n", " \n"] {
+                for result in [
+                    vault.prepend_note(path, text).await,
+                    vault.append_note(path, text).await,
+                ] {
+                    assert!(matches!(result, Err(VaultError::InvalidSourceRange(_))));
+                }
+            }
+            vault.prepend_note(path, "").await.unwrap();
+            vault.append_note(path, "").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), note);
+
+            let text = format!("{newline}記録");
+            vault.prepend_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+            vault.write_note(path, &note).await.unwrap();
+            vault.append_note(path, &text).await.unwrap();
+            assert_eq!(
+                vault.read_note(path).await.unwrap(),
+                format!("{note}{text}")
+            );
+        }
+
+        for note in [
+            "",
+            "---",
+            "body\n---",
+            "---\nx: 1\n---\n",
+            "---\nx: 1\n---\nbody\n---",
+        ] {
+            vault.write_note(path, note).await.unwrap();
+            vault.append_note(path, "raw").await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), format!("{note}raw"));
+        }
+    }
+
+    #[tokio::test]
+    async fn append_validates_the_whole_note_before_creation_or_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let path = Path::new("new/draft.md");
+        let destination = dir.path().join(path);
+
+        assert!(vault.append_note(path, "---\nDraft\n---\n").await.is_err());
+        assert!(!destination.exists());
+        vault.append_note(path, "---\n").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            let other = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)
+                .unwrap();
+            fs2::FileExt::try_lock_exclusive(&other).unwrap();
+            assert!(matches!(
+                vault.append_note(path, "Draft\n").await,
+                Err(VaultError::Storage {
+                    kind: crate::error::StorageErrorKind::Conflict,
+                    outcome: crate::error::MutationOutcome::NotDispatched,
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read_to_string(&destination).unwrap(), "---\n");
+        }
+
+        vault.append_note(path, "Draft\n").await.unwrap();
+        // Closing the frontmatter now would turn plain text into a scalar.
+        assert!(vault.append_note(path, "---\n").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "---\nDraft\n"
+        );
+    }
+
+    #[tokio::test]
     async fn vault_delete_removes_from_index() {
         let dir = tempfile::tempdir().unwrap();
         create_test_vault(dir.path());
@@ -4605,19 +5138,172 @@ mod tests {
         std::fs::write(dir.path().join(&disk_path), "# Unicode\n").unwrap();
 
         let vault = Vault::open(&test_config(dir.path())).await.unwrap();
-        let metadata = vault.get_indexed_note_metadata_batch([
-            disk_path.as_path(),
-            Path::new("missing.md"),
-            Path::new(composed),
-        ]);
+        let indexed = vault
+            .list_with_metadata(Path::new("Knowledge"), false, None, |path, metadata| {
+                Some((path, metadata.map(|note| note.title.clone())))
+            })
+            .await
+            .unwrap();
+        assert_eq!(indexed, vec![(disk_path, Some("e\u{301}".into()))]);
 
-        assert_eq!(metadata.len(), 3);
-        assert_eq!(
-            metadata[0].as_ref().map(|meta| meta.title.as_str()),
-            disk_path.file_stem().and_then(|stem| stem.to_str())
-        );
-        assert!(metadata[1].is_none());
-        assert!(metadata[2].is_none());
+        let index = vault.read_index();
+        assert!(index.get_note(Path::new("missing.md")).is_none());
+        assert!(index.get_note(Path::new(composed)).is_none());
+    }
+
+    #[tokio::test]
+    async fn append_after_external_rename_retires_the_prior_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        std::fs::write(root.join(old), "#handover coffeebean").unwrap();
+        std::fs::write(root.join("Reference.md"), "[[Café]]").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        assert_eq!(vault.read_index().backlinks_to(old).len(), 1);
+
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+        vault.append_note(actual, " confirmed").await.unwrap();
+
+        let index = vault.read_index();
+        assert_eq!(index.stats().total_notes, 2);
+        assert!(!index.tracks(old));
+        assert_eq!(index.source_revision(old), None);
+        assert_eq!(index.notes_with_tag("handover").len(), 1);
+        assert_eq!(index.backlinks_to(actual).len(), 1);
+        let hits = vault.tantivy().unwrap().search("coffeebean", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, actual);
+    }
+
+    #[tokio::test]
+    async fn delete_after_external_rename_retires_the_prior_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Café.md");
+        let actual = Path::new("Cafe\u{301}.md");
+        std::fs::write(root.join(old), "coffeebean").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+
+        vault.delete_note(actual).await.unwrap();
+
+        assert!(vault.read_index().notes().is_empty());
+        let lexical = vault.tantivy().unwrap();
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_retires_the_prior_spelling_if_the_parent_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = Path::new("Menu/Café.md");
+        let actual = Path::new("Menu/café.md");
+        std::fs::create_dir(root.join("Menu")).unwrap();
+        std::fs::write(root.join(old), "coffeebean").unwrap();
+        let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+        assert!(vault.read_index().tracks(old));
+        std::fs::rename(root.join(old), root.join(actual)).unwrap();
+        std::fs::remove_file(root.join(actual)).unwrap();
+        std::fs::remove_dir(root.join("Menu")).unwrap();
+
+        vault.reindex_source_local(actual).unwrap();
+        assert!(vault.read_index().notes().is_empty());
+        let lexical = vault.tantivy().unwrap();
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_preserves_distinct_native_spellings() {
+        for (original, other) in [
+            ("Café.md", "Cafe\u{301}.md"),
+            ("Café.md", "café.md"),
+            ("Izmir.md", "ızmir.md"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join(original), "#first").unwrap();
+            if root.join(other).exists() {
+                continue; // This volume treats the two spellings as one entry.
+            }
+            let vault = Vault::open(&test_config(root)).await.unwrap();
+            std::fs::write(root.join(other), "#second").unwrap();
+            vault
+                .append_note(Path::new(other), " updated")
+                .await
+                .unwrap();
+            let index = vault.read_index();
+            assert_eq!(index.get_note(Path::new(original)).unwrap().tags, ["first"]);
+            assert_eq!(index.get_note(Path::new(other)).unwrap().tags, ["second"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn renamed_note_retires_all_missing_spellings_but_keeps_live_siblings() {
+        for keep_sibling in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = Path::new("Menu/Café.md");
+            let sibling = Path::new("Menu/Cafe\u{301}.md");
+            let actual = Path::new("Menu/café.md");
+            std::fs::create_dir(root.join("Menu")).unwrap();
+            std::fs::write(root.join(old), "coffeebean").unwrap();
+            if root.join(sibling).exists() || root.join(actual).exists() {
+                return; // This volume cannot distinguish all three names.
+            }
+            std::fs::write(root.join(sibling), "tealeaf").unwrap();
+            let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+            assert_eq!(vault.read_index().notes().len(), 2);
+            std::fs::rename(root.join(old), root.join(actual)).unwrap();
+            if !keep_sibling {
+                std::fs::remove_file(root.join(sibling)).unwrap();
+            }
+
+            vault.append_note(actual, " confirmed").await.unwrap();
+            let index = vault.read_index();
+            assert!(!index.tracks(old));
+            assert_eq!(index.source_revision(old), None);
+            assert!(index.tracks(actual));
+            assert_eq!(index.tracks(sibling), keep_sibling);
+            assert_eq!(index.notes().len(), 1 + usize::from(keep_sibling));
+            let lexical = vault.tantivy().unwrap();
+            let hits = lexical.search("coffeebean", 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, actual);
+            let tea = lexical.search("tealeaf", 5).unwrap();
+            assert_eq!(tea.len(), usize::from(keep_sibling));
+            if keep_sibling {
+                assert_eq!(tea[0].0, sibling);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recreation_and_rename_respect_the_current_spelling_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let public = Path::new("Café.md");
+        let excluded = Path::new("Cafe\u{301}.md");
+        let mut config = tantivy_config(root);
+        config.exclude_patterns = vec![excluded.to_str().unwrap().into()];
+        std::fs::write(root.join(public), "coffeebean").unwrap();
+        let vault = Vault::open(&config).await.unwrap();
+        let lexical = vault.tantivy().unwrap();
+
+        std::fs::remove_file(root.join(public)).unwrap();
+        vault
+            .create_note(excluded, "replacement", None)
+            .await
+            .unwrap();
+        assert_eq!(vault.vault_stats().unwrap().excluded_notes, 1);
+        assert!(vault.read_index().notes().is_empty());
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
+
+        std::fs::rename(root.join(excluded), root.join(public)).unwrap();
+        vault.append_note(public, " edited").await.unwrap();
+        assert_eq!(vault.vault_stats().unwrap().excluded_notes, 0);
+        assert_eq!(lexical.search("replacement", 5).unwrap().len(), 1);
+        assert!(lexical.search("coffeebean", 5).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4856,6 +5542,35 @@ mod tests {
         let content = vault.read_note(Path::new("fm.md")).await.unwrap();
         assert!(content.starts_with("---\n"));
         assert!(content.contains("Body\n"));
+    }
+
+    #[tokio::test]
+    async fn vault_create_note_inserts_properties_after_one_leading_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let fields = serde_json::json!({"key": "val"});
+        let empty = serde_json::json!({});
+        let text = "\u{feff}# Title\n";
+        for (name, input, data, expected) in [
+            (
+                "signed.md",
+                text,
+                Some(&fields),
+                "\u{feff}---\nkey: val\n---\n# Title\n",
+            ),
+            ("empty.md", text, Some(&empty), text),
+            ("raw.md", text, None, text),
+            (
+                "double.md",
+                "\u{feff}\u{feff}text",
+                Some(&fields),
+                "\u{feff}---\nkey: val\n---\n\u{feff}text",
+            ),
+        ] {
+            let path = Path::new(name);
+            vault.create_note(path, input, data).await.unwrap();
+            assert_eq!(vault.read_note(path).await.unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -5385,27 +6100,49 @@ mod tests {
         vault.move_note(new_path, now_excluded).await.unwrap();
         assert_eq!(runtime.pending_kind(new_path), Some(PendingKind::Remove));
         assert_eq!(runtime.pending_kind(now_excluded), None);
+
+        let composed = Path::new("Café.md");
+        let renamed = Path::new("Cafe\u{301}.md");
+        vault.write_note(composed, "# Update\n").await.unwrap();
+        std::fs::rename(dir.path().join(composed), dir.path().join(renamed)).unwrap();
+        vault.append_note(renamed, "edited").await.unwrap();
+        assert_eq!(runtime.pending_kind(composed), Some(PendingKind::Remove));
+        assert_eq!(runtime.pending_kind(renamed), Some(PendingKind::Upsert));
     }
 
     #[cfg(has_embeddings)]
-    #[tokio::test]
-    async fn audience_scope_filters_semantic_and_hybrid_candidates_before_top_k() {
-        let directory = tempfile::tempdir().unwrap();
-        let allowed_scope = "slack-t1-dm-zzz";
-        let denied_scope = "slack-t1-dm-aaa";
-        for (scope, user) in [(allowed_scope, "UZ"), (denied_scope, "UA")] {
-            let folder = directory.path().join(format!("Organize/Work/{scope}"));
+    async fn private_search_vault(
+        root: &Path,
+        notes: &[(&str, &str)],
+        extra_hidden: usize,
+    ) -> (Vault, Vault) {
+        let allowed = "slack-t1-dm-zzz";
+        let denied = "slack-t1-dm-aaa";
+        let write = |scope: &str, user: &str, name: &str, body: &str| {
+            let folder = root.join(format!("Organize/Work/{scope}"));
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(
-                folder.join("decision.md"),
-                format!("---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: bloomer\nstar_label: bloom\nworkspace_id: T1\naudience_kind: dm\naudience_id: {user}\n---\n# Launch\nlaunch schedule\n"),
+                folder.join(name),
+                format!("---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\nstar_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: {user}\n---\n{body}\n"),
             )
             .unwrap();
+        };
+        for &(name, body) in notes {
+            write(allowed, "U1", name, body);
+        }
+        write(denied, "U2", "decision.md", "# Launch\nlaunch schedule");
+        for n in 0..extra_hidden {
+            write(
+                denied,
+                "U2",
+                &format!("other-{n}.md"),
+                &"violet ".repeat(120),
+            );
         }
         let model = Arc::new(TestEmbedder::new());
         let loader: EmbeddingLoaderFuture =
             Box::pin(async move { Ok(model as Arc<dyn embeddings::Embedder>) });
-        let mut config = embedding_config(directory.path());
+        let mut config = embedding_config(root);
         config.tantivy = true;
         let vault = Vault::open_with_embedding_loader(&config, Some(loader))
             .await
@@ -5420,23 +6157,45 @@ mod tests {
         })
         .await
         .unwrap();
-        let scope = ReadScope {
-            version: 1,
-            tenant_id: "bloomer".into(),
-            star_label: "bloom".into(),
-            workspace_id: "T1".into(),
-            audience_kind: "dm".into(),
-            audience_id: "UZ".into(),
-            purpose: "conversation".into(),
-            scope_id: allowed_scope.into(),
-            allowed_prefixes: vec![format!("Organize/Work/{allowed_scope}/")],
-            expires_at: 4_000_000_000.0,
-        };
-        let scoped = vault.with_read_scope(scope).unwrap();
-        let expected = PathBuf::from(format!("Organize/Work/{allowed_scope}/decision.md"));
+        let scoped = vault
+            .with_read_scope(private_scope(allowed, &format!("Organize/Work/{allowed}")))
+            .unwrap();
+        (vault, scoped)
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn private_hybrid_scores_ignore_other_audiences() {
+        let notes = [
+            ("first.md", "violet"),
+            ("second.md", "violet violet"),
+            ("third.md", "violet violet violet"),
+        ];
+        let base = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (_, baseline) = private_search_vault(base.path(), &notes, 0).await;
+        let (_, expanded) = private_search_vault(other.path(), &notes, 12).await;
+        let scores = baseline.search_hybrid("violet", 3, 3, 0.5).unwrap();
+        assert_eq!(scores.len(), 3);
+        // The middle match is sensitive to corpus statistics after min-max scaling.
+        assert!(scores[0].1 > scores[1].1 && scores[1].1 > scores[2].1);
+        assert_eq!(expanded.search_hybrid("violet", 3, 3, 0.5).unwrap(), scores);
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn audience_scope_filters_semantic_and_hybrid_candidates_before_top_k() {
+        let directory = tempfile::tempdir().unwrap();
+        let (vault, scoped) = private_search_vault(
+            directory.path(),
+            &[("decision.md", "# Launch\nlaunch schedule")],
+            0,
+        )
+        .await;
+        let expected = PathBuf::from("Organize/Work/slack-t1-dm-zzz/decision.md");
         assert_eq!(
             vault.search_semantic("launch", 1).unwrap()[0].0,
-            PathBuf::from(format!("Organize/Work/{denied_scope}/decision.md"))
+            PathBuf::from("Organize/Work/slack-t1-dm-aaa/decision.md")
         );
         assert_eq!(scoped.search_semantic("launch", 1).unwrap()[0].0, expected);
         assert_eq!(
@@ -5444,6 +6203,24 @@ mod tests {
             expected
         );
         assert!(scoped.write_note(&expected, "overwrite").await.is_err());
+        let assert_coverage = |vectors| {
+            let expected = Some(crate::models::SemanticCoverage {
+                total_notes: 1,
+                vector_notes: vectors,
+            });
+            assert_eq!(
+                scoped.search_semantic_ranked("launch", 1).unwrap().coverage,
+                expected
+            );
+            assert_eq!(
+                scoped
+                    .search_hybrid_ranked("launch", 1, 1, 0.25)
+                    .unwrap()
+                    .coverage,
+                expected
+            );
+        };
+        assert_coverage(1);
 
         // A cached vector must not become evidence for a replacement source revision.
         let replacement = scoped
@@ -5452,6 +6229,7 @@ mod tests {
             .unwrap()
             .replace("schedule", "replacement");
         std::fs::write(directory.path().join(&expected), replacement).unwrap();
+        assert_coverage(0);
         assert!(scoped.search_semantic("launch", 1).unwrap().is_empty());
         assert!(
             scoped
@@ -5459,6 +6237,71 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(has_embeddings)]
+    #[tokio::test]
+    async fn private_ranked_context_requires_the_admitted_file_and_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_vault, scoped) = private_search_vault(
+            directory.path(),
+            &[("decision.md", "# Launch\nlaunch schedule")],
+            0,
+        )
+        .await;
+        let expected = PathBuf::from("Organize/Work/slack-t1-dm-zzz/decision.md");
+        let raw = scoped.read_note(&expected).await.unwrap();
+        let native = directory.path().join(&expected);
+        let revision = source::source_revision(&raw);
+        let hits = scoped.search_semantic_ranked("launch", 1).unwrap().results;
+        // Change just the observation obtained for rendering. Checks outside
+        // that window see the original admitted source both times.
+        for replacement in [
+            raw.replace("audience_id: U1", "audience_id: U2"),
+            raw.replace("schedule", "updated"),
+        ] {
+            scoped
+                .check_result_revision(&expected, &revision)
+                .await
+                .unwrap();
+            std::fs::write(&native, replacement).unwrap();
+            for full in [false, true] {
+                assert!(matches!(
+                    semantic_results::render_many_authorized(&scoped, hits.clone(), "launch", full).await,
+                    Err(VaultError::NoteNotFound(path)) if path == expected
+                ));
+            }
+            std::fs::write(&native, &raw).unwrap();
+            scoped
+                .check_result_revision(&expected, &revision)
+                .await
+                .unwrap();
+        }
+        let current =
+            semantic_results::render_many_authorized(&scoped, hits.clone(), "launch", true)
+                .await
+                .unwrap();
+        assert_eq!(current[0].content.as_deref(), Some(raw.as_str()));
+        #[cfg(unix)]
+        {
+            let moved = native.with_file_name("moved.md");
+            std::fs::rename(&native, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &native).unwrap();
+            assert_eq!(scoped.read_note(&expected).await.unwrap(), raw);
+            assert!(
+                scoped
+                    .check_result_revision(&expected, &revision)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                semantic_results::render_many_authorized(&scoped, hits, "launch", false)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&native).unwrap();
+            std::fs::rename(moved, &native).unwrap();
+        }
     }
 
     #[cfg(has_embeddings)]
@@ -5561,12 +6404,11 @@ mod tests {
 
         async fn wait_for_revision(vault: &Vault, expected: &str) {
             let runtime = vault.inner.embedding_runtime.get().unwrap();
-            let paths = std::collections::HashSet::from([OsString::from("policy.md")]);
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     if let Ok(snapshot) = runtime.query_snapshot()
                         && snapshot
-                            .capture_entries(&paths)
+                            .capture_entries(vec!["policy.md".into()])
                             .get(Path::new("policy.md").as_os_str())
                             .is_some_and(|entry| entry.source_revision == expected)
                     {
@@ -5617,14 +6459,27 @@ mod tests {
             .await
             .unwrap();
         wait_for_revision(&vault, &new_revision).await;
+        vault
+            .write_note(Path::new("new.md"), "A second note")
+            .await
+            .unwrap();
         drop(release_guard);
-        let mut hits = query.await.unwrap().unwrap();
+        let page = query.await.unwrap().unwrap();
+        assert_eq!(
+            page.coverage,
+            Some(crate::models::SemanticCoverage {
+                total_notes: 1,
+                vector_notes: 1
+            })
+        );
+        let mut hits = page.results;
         assert_eq!(hits.len(), 1);
         let hit = hits.remove(0);
-        assert_eq!(hit.entry.source_revision, old_revision);
-        assert_eq!(hit.evidence.scope, crate::models::EvidenceScope::Note);
+        assert_eq!(hit.source_revision(), old_revision);
+        let evidence = hit.evidence();
+        assert_eq!(evidence.scope, crate::models::EvidenceScope::Note);
         assert_eq!(
-            hit.evidence.range,
+            evidence.range,
             crate::models::SourceRange {
                 start_byte: 0,
                 end_byte: old_source.len(),

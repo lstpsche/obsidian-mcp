@@ -1,20 +1,27 @@
 //! YAML frontmatter parsing, serialization, and field-level manipulation.
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde_yaml::{Mapping, Value as YamlValue};
+
 use crate::error::{VaultError, VaultResult};
+
+/// Keep a leading UTF-8 signature separate from Markdown and all edits.
+pub(super) fn split_bom(content: &str) -> (&str, &str) {
+    match content.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", content),
+    }
+}
 
 /// Extract raw frontmatter string from markdown content.
 /// Returns `None` if no frontmatter block exists.
 /// Returns `(yaml_str, body_start_byte_offset)`.
 pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
-    let after_open = if content.starts_with("---\n") {
-        4
-    } else if content.starts_with("---\r\n") {
-        5
-    } else {
-        return None;
-    };
-
-    let rest = &content[after_open..];
+    let (_, markdown) = split_bom(content);
+    let rest = markdown
+        .strip_prefix("---\n")
+        .or_else(|| markdown.strip_prefix("---\r\n"))?;
+    let after_open = content.len() - rest.len();
     let mut pos = 0;
 
     loop {
@@ -39,12 +46,42 @@ pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
     }
 }
 
-/// Get the body content (everything after frontmatter).
-pub fn get_body(content: &str) -> &str {
-    match extract_raw_frontmatter(content) {
-        Some((_, body_start)) => &content[body_start..],
-        None => content,
+/// Both insert positions meet the delimiter when a note ends at its closing
+/// `---` without a line break. Keep the same CR handling as the delimiter parser.
+pub(super) fn checked_body_start(content: &str, inserted: &str) -> VaultResult<usize> {
+    let Some((_, start)) = extract_raw_frontmatter(content) else {
+        return Ok(split_bom(content).0.len());
+    };
+    if start == content.len() && !content.ends_with('\n') {
+        let next = inserted.trim_start_matches('\r');
+        if !next.is_empty() && !next.starts_with('\n') {
+            return Err(VaultError::InvalidSourceRange(
+                "Start inserted content with a line break to keep the closing frontmatter delimiter on its own line.".into(),
+            ));
+        }
     }
+    Ok(start)
+}
+
+/// Validate the complete result before either a native append or a remote rewrite.
+pub(super) fn checked_append(mut content: String, suffix: &str) -> VaultResult<String> {
+    if !content.ends_with('\n') {
+        checked_body_start(&content, suffix)?;
+    }
+    content.push_str(suffix);
+    parse_frontmatter(&content)?;
+    Ok(content)
+}
+
+/// Start of the Markdown body in the raw bytes, after any signature and properties.
+pub(super) fn body_start(content: &str) -> usize {
+    extract_raw_frontmatter(content)
+        .map_or_else(|| split_bom(content).0.len(), |(_, offset)| offset)
+}
+
+/// Get the body content (everything after the UTF-8 signature and frontmatter).
+pub fn get_body(content: &str) -> &str {
+    &content[body_start(content)..]
 }
 
 /// Parse frontmatter YAML into a `serde_json::Value` (JSON object).
@@ -62,8 +99,7 @@ pub fn parse_frontmatter(content: &str) -> VaultResult<Option<serde_json::Value>
         return Ok(Some(serde_json::Value::Object(serde_json::Map::new())));
     }
 
-    let value: serde_json::Value = serde_yaml::from_str(yaml_str)
-        .map_err(|e| VaultError::Other(format!("Frontmatter YAML parse error: {e}")))?;
+    let value: serde_json::Value = serde_yaml::from_str(yaml_str).map_err(yaml_parse_error)?;
 
     match &value {
         serde_json::Value::Object(_) => Ok(Some(value)),
@@ -121,6 +157,72 @@ pub fn extract_aliases(frontmatter: &serde_json::Value) -> Vec<String> {
     extract_string_list(frontmatter, "aliases")
 }
 
+fn yaml_parse_error(error: serde_yaml::Error) -> VaultError {
+    VaultError::Other(format!("Frontmatter YAML parse error: {error}"))
+}
+
+pub(super) fn yaml_write_error(error: serde_yaml::Error) -> VaultError {
+    VaultError::Other(format!("Cannot serialize frontmatter: {error}"))
+}
+
+/// Read names as strings, just like the JSON view, but keep YAML values.
+/// A JSON round trip would turn nonfinite numbers into literal nulls.
+pub(super) fn editable_frontmatter(content: &str) -> serde_yaml::Result<Option<(Mapping, &str)>> {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Mapping;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a YAML mapping with unique property names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Mapping, A::Error> {
+            let mut fields = Mapping::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(key.as_str()) {
+                    return Err(de::Error::custom("duplicate frontmatter property name"));
+                }
+                fields.insert(YamlValue::String(key), map.next_value()?);
+            }
+            Ok(fields)
+        }
+    }
+
+    let Some((raw, body_start)) = extract_raw_frontmatter(content) else {
+        return Ok(None);
+    };
+    let fields = if raw.trim().is_empty() {
+        Mapping::new()
+    } else {
+        serde_yaml::Deserializer::from_str(raw).deserialize_map(Fields)?
+    };
+    Ok(Some((fields, &content[body_start..])))
+}
+
+// YAML serialization can collapse distinct nested names in the JSON view.
+// For example, an unquoted False becomes false beside an existing 'false'.
+fn has_string_keys(value: &YamlValue) -> bool {
+    match value {
+        YamlValue::Mapping(map) => map.iter().all(|(k, v)| k.is_string() && has_string_keys(v)),
+        YamlValue::Sequence(items) => items.iter().all(has_string_keys),
+        _ => true,
+    }
+}
+
+pub(super) fn render_edited_content(
+    bom: &str,
+    fields: &Mapping,
+    body: &str,
+) -> VaultResult<String> {
+    if !fields.values().all(has_string_keys) {
+        return Err(VaultError::Other(
+            "Quote non-string keys in nested YAML mappings before editing frontmatter".into(),
+        ));
+    }
+    let yaml = serde_yaml::to_string(fields).map_err(yaml_write_error)?;
+    Ok(format!("{bom}---\n{yaml}---\n{body}"))
+}
+
 /// Set a field in frontmatter. If frontmatter doesn't exist, creates it.
 /// Returns the modified full file content.
 pub fn set_frontmatter_field(
@@ -128,46 +230,42 @@ pub fn set_frontmatter_field(
     key: &str,
     value: serde_json::Value,
 ) -> VaultResult<String> {
-    let body = get_body(content);
-
-    let mut fm = parse_frontmatter(content)?
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-
-    fm.as_object_mut()
-        .ok_or_else(|| VaultError::Other("Frontmatter is not a YAML mapping".into()))?
-        .insert(key.to_string(), value);
-
-    Ok(rebuild_content(Some(&fm), body))
+    let (bom, markdown) = split_bom(content);
+    let (mut fields, body) = editable_frontmatter(content)
+        .map_err(yaml_parse_error)?
+        .unwrap_or_else(|| (Mapping::new(), markdown));
+    fields.insert(
+        YamlValue::String(key.to_owned()),
+        serde_yaml::to_value(value).map_err(yaml_write_error)?,
+    );
+    render_edited_content(bom, &fields, body)
 }
 
 /// Remove a field from frontmatter. Returns the modified full file content.
 /// Returns content unchanged if field doesn't exist or no frontmatter.
 pub fn remove_frontmatter_field(content: &str, key: &str) -> VaultResult<String> {
-    let mut fm = match parse_frontmatter(content)? {
-        Some(fm) => fm,
-        None => return Ok(content.to_string()),
+    let Some((mut fields, body)) = editable_frontmatter(content).map_err(yaml_parse_error)? else {
+        return Ok(content.to_string());
     };
-
-    let map = fm
-        .as_object_mut()
-        .ok_or_else(|| VaultError::Other("Frontmatter is not a YAML mapping".into()))?;
-
-    if !map.contains_key(key) {
+    if fields.shift_remove(key).is_none() {
         return Ok(content.to_string());
     }
 
-    map.remove(key);
-
-    let body = get_body(content);
-
-    if map.is_empty() {
-        Ok(body.to_string())
+    let (bom, _) = split_bom(content);
+    if fields.is_empty() {
+        // Keep body text from becoming a signature or a second set of properties.
+        if (bom.is_empty() && body.starts_with('\u{feff}'))
+            || extract_raw_frontmatter(body).is_some()
+        {
+            return Ok(format!("{bom}---\n---\n{body}"));
+        }
+        Ok(format!("{bom}{body}"))
     } else {
-        Ok(rebuild_content(Some(&fm), body))
+        render_edited_content(bom, &fields, body)
     }
 }
 
-/// Rebuild full file content from frontmatter value + body.
+/// Prepend properties to a verbatim body. A leading U+FEFF here is body text.
 pub fn rebuild_content(frontmatter: Option<&serde_json::Value>, body: &str) -> String {
     match frontmatter {
         Some(fm) if fm.as_object().is_some_and(|m| !m.is_empty()) => {
@@ -193,6 +291,53 @@ mod tests {
     #[test]
     fn extract_no_frontmatter() {
         assert!(extract_raw_frontmatter("# Just a heading\n").is_none());
+    }
+
+    #[test]
+    fn bom_is_only_an_encoding_signature_at_byte_zero() {
+        let body = "# Café\r\n\u{feff}text";
+        for newline in ["\n", "\r\n"] {
+            let header = format!("\u{feff}---{newline}key: val{newline}---{newline}");
+            let content = format!("{header}{body}");
+            let (yaml, offset) = extract_raw_frontmatter(&content).unwrap();
+            assert_eq!(yaml, format!("key: val{newline}"));
+            assert_eq!(offset, header.len());
+            assert_eq!(checked_body_start(&content, "start").unwrap(), offset);
+            assert_eq!(get_body(&content), body);
+            let after = set_frontmatter_field(&content, "key", json!("new")).unwrap();
+            assert!(after.starts_with("\u{feff}---\n"));
+            assert_eq!(
+                parse_frontmatter(&after).unwrap(),
+                Some(json!({"key": "new"}))
+            );
+            assert_eq!(
+                remove_frontmatter_field(&after, "key").unwrap(),
+                format!("\u{feff}{body}")
+            );
+            for prefix in [" ", "\u{feff}", "\n"] {
+                assert!(extract_raw_frontmatter(&format!("{prefix}{content}")).is_none());
+            }
+        }
+        assert!(checked_body_start("\u{feff}---\nkey: val\n---", "text").is_err());
+    }
+
+    #[test]
+    fn bom_stays_first_when_adding_frontmatter_or_body_text() {
+        let content = "\u{feff}# Title\n";
+        assert_eq!(get_body(content), "# Title\n");
+        assert_eq!(get_body("\u{feff}\u{feff}text"), "\u{feff}text");
+        let added = set_frontmatter_field(content, "key", json!("val")).unwrap();
+        assert_eq!(added, "\u{feff}---\nkey: val\n---\n# Title\n");
+        assert_eq!(
+            checked_body_start(content, "text\n").unwrap(),
+            '\u{feff}'.len_utf8()
+        );
+        assert_eq!(remove_frontmatter_field(&added, "key").unwrap(), content);
+
+        let embedded = "---\nkey: val\n---\n\u{feff}text";
+        let removed = remove_frontmatter_field(embedded, "key").unwrap();
+        assert_eq!(get_body(&removed), "\u{feff}text");
+        assert_eq!(removed, "---\n---\n\u{feff}text");
     }
 
     #[test]
@@ -401,6 +546,41 @@ mod tests {
         assert_eq!(fm["title"], json!("New"));
     }
 
+    #[test]
+    fn edits_keep_nonfinite_yaml_numbers_despite_their_null_json_view() {
+        let content = "---\nstatus: old\nlimits: [.inf, -.inf, .NaN, null]\n---\nbody\r\n";
+        assert_eq!(
+            parse_frontmatter(content).unwrap().unwrap()["limits"],
+            json!([null, null, null, null])
+        );
+        for result in [
+            set_frontmatter_field(content, "status", json!("new")).unwrap(),
+            remove_frontmatter_field(content, "status").unwrap(),
+        ] {
+            let (raw, _) = extract_raw_frontmatter(&result).unwrap();
+            let yaml: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+            let limits = &yaml["limits"];
+            assert_eq!(limits[0].as_f64(), Some(f64::INFINITY));
+            assert_eq!(limits[1].as_f64(), Some(f64::NEG_INFINITY));
+            assert!(limits[2].as_f64().unwrap().is_nan());
+            assert!(limits[3].is_null());
+            assert_eq!(get_body(&result), "body\r\n");
+        }
+    }
+
+    #[test]
+    fn edits_reject_duplicate_properties_and_ambiguous_nested_keys() {
+        for fields in [
+            "owner: old\nowner: new",
+            "2026: year\n'2026': age",
+            "nested: [{False: Feb, 'false': June}]",
+        ] {
+            let content = format!("---\nstatus: old\n{fields}\n---\nbody");
+            assert!(set_frontmatter_field(&content, "status", json!("new")).is_err());
+            assert!(remove_frontmatter_field(&content, "status").is_err());
+        }
+    }
+
     // ── remove_frontmatter_field ─────────────────────────────────────
 
     #[test]
@@ -426,6 +606,15 @@ mod tests {
         let result = remove_frontmatter_field(content, "tags").unwrap();
         assert_eq!(result, "body");
         assert!(parse_frontmatter(&result).unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_the_last_field_does_not_promote_body_text_to_properties() {
+        let body = "---\r\nrole: example\r\n---\r\nUnrelated text\r\n";
+        let content = format!("---\r\nstatus: old\r\n---\r\n{body}");
+        let result = remove_frontmatter_field(&content, "status").unwrap();
+        assert_eq!(get_body(&result), body);
+        assert_eq!(parse_frontmatter(&result).unwrap(), Some(json!({})));
     }
 
     #[test]
@@ -460,13 +649,17 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_body_exactly() {
-        let body = "\n# Heading\n\nSome text with **bold** and `code`.\n\n- list item\n";
-        let content = format!("---\ntags:\n- rust\n---\n{body}");
-
-        let fm = parse_frontmatter(&content).unwrap().unwrap();
-        let rebuilt = rebuild_content(Some(&fm), get_body(&content));
-
-        assert_eq!(get_body(&rebuilt), body);
+        for body in [
+            "\n# Heading\n\nSome text with **bold** and `code`.\n\n- list item\n",
+            "\u{feff}text",
+            "\u{feff}# Heading\n",
+        ] {
+            let content = format!("---\ntags:\n- rust\n---\n{body}");
+            let fm = parse_frontmatter(&content).unwrap().unwrap();
+            let rebuilt = rebuild_content(Some(&fm), get_body(&content));
+            assert!(rebuilt.starts_with("---\n"));
+            assert_eq!(get_body(&rebuilt), body);
+        }
     }
 
     #[test]

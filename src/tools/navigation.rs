@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rmcp::model::{CallToolResult, ErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use crate::vault::Vault;
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct VaultListParams {
     /// Directory path relative to vault root. Omit or leave empty for vault root.
+    #[serde(alias = "dir")]
     pub path: Option<String>,
     /// List files recursively through subdirectories. Defaults to false. Only used in list mode.
     pub recursive: Option<bool>,
@@ -37,9 +38,11 @@ pub(super) struct VaultListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    created: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    created: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    modified: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    modified: Option<Timestamp>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -58,9 +61,9 @@ pub(super) enum VaultListEntries {
 }
 
 impl VaultListEntry {
-    fn path_only(path: &str) -> Self {
+    fn path_only(path: String) -> Self {
         Self {
-            path: path.to_owned(),
+            path,
             title: None,
             tags: None,
             size: None,
@@ -106,57 +109,41 @@ async fn vault_list_flat(
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     let dir = params.path.as_deref().unwrap_or("");
     let recursive = params.recursive.unwrap_or(false);
-    let files = vault
-        .list_files(Path::new(dir), recursive, params.glob.as_deref())
-        .await?;
-
-    let paths: Vec<&str> = files
-        .iter()
-        .filter_map(|path| path.to_str())
-        .filter(|path| {
-            params
-                .max_depth
-                .is_none_or(|max| logical_depth(path) <= max)
-        })
-        .collect();
-
+    let max_depth = params.max_depth;
+    let listed_path = move |path: PathBuf| {
+        path.into_os_string()
+            .into_string()
+            .ok()
+            .filter(|path| max_depth.is_none_or(|max| logical_depth(path) <= max))
+    };
     let entries = if params.include_metadata.unwrap_or(false) {
-        let indexed_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let metadata = vault
-            .catalog_work(move |vault| {
-                // Indexed metadata must not look absent while the catalog is unknown.
-                vault.vault_stats()?;
-                Ok(vault
-                    .get_indexed_note_metadata_batch(indexed_paths.iter().map(PathBuf::as_path)))
-            })
+        let entries = vault
+            .list_with_metadata(
+                Path::new(dir),
+                recursive,
+                params.glob.as_deref(),
+                move |file, note| {
+                    let path = listed_path(file)?;
+                    Some(match note {
+                        Some(note) => VaultListEntry {
+                            path,
+                            title: Some(note.title.clone()),
+                            tags: Some(note.tags.clone()),
+                            size: Some(note.stat.size),
+                            created: note.stat.created,
+                            modified: note.stat.modified,
+                        },
+                        None => VaultListEntry::path_only(path),
+                    })
+                },
+            )
             .await?;
-        let entries = paths
-            .into_iter()
-            .zip(metadata)
-            .map(|(path, metadata)| {
-                let note_path = Path::new(path);
-                let is_markdown = crate::vault::path::logical_extension(note_path)
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
-                if !is_markdown {
-                    return VaultListEntry::path_only(path);
-                }
-
-                match metadata {
-                    Some(metadata) => VaultListEntry {
-                        path: path.to_owned(),
-                        title: Some(metadata.title),
-                        tags: Some(metadata.tags),
-                        size: Some(metadata.stat.size),
-                        created: metadata.stat.created,
-                        modified: metadata.stat.modified,
-                    },
-                    None => VaultListEntry::path_only(path),
-                }
-            })
-            .collect::<Vec<_>>();
         VaultListEntries::Metadata(entries)
     } else {
-        VaultListEntries::Paths(paths.into_iter().map(str::to_owned).collect())
+        let files = vault
+            .list_files(Path::new(dir), recursive, params.glob.as_deref())
+            .await?;
+        VaultListEntries::Paths(files.into_iter().filter_map(listed_path).collect())
     };
     let text = serde_json::to_string_pretty(&entries).map_err(|error| {
         crate::error::VaultError::Other(format!("JSON serialization failed: {error}"))
@@ -174,11 +161,7 @@ async fn vault_list_tree(
     let dir = params.path.as_deref().unwrap_or("");
     let dir_path = Path::new(dir);
     let files = vault.list_files(dir_path, true, None).await?;
-    let canonical_dir = if dir.is_empty() {
-        PathBuf::new()
-    } else {
-        vault.canonical_existing_relative_path(dir_path).await?
-    };
+    let canonical_dir = vault.listing_root(dir_path).await?;
 
     let prefix = if canonical_dir.as_os_str().is_empty() {
         String::new()

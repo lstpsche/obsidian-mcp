@@ -5,92 +5,114 @@ use std::path::{Path, PathBuf};
 
 use super::path::{canonical_unicode_key, logical_file_name};
 
-/// Resolves wikilink targets to file paths using Obsidian's
-/// shortest-unique-path algorithm.
-///
-/// Two lookup tables enable O(1) resolution:
-/// - `by_stem`: lowercased filename stem -> all matching vault-relative paths
-/// - `by_path`: lowercased vault-relative path (sans `.md`) -> canonical path
+/// Index the exact source spellings under normalized stems and full paths.
+/// A case-sensitive vault may have multiple files under either lookup key.
 #[derive(Debug, Clone)]
 pub struct LinkResolver {
     by_stem: HashMap<String, Vec<PathBuf>>,
-    by_path: HashMap<String, PathBuf>,
+    by_path: HashMap<String, Vec<PathBuf>>,
 }
 
 /// Build a [`LinkResolver`] from a slice of vault-relative note paths.
 pub fn build_link_resolver(note_paths: &[PathBuf]) -> LinkResolver {
-    let mut resolver = LinkResolver {
-        by_stem: HashMap::with_capacity(note_paths.len()),
-        by_path: HashMap::with_capacity(note_paths.len()),
-    };
-    for path in note_paths {
-        resolver.insert(path.clone());
-    }
-    resolver
+    LinkResolver::from_paths(note_paths.iter().cloned())
 }
 
 impl LinkResolver {
+    pub(super) fn from_paths(paths: impl ExactSizeIterator<Item = PathBuf>) -> Self {
+        let mut resolver = Self {
+            by_stem: HashMap::with_capacity(paths.len()),
+            by_path: HashMap::with_capacity(paths.len()),
+        };
+        for path in paths {
+            resolver.add_path(path);
+        }
+        resolver
+    }
+
     /// Resolve a wikilink target to a file path.
     ///
-    /// Implements Obsidian's resolution rules:
-    /// 1. If target contains `/`, try as relative path (`.md` extension optional)
-    /// 2. If target has no `/`, search by filename stem across the entire vault —
-    ///    unique match resolves, ambiguous (0 or 2+) returns `None`
-    /// 3. All matching is case-insensitive
+    /// Bare names require a unique normalized stem across the vault. A path
+    /// with a folder prefers the exact spelling (an optional `.md` may be
+    /// omitted), then allows one unique NFC and case-insensitive match.
     pub fn resolve(&self, target: &str) -> Option<PathBuf> {
-        let normalized = Self::normalize_target(target);
-        if normalized.is_empty() {
+        self.resolve_ref(target).map(Path::to_owned)
+    }
+
+    pub(super) fn resolve_ref(&self, target: &str) -> Option<&Path> {
+        let key = Self::normalize_target(target);
+        let paths = self.candidates(&key);
+        if let [single] = paths {
+            return Some(single);
+        }
+        if paths.is_empty() || !key.contains('/') {
             return None;
         }
 
-        if normalized.contains('/') {
-            self.by_path.get(&normalized).cloned()
-        } else {
-            match self.by_stem.get(&normalized)?.as_slice() {
-                [single] => Some(single.clone()),
-                _ => None,
-            }
-        }
+        // Only a qualified collision needs a spelling comparison. Omitting
+        // the extension cannot choose between files differing only by .md case.
+        let same = |name: &str| name.split(['/', '\\']).eq(target.split(['/', '\\']));
+        let mut exact = paths.iter().filter(|path| {
+            let Some(name) = path.to_str() else {
+                return false;
+            };
+            same(name)
+                || name
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, ext)| ext.eq_ignore_ascii_case("md") && same(stem))
+        });
+        let path = exact.next()?;
+        exact.next().is_none().then_some(path.as_path())
     }
 
-    /// Return all candidate paths for a target (useful when ambiguous).
+    /// Return all paths matching the normalized target, including collisions.
     pub fn resolve_candidates(&self, target: &str) -> Vec<PathBuf> {
-        let normalized = Self::normalize_target(target);
-        if normalized.is_empty() {
-            return Vec::new();
-        }
+        self.candidates(&Self::normalize_target(target)).to_vec()
+    }
 
-        if normalized.contains('/') {
-            self.by_path
-                .get(&normalized)
-                .map(|p| vec![p.clone()])
-                .unwrap_or_default()
+    fn candidates(&self, key: &str) -> &[PathBuf] {
+        let table = if key.is_empty() {
+            return &[];
+        } else if key.contains('/') {
+            &self.by_path
         } else {
-            self.by_stem.get(&normalized).cloned().unwrap_or_default()
-        }
+            &self.by_stem
+        };
+        table.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// Check if a wikilink target resolves to any existing note.
     pub fn is_resolved(&self, target: &str) -> bool {
-        self.resolve(target).is_some()
+        self.resolve_ref(target).is_some()
     }
 
-    /// Register a new file path in the resolver.
+    /// Register a file path once, preserving distinct native spellings.
     pub fn add_path(&mut self, path: PathBuf) {
-        self.insert(path);
+        let paths = self
+            .by_path
+            .entry(Self::path_key(&path))
+            .or_insert_with(|| Vec::with_capacity(1));
+        if paths.iter().any(|p| p.as_os_str() == path.as_os_str()) {
+            return;
+        }
+        paths.push(path.clone());
+        self.by_stem
+            .entry(Self::stem_key(&path))
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(path);
     }
 
     /// Remove a file path from the resolver.
     pub fn remove_path(&mut self, path: &Path) {
-        let stem = Self::stem_key(path);
-        let pkey = Self::path_key(path);
-
-        self.by_path.remove(&pkey);
-
-        if let Some(paths) = self.by_stem.get_mut(&stem) {
-            paths.retain(|p| p.as_os_str() != path.as_os_str());
-            if paths.is_empty() {
-                self.by_stem.remove(&stem);
+        for (table, key) in [
+            (&mut self.by_stem, Self::stem_key(path)),
+            (&mut self.by_path, Self::path_key(path)),
+        ] {
+            if let Some(paths) = table.get_mut(&key) {
+                paths.retain(|p| p.as_os_str() != path.as_os_str());
+                if paths.is_empty() {
+                    table.remove(&key);
+                }
             }
         }
     }
@@ -98,44 +120,36 @@ impl LinkResolver {
     /// Atomically move a path from `old` to `new` in both maps.
     pub fn rename_path(&mut self, old: &Path, new: PathBuf) {
         self.remove_path(old);
-        self.insert(new);
+        self.add_path(new);
     }
 
-    fn insert(&mut self, path: PathBuf) {
-        let stem = Self::stem_key(&path);
-        let pkey = Self::path_key(&path);
-
-        self.by_path.insert(pkey, path.clone());
-        self.by_stem.entry(stem).or_default().push(path);
-    }
-
-    /// Normalize a wikilink target for lookup:
-    /// Unicode-normalize, strip trailing `.md`, normalize path separators, lowercase.
+    /// Fold separators, normalize to NFC, lowercase and strip one optional `.md`.
     fn normalize_target(target: &str) -> String {
-        lookup_key_without_md(&target.replace('\\', "/"))
+        let mut key = target.replace('\\', "/");
+        if key.is_ascii() {
+            key.make_ascii_lowercase();
+        } else {
+            key = canonical_unicode_key(&key).to_lowercase();
+        }
+        if key.ends_with(".md") {
+            key.truncate(key.len() - 3);
+        }
+        key
     }
 
     /// Compute the path-based lookup key for a vault-relative path.
     /// `.md` files: path without `.md`, lowercased.
     /// Other files: full path, lowercased.
     fn path_key(path: &Path) -> String {
-        lookup_key_without_md(&path.to_string_lossy().replace('\\', "/"))
+        Self::normalize_target(&path.to_string_lossy())
     }
 
     /// Compute the stem-based lookup key for a vault-relative path.
     /// `.md` files: filename without `.md`, lowercased.
     /// Other files: full filename with extension, lowercased.
     fn stem_key(path: &Path) -> String {
-        lookup_key_without_md(logical_file_name(path).unwrap_or_default())
+        Self::normalize_target(logical_file_name(path).unwrap_or_default())
     }
-}
-
-/// Normalize to NFC, lowercase, then strip `.md` suffix (if present).
-/// Lowercasing first ensures case-insensitive `.md`/`.MD`/`.Md` stripping.
-fn lookup_key_without_md(s: &str) -> String {
-    let normalized = canonical_unicode_key(s);
-    let lower = normalized.to_lowercase();
-    lower.strip_suffix(".md").map(String::from).unwrap_or(lower)
 }
 
 #[cfg(test)]
@@ -157,6 +171,20 @@ mod tests {
     fn unique_stem_resolves() {
         let r = build_link_resolver(&paths(&["notes/hello.md"]));
         assert_eq!(r.resolve("hello"), Some(p("notes/hello.md")));
+    }
+
+    #[test]
+    fn registering_the_same_path_twice_keeps_both_lookups_unique() {
+        let mut r = build_link_resolver(&paths(&["notes/a.md", "notes/a.md"]));
+        for target in ["a", "notes/a"] {
+            assert_eq!(r.resolve(target), Some(p("notes/a.md")));
+            assert_eq!(r.resolve_candidates(target), paths(&["notes/a.md"]));
+        }
+        r.add_path(p("notes/A.md"));
+        assert_eq!(r.resolve("a"), None);
+        assert_eq!(r.resolve("notes/A"), Some(p("notes/A.md")));
+        r.remove_path(&p("notes/a.md"));
+        assert_eq!(r.resolve("a"), Some(p("notes/A.md")));
     }
 
     #[test]
@@ -241,6 +269,46 @@ mod tests {
             r.resolve("02_База-знаний/Сущности/lic1c"),
             Some(decomposed_path)
         );
+    }
+
+    #[test]
+    fn colliding_paths_prefer_exact_spelling_and_restore_the_survivor() {
+        for (one, other) in [
+            ("Notes/Hello.md", "notes/hello.md"),
+            ("Notes/Café.md", "Notes/Cafe\u{301}.md"),
+        ] {
+            for (first, second) in [(one, other), (other, one)] {
+                let mut resolver = build_link_resolver(&paths(&[first, second]));
+                let bare = first.strip_suffix(".md").unwrap();
+                let folded = bare.to_uppercase();
+                assert_eq!(resolver.resolve(first), Some(p(first)));
+                assert_eq!(resolver.resolve(second), Some(p(second)));
+                assert_eq!(resolver.resolve(&bare.replace('/', "\\")), Some(p(first)));
+                assert_eq!(resolver.resolve(&folded), None);
+                assert_eq!(
+                    resolver.resolve_candidates(&folded),
+                    paths(&[first, second])
+                );
+                assert_eq!(
+                    resolver.resolve(logical_file_name(Path::new(first)).unwrap()),
+                    None
+                );
+                resolver.remove_path(Path::new(first));
+                assert_eq!(resolver.resolve(&folded), Some(p(second)));
+                resolver.add_path(p(first));
+                assert_eq!(resolver.resolve(&folded), None);
+                assert_eq!(resolver.resolve(second), Some(p(second)));
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_extension_cannot_choose_between_case_variants() {
+        let resolver = build_link_resolver(&paths(&["notes/file.md", "notes/file.MD"]));
+        assert_eq!(resolver.resolve("notes/file"), None);
+        assert_eq!(resolver.resolve("notes/file.Md"), None);
+        assert_eq!(resolver.resolve("notes/file.md"), Some(p("notes/file.md")));
+        assert_eq!(resolver.resolve("notes/file.MD"), Some(p("notes/file.MD")));
     }
 
     // -- case insensitivity --

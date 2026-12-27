@@ -57,6 +57,12 @@ pub(crate) struct ResolvedRead {
     deadline: Option<tokio::time::Instant>,
 }
 
+/// Keep the resolved spelling even when a prepared entry is over budget.
+pub(crate) struct BatchNote {
+    pub path: PathBuf,
+    pub content: VaultResult<String>,
+}
+
 impl ReadBatch<'_> {
     pub async fn validate(&mut self, path: &Path) -> VaultResult<()> {
         match self {
@@ -69,44 +75,34 @@ impl ReadBatch<'_> {
         }
     }
 
-    pub async fn prepare(&mut self, path: &Path) -> VaultResult<ResolvedRead> {
+    pub async fn read(&mut self, path: &Path, limit: usize) -> VaultResult<BatchNote> {
         match self {
             Self::Local(root) => {
                 let root = (*root).clone();
                 let path = path.to_owned();
                 native(move || {
-                    let target = root.resolve_existing(&path)?;
-                    Ok(ResolvedRead {
-                        relative: target.relative,
-                        absolute: target.absolute,
-                        deadline: None,
+                    let actual = root.resolve_existing(&path)?.relative;
+                    let content = root.read_exact_bounded(&actual, limit);
+                    Ok(BatchNote {
+                        path: actual,
+                        content,
                     })
                 })
                 .await
             }
-            Self::Sftp(batch) => batch.prepare(path).await,
-        }
-    }
-
-    pub async fn stat(&self, target: &ResolvedRead) -> VaultResult<FileStat> {
-        match self {
-            Self::Local(root) => {
-                let root = (*root).clone();
-                let path = target.relative.clone();
-                native(move || root.file_stat(&path)).await
+            Self::Sftp(batch) => {
+                let target = batch.prepare(path).await?;
+                let content = async {
+                    let stat = batch.stat(&target).await?;
+                    super::fs::check_read_size(&target.relative, stat.size, limit)?;
+                    batch.read(&target, limit).await
+                }
+                .await;
+                Ok(BatchNote {
+                    path: target.relative,
+                    content,
+                })
             }
-            Self::Sftp(batch) => batch.stat(target).await,
-        }
-    }
-
-    pub async fn read(&self, target: &ResolvedRead, limit: usize) -> VaultResult<String> {
-        match self {
-            Self::Local(root) => {
-                let root = (*root).clone();
-                let path = target.relative.clone();
-                native(move || root.read_file_bounded(&path, limit)).await
-            }
-            Self::Sftp(batch) => batch.read(target, limit).await,
         }
     }
 }
@@ -167,9 +163,11 @@ pub struct SourceStatus {
     pub availability: String,
     pub catalog_phase: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<chrono::DateTime<chrono::Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub last_scan: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_verification: Option<chrono::DateTime<chrono::Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub last_verification: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -343,16 +341,11 @@ impl Storage {
                 let content = content.to_owned();
                 let expected_revision = expected_revision.to_owned();
                 native(move || {
-                    let observed = root.read_file(&path)?;
-                    let current_revision = super::source::source_revision(&observed);
-                    if current_revision != expected_revision {
-                        return Err(VaultError::SourceChanged {
-                            path,
-                            expected_revision,
-                            current_revision,
-                        });
-                    }
-                    root.write_file(&path, &content)
+                    let actual = root.resolve_existing(&path)?.relative;
+                    root.update_existing_exact(&actual, &content, false, |raw| {
+                        super::source::SourceSnapshot::new(raw)
+                            .check_revision(&path, Some(&expected_revision))
+                    })
                 })
                 .await
             }
@@ -396,24 +389,17 @@ impl Storage {
     }
 }
 
-async fn native<T: Send + 'static>(
+pub(super) async fn native<T: Send + 'static>(
     operation: impl FnOnce() -> VaultResult<T> + Send + 'static,
 ) -> VaultResult<T> {
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        let before = io_counts();
+        // A reused worker must start at zero for checks inside the operation.
+        take_io_counts();
         let result = operation();
         #[cfg(test)]
         {
-            let after = io_counts();
-            (
-                result,
-                [
-                    after[0] - before[0],
-                    after[1] - before[1],
-                    after[2] - before[2],
-                ],
-            )
+            (result, take_io_counts())
         }
         #[cfg(not(test))]
         {
@@ -441,11 +427,11 @@ async fn native<T: Send + 'static>(
 }
 
 #[cfg(test)]
-fn io_counts() -> [usize; 3] {
+fn take_io_counts() -> [usize; 3] {
     use crate::test_helpers::{EXACT_FILE_OPENS, INDEX_DIRECTORY_VISITS, NAME_LOOKUP_SCANS};
     [
-        EXACT_FILE_OPENS.get(),
-        NAME_LOOKUP_SCANS.get(),
-        INDEX_DIRECTORY_VISITS.get(),
+        EXACT_FILE_OPENS.take(),
+        NAME_LOOKUP_SCANS.take(),
+        INDEX_DIRECTORY_VISITS.take(),
     ]
 }

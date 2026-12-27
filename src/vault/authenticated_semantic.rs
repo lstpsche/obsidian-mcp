@@ -18,6 +18,7 @@ use super::authorized_index::AuthorizedProjection;
 use super::embedding_runtime::{EmbeddingAuthorization, EmbeddingRuntime, PendingKind};
 use super::embeddings::{CacheFile, Embedder, EmbeddingModel};
 use super::fs::VaultRoot;
+use super::index::IndexedRevision;
 use super::{Vault, VaultInner, source, storage::Storage};
 
 const RECONCILIATION_INTERVAL: Duration = Duration::from_millis(250);
@@ -65,7 +66,7 @@ impl ActivatedClient {
 #[derive(Default)]
 struct SemanticRevisions {
     generation: Option<u64>,
-    notes: HashMap<OsString, String>,
+    notes: HashMap<OsString, IndexedRevision>,
 }
 
 struct SemanticEntry {
@@ -293,7 +294,7 @@ impl CacheCleanup {
             // and fixed-leaf unlink, never directory enumeration or later names.
             self.store.with_snapshot(|snapshot| {
                 if observed_policy != snapshot.content_hash {
-                    let now = chrono::Utc::now().timestamp();
+                    let now = jiff::Timestamp::now().as_second();
                     eligible = snapshot
                         .policy
                         .clients
@@ -1155,27 +1156,75 @@ mod tests {
         ));
     }
 
+    async fn reader_without_private_notes(tantivy: bool) -> (tempfile::TempDir, Vault) {
+        let (directory, store, vault, _) = reader_fixture_with_lexical(true, tantivy).await;
+        store
+            .update(None, |policy| {
+                policy.clients.get_mut("reader").unwrap().denies =
+                    vec![crate::access::clients::Deny::directory(
+                        "private", "Private/",
+                    )];
+                Ok(())
+            })
+            .unwrap();
+        let token =
+            crate::access::store::read_token_file(&directory.path().join("private/reader.token"))
+                .unwrap();
+        let vault = vault
+            .with_access(store.authenticate(token.as_str()).unwrap())
+            .unwrap();
+        (directory, vault)
+    }
+
+    #[tokio::test]
+    async fn semantic_coverage_counts_only_the_authorized_projection() {
+        let (_directory, vault) = reader_without_private_notes(true).await;
+        std::fs::create_dir(vault.root().join("Private")).unwrap();
+        for (path, content) in [
+            ("Private/hidden.md", "restricted input".to_owned()),
+            ("available.md", "orchard".to_owned()),
+            (
+                "oversized.md",
+                format!("# {}\n\nmeadow", "h".repeat(17 * 1024)),
+            ),
+        ] {
+            std::fs::write(vault.root().join(path), content).unwrap();
+            vault.reindex(Path::new(path)).await.unwrap();
+        }
+        assert_eq!(vault.inner.index.read().unwrap().notes().len(), 3);
+        let model = Arc::new(CapturingEmbedder::new());
+        let registry = install_registry(&vault, Arc::clone(&model));
+        let owner = registry.runtime(&vault, true).unwrap().unwrap();
+        wait_for_runtime(&owner, |s| {
+            s.queryable && s.phase == EmbeddingPhase::Degraded
+        })
+        .await;
+        let expected = Some(crate::models::SemanticCoverage {
+            total_notes: 2,
+            vector_notes: 1,
+        });
+        let page = vault.search_semantic_ranked("orchard", 1).unwrap();
+        assert_eq!(page.coverage, expected);
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.results[0].path, Path::new("available.md"));
+        let page = vault.search_hybrid_ranked("meadow", 1, 1, 0.25).unwrap();
+        assert_eq!(page.coverage, expected);
+        assert!(page.results.is_empty());
+        assert!(
+            !model
+                .inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains("restricted input"))
+        );
+    }
+
     #[tokio::test]
     async fn warm_semantic_queries_reconcile_a_newly_ineligible_exact_source() {
         let variants: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
         for denied_alias in variants {
-            let (directory, store, vault, _) = reader_fixture(true).await;
-            store
-                .update(None, |policy| {
-                    policy.clients.get_mut("reader").unwrap().denies =
-                        vec![crate::access::clients::Deny::directory(
-                            "private", "Private/",
-                        )];
-                    Ok(())
-                })
-                .unwrap();
-            let token = crate::access::store::read_token_file(
-                &directory.path().join("private/reader.token"),
-            )
-            .unwrap();
-            let vault = vault
-                .with_access(store.authenticate(token.as_str()).unwrap())
-                .unwrap();
+            let (directory, vault) = reader_without_private_notes(false).await;
             let unsafe_path = Path::new("a-unsafe.md");
             let safe_path = Path::new("b-allowed.md");
             std::fs::write(

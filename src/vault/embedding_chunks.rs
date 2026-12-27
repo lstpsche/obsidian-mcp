@@ -245,7 +245,7 @@ fn prepare_budgeted(
     let inline_bytes = parser::inline_tag_allocation_bound(raw);
     let tags = source_tags(path, raw, inline_bytes, &preparation)?;
     super::embeddings::validate_note_metadata(&title, &tags)?;
-    let body_start = frontmatter::extract_raw_frontmatter(raw).map_or(0, |(_, start)| start);
+    let body_start = frontmatter::body_start(raw);
     let body_range = SourceRange {
         start_byte: body_start,
         end_byte: raw.len(),

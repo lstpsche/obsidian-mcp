@@ -4,15 +4,11 @@
 [![Crates.io](https://img.shields.io/crates/v/obsidian-mcp.svg)](https://crates.io/crates/obsidian-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An [MCP](https://modelcontextprotocol.io) server that gives AI agents full read/write access to [Obsidian](https://obsidian.md) vaults. Written in Rust, shipped as a single binary.
+An [MCP](https://modelcontextprotocol.io) server for searching and editing Markdown files. Give AI agents a folder of project docs, shared notes or long-term memory.
 
-**No Obsidian plugins. No REST API. No Obsidian running. Use a local folder or an SFTP vault.**
+A **vault** is the folder you choose. Use a local directory or connect over SFTP. No Obsidian installation, plugin or account is required.
 
-## Why
-
-Other ways of connecting AI to Obsidian need the Obsidian app running with a community plugin ([obsidian-local-rest-api](https://github.com/coddingtonbear/obsidian-local-rest-api)) and an MCP wrapper ([mcp-obsidian](https://github.com/MarkusPfundstein/mcp-obsidian)) on top. That's fragile, slow, and limited to what the REST API exposes.
-
-obsidian-mcp reads and writes vault files directly and understands the Obsidian format natively: wikilinks, frontmatter, tags, block references, periodic notes and the link graph. Search indexes and embedding caches stay on the machine running the server.
+The server reads and writes your files directly. It understands frontmatter, tags, wikilinks, block references and periodic notes. Search indexes and embedding caches stay on the machine running the server.
 
 ## Quick start
 
@@ -24,14 +20,14 @@ obsidian-mcp reads and writes vault files directly and understands the Obsidian 
 
    Pre-built binaries are on [GitHub Releases](https://github.com/lstpsche/obsidian-mcp/releases/latest). For semantic search, see [Installation](docs/installation.md).
 
-2. Add it to your MCP client. For example, in Cursor's `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json`:
+2. Try the [three read tools on a sample folder](docs/clients.md#cursor-and-claude-desktop) or configure full access in Cursor's `~/.cursor/mcp.json` or Claude Desktop's `claude_desktop_config.json`.
 
    ```json
    {
      "mcpServers": {
        "obsidian": {
          "command": "obsidian-mcp",
-         "args": ["/path/to/your/vault"]
+         "args": ["/path/to/your/notes"]
        }
      }
    }
@@ -40,10 +36,10 @@ obsidian-mcp reads and writes vault files directly and understands the Obsidian 
    Or with Claude Code:
 
    ```sh
-   claude mcp add obsidian -- obsidian-mcp /path/to/your/vault
+   claude mcp add obsidian -- obsidian-mcp /path/to/your/notes
    ```
 
-3. Reconnect the client and ask it to list your vault.
+3. Reconnect the client and [verify the vault and a keyword search](docs/clients.md#stdio).
 
 ## What it can do
 
@@ -61,12 +57,12 @@ Indexes update as files change. See the [tool reference](docs/tools.md) for para
 
 ## Common setups
 
-- **Share one server across agents.** Run `obsidian-mcp serve /path/to/vault` and point clients at `http://127.0.0.1:37842/mcp`. See [Clients and transports](docs/clients.md).
+- **Share one server across agents.** Run `obsidian-mcp --http /path/to/vault` once and point clients at `http://127.0.0.1:37842/mcp`. See [Clients and transports](docs/clients.md).
 - **Search by meaning.** Install with an embedding feature and use a local model or any OpenAI-compatible endpoint. See [Semantic search](docs/semantic-search.md).
 - **Use a vault on another machine.** Run `obsidian-mcp sftp://vault-server/home/alice/notes` with your existing OpenSSH setup. See [Remote vaults](docs/remote-vaults.md).
 - **Give assistants different permissions.** Run `obsidian-mcp access setup /path/to/vault`. See [Authenticated clients](docs/access-control.md).
 - **Run as a service.** See [launchd and systemd](docs/clients.md#running-as-a-service).
-- **Upgrade.** Run `obsidian-mcp upgrade`. See [Upgrading](docs/upgrading.md).
+- **Upgrade a Cargo install.** Run `obsidian-mcp upgrade`. See [Upgrading](docs/upgrading.md).
 
 ## Documentation
 

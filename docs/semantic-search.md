@@ -1,6 +1,6 @@
 # Semantic search
 
-`search_semantic` finds notes by meaning rather than keywords: "making money from software" surfaces notes about monetization. The tool is always listed; queries need an embedding backend in the process that owns the semantic index.
+`search_semantic` finds notes by meaning. For example, “making money from software” can find notes about monetization. Unless the [tool filter](configuration.md#tool-filtering) hides it, the tool appears even when no embedding backend is available. Queries need a backend in the process that owns the semantic index.
 
 Embedding runs in the background, so other tools never wait for semantic indexing. Notes are never rewritten.
 
@@ -17,21 +17,34 @@ Both default to `BAAI/bge-small-en-v1.5`. The provider settings below (`OBSIDIAN
 
 ### Local model
 
-With the shared daemon, a build with the `embeddings` feature needs no further settings. To run the model in-process instead:
+With the shared daemon, a build with the `embeddings` feature needs no further settings. To run the model inside the MCP server, [install with `embeddings`](installation.md#from-cratesio). Set the three variables in your client's server entry or start the server from a shell.
 
 ```sh
-OBSIDIAN_SEMANTIC_MODE=local
-OBSIDIAN_EMBEDDINGS=true
-OBSIDIAN_EMBEDDING_PROVIDER=local
+OBSIDIAN_SEMANTIC_MODE=local \
+OBSIDIAN_EMBEDDINGS=true \
+OBSIDIAN_EMBEDDING_PROVIDER=local \
+obsidian-mcp /path/to/your/notes
 ```
 
-Model files download on first use.
+Model files download on first use. For desktop clients, set the [model cache path](configuration.md#embeddings) to an absolute path to a writable folder. A client can start the server in a [working directory](https://modelcontextprotocol.io/docs/tools/debugging#working-directory) where it cannot save files. Use the same path across clients to reuse the download. Check [indexing progress](#indexing-progress) with `vault_info`.
+
+For notes and questions in different languages, try `intfloat/multilingual-e5-small`.
+Set `OBSIDIAN_SEMANTIC_MODEL` for the shared daemon or `OBSIDIAN_EMBEDDINGS_MODEL`
+for in-process indexing. Restart the process that owns the index and allow time to
+rebuild it. Use `search_semantic` for cross-language queries. Hybrid search first
+requires a keyword match, which a translation can miss.
+
+The local backend passes text to E5 without the `query: ` and `passage: ` prefixes
+recommended in the [model guide](https://huggingface.co/intfloat/multilingual-e5-small#faq).
+Check a few known results before switching models.
 
 ### API endpoint
 
-Any OpenAI-compatible `/v1/embeddings` server works. Note content is sent to that provider. For the in-process owner, also set `OBSIDIAN_SEMANTIC_MODE=local` and `OBSIDIAN_EMBEDDINGS=true`.
+Use an OpenAI-compatible server and set the final API base URL. The server appends `/embeddings` and sends note content and queries to that endpoint. It rejects HTTP redirects to keep this data at the configured destination. For the in-process owner, also set `OBSIDIAN_SEMANTIC_MODE=local` and `OBSIDIAN_EMBEDDINGS=true`.
 
-```sh
+Choose one set of environment variables for the process that owns the index.
+
+```text
 # OpenAI
 OBSIDIAN_EMBEDDING_PROVIDER=api
 OBSIDIAN_EMBEDDING_API_KEY=sk-...
@@ -63,15 +76,15 @@ Endpoints other than official OpenAI need an [API profile](#api-profiles). The b
 
 #### Slow embedding servers
 
-A CPU-only server may need smaller batches and longer timeouts:
+For API embeddings in `auto` or `daemon` mode, give the MCP server time to wait for the full [API timeout](configuration.md#embeddings), including retries. This example lets the MCP server wait 35 seconds for a daemon with a 30-second API timeout.
 
 ```sh
-OBSIDIAN_EMBEDDING_BATCH_SIZE=8
-OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS=300
-OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS=310000
+export OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS=35000
 ```
 
-Smaller batches reduce the work in each embedding request. Increase the API timeout when a batch can take longer than the default 30 seconds. In daemon mode, `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` covers the complete daemon call, including query embedding, so allow for that request too. These values are examples, not throughput guarantees.
+The [daemon timeout](configuration.md#semantic-runtime) covers the whole call. Set the API timeout in the process that owns the index. A slow server may also need smaller document batches. In `local` mode, only the API timeout applies to provider requests.
+
+If a search times out, provider requests and retries can continue and may incur charges. The MCP server retries the daemon connection only before sending a search. Check the timeouts before submitting the query again. To expand an existing result, [read the source at its revision](tools.md#expanding-search-results) without embedding the query again.
 
 ## API profiles
 
@@ -152,11 +165,13 @@ Call `vault_info` to check progress without running a query. Its `embeddings` ob
 | Phase | Queryable | Meaning |
 |-------|-----------|---------|
 | `warming` | No | The model is loading or the first index is being built. Queries return a retryable not-ready error. |
-| `warming` | Yes | A compatible cached index serves queries while changed notes reconcile in the background. |
-| `ready` | Yes | Every indexed note is reconciled. An empty vault is also ready. |
+| `warming` | Yes | Queries can use the current index while updates or a cache save are in progress. |
+| `ready` | Yes | The index is reconciled and its checkpoint is saved, including for an empty vault. |
 | `degraded` | Yes or no | Some work failed. Complete earlier note projections can keep serving queries. Transient provider and persistence failures retry; invalid source, configuration and resource failures need a corrected note or configuration. |
 
-Without a snapshot, `status` is omitted and an error can explain the unavailable state. Older API v2 daemons without passive status support report `unsupported`. `available` means a status snapshot exists; check `queryable` to know whether it can serve queries. The counts describe the current store and pending work, not a percentage or ETA. `vault_info` never attaches a daemon vault, resumes daemon startup or activates local fallback. HTTP `/health` describes only the local runtime.
+Check `queryable` to know when you can search. To reuse completed work after restarting, wait for `phase` to reach `ready` after the server has seen the last edit. Even with zero pending notes the checkpoint may still be saving. Closing the last client sooner can cause the next start to submit the same documents again. Older daemons can report `ready` before saving.
+
+`available` means a status snapshot exists. Without one, `status` is omitted and an error can explain the unavailable state. Older API v2 daemons without passive status support report `unsupported`. The counts describe the current store and pending work, not a percentage or ETA. `vault_info` never attaches a daemon vault, resumes daemon startup or activates local fallback. HTTP `/health` describes only the local runtime.
 
 While loading or reconciling, info-level logs report progress at most every 30 seconds. Debug logs include per-batch request size, duration, outcome and sanitized failures. Ready and dormant runtimes do not log idle progress.
 
@@ -164,15 +179,28 @@ The first index of a scope, or a rebuild after an incompatible model, profile or
 
 ## How notes are embedded
 
-Chunking is automatic and has no settings. The server embeds the complete Markdown body after frontmatter, together with the filename title. A note that fits the model's input uses one embedding. A longer note is split along headings and blocks, and every piece keeps its title and parent-heading context.
+Chunking is automatic and has no settings. The server embeds the Markdown body after any leading UTF-8 byte order mark (BOM) and frontmatter, together with the filename title. A note that fits the model's input uses one embedding. A longer note is split along headings and blocks, and every piece keeps its title and parent-heading context.
+
+If you use a separate semantic daemon, upgrade it with the server. Older indexers can send the YAML in BOM-prefixed notes as part of the body. The updated indexer recomputes affected embeddings on the next load, which can incur API usage.
 
 The local backend uses its tokenizer's effective input capacity, normally 512 tokens. An API backend uses its profile's limits. A search query longer than the model's input is rejected with the measured and supported token counts rather than silently truncated.
+
+If `vault_info` reports an overlong input or a split boundary probe limit, call `note_inspect` with `fields: ["headings"]` for that note. If `text_truncated` is true, check the full `heading_range`. A line of one or more hyphens or equals signs directly under a paragraph can turn the entire paragraph into a heading. For a divider, leave a blank line before `---`. For a literal example, use a fenced code block. Shorten long headings when they leave too little room for the body.
 
 Supported resource ceilings, cache reuse and retry behavior are specified in [Semantic runtime](semantic-runtime/README.md#indexing-contract).
 
 ## Reading results
 
-`top_k` counts distinct notes. Each result includes:
+`top_k` counts distinct notes. You can also use `max_results` as in text and regex search.
+Supply only one of these names.
+
+If the semantic index is incomplete, the response includes `coverage` alongside `results`. For example, `{"results":[],"coverage":{"total_notes":12,"vector_notes":9}}` means that three of the twelve visible notes had no usable vectors. Check keywords with `search_text` if you need to search those notes. Use `vault_info` to check indexing progress and errors.
+
+The counts come from the same search, before lexical prefetch and `top_k`. Each note counts once, even if it has many passages. A retained vector can still rank a note after an edit. Check the hit's `context_error` before using its text.
+
+The first text block remains a JSON array of hits. An incomplete search adds a second text block with the counts. Complete searches, empty queries and a zero limit omit `coverage`. Older daemons cannot report coverage, so its absence alone does not establish that the index is complete.
+
+The table describes the fields in each result.
 
 | Field | Meaning |
 |-------|---------|
@@ -188,10 +216,14 @@ Supported resource ceilings, cache reuse and retry behavior are specified in [Se
 
 `evidence.range` is the primary source span; the title, headings and bounded same-block overlap included as embedding context do not widen it. A fitting multi-topic note has note-level evidence, because its single vector cannot identify a winning section.
 
+A snippet includes the complete evidence span when it fits in 300 characters. For longer spans, the preview favors close groups of distinct query terms. If the lines containing the selected group fit together, the preview includes them in full. This choice affects only the snippet.
+
 A snippet can omit rules or exceptions elsewhere in the note. To read more, pass the result's `source_revision` and `evidence.section_range` (or `evidence.range`) to `note_read`, or list headings with `note_inspect`; see [Expanding search results](tools.md#expanding-search-results). `include_content: true` returns the complete raw note instead of a snippet.
 
 The server checks the current file against the indexed revision before returning content. If the note changed or cannot be read, the result stays in the list with `source_status: "changed"` or `"unavailable"`, a typed `context_error`, and no content. Old offsets are never applied to newer text, so last-known-good scores can remain available while their context needs a refresh. With watching disabled, external edits require an explicit refresh or a service restart; status inspection does not start one.
 
 ## Hybrid search
+
+For a question such as “Why doesn't my cache expire?”, use the default semantic search. With `lexical_prefetch: true`, the same question passes through the [full-text query parser](tools.md#search). Punctuation such as an apostrophe can cause a syntax error. Try `{"query":"cache expire","lexical_prefetch":true}`.
 
 `lexical_prefetch: true` selects BM25 candidates first and reranks them by their best embedding. It cannot return a note that the lexical stage did not select. `alpha` sets the blend, `alpha * BM25 + (1 - alpha) * semantic`, with its default set by [`OBSIDIAN_SEMANTIC_ALPHA`](configuration.md#semantic-runtime). Lower values favor semantic similarity.

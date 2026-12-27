@@ -1123,16 +1123,24 @@ fn admit_response(mut packet: Vec<u8>, state: &State) -> io::Result<Vec<u8>> {
             // their authoritative meaning beside the decoder-facing failure.
             packet[9..13].copy_from_slice(&4_u32.to_be_bytes());
         }
-    } else if packet[4] == 104 && metadata.directory {
+    } else if packet[4] == 104 {
         let body = &packet[4..];
         let mut offset = 5;
         let count = u32_at(body, &mut offset)?;
+        // READDIR can skip individual non-UTF-8 names. REALPATH and READLINK
+        // must resolve one UTF-8 path even on hosts that decode arbitrary bytes.
+        if !metadata.directory {
+            if count != 1 {
+                return Err(invalid());
+            }
+            std::str::from_utf8(string(body, &mut offset)?).map_err(|_| invalid())?;
+            return Ok(packet);
+        }
         let mut filtered = packet[..13].to_vec();
         let mut accepted = 0_u32;
         for _ in 0..count {
             let start = offset;
-            string(body, &mut offset)?;
-            let filename = &body[start + 4..offset];
+            let filename = string(body, &mut offset)?;
             if filename.is_empty() || filename.contains(&0) || filename.contains(&b'/') {
                 return Err(invalid());
             }
@@ -1172,13 +1180,14 @@ fn u32_at(bytes: &[u8], offset: &mut usize) -> io::Result<usize> {
     *offset = end;
     Ok(u32::from_be_bytes(data) as usize)
 }
-fn string(bytes: &[u8], offset: &mut usize) -> io::Result<()> {
+fn string<'a>(bytes: &'a [u8], offset: &mut usize) -> io::Result<&'a [u8]> {
     let length = u32_at(bytes, offset)?;
+    let start = *offset;
     *offset = offset
         .checked_add(length)
         .filter(|end| *end <= bytes.len())
         .ok_or_else(invalid)?;
-    Ok(())
+    Ok(&bytes[start..*offset])
 }
 fn attrs(bytes: &[u8], offset: &mut usize) -> io::Result<()> {
     let flags = u32_at(bytes, offset)?;
@@ -1239,7 +1248,9 @@ fn validate_packet(packet: &[u8]) -> io::Result<()> {
             }
             string(packet, &mut offset)?;
         }
-        103 => string(packet, &mut offset)?,
+        103 => {
+            string(packet, &mut offset)?;
+        }
         104 => {
             let count = u32_at(packet, &mut offset)?;
             if count > (packet.len() - offset) / 12 {

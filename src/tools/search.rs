@@ -1,27 +1,95 @@
 //! Text, regex, tag, and frontmatter search tools across vault notes.
 
-use rmcp::model::{CallToolResult, ErrorCode};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-#[cfg(test)]
+#[cfg(all(test, any(unix, has_embeddings)))]
 use crate::config::SemanticMode;
 use crate::daemon::protocol;
-use crate::error::VaultError;
-use crate::models::SearchField;
+use crate::error::{VaultError, VaultResult};
+use crate::models::{SearchField, SemanticPage};
 use crate::vault::Vault;
+pub(super) use crate::vault::search_utils::LexicalResult;
+use crate::vault::search_utils::SnippetBudget;
 
 use super::SemanticRuntime;
 
 const MAX_RESULTS_CAP: usize = 200;
 const MAX_CONTEXT_LEN_CAP: usize = 2000;
 
+/// Keep MCP-only options outside the public Rust parameter structs.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct SearchInput<T> {
+    #[serde(flatten)]
+    params: T,
+    /// Select the first N matches per file in source order.
+    /// Must be positive. By default, include all matches within the response limits.
+    #[schemars(range(min = 1))]
+    max_matches_per_file: Option<usize>,
+    /// Share touching or overlapping contexts and put later positions in `also`.
+    /// Limits count individual matches before grouping. Ignored at zero context.
+    #[serde(default)]
+    group_matches: bool,
+}
+
+impl<T> From<T> for SearchInput<T> {
+    fn from(params: T) -> Self {
+        Self {
+            params,
+            max_matches_per_file: None,
+            group_matches: false,
+        }
+    }
+}
+
+fn snippet_budget(
+    context_length: Option<usize>,
+    max_matches_per_file: Option<usize>,
+) -> Result<SnippetBudget, rmcp::ErrorData> {
+    if max_matches_per_file == Some(0) {
+        return Err(rmcp::ErrorData::invalid_params(
+            "max_matches_per_file must be a positive integer",
+            None,
+        ));
+    }
+    Ok(SnippetBudget::bounded(
+        context_length.unwrap_or(100).min(MAX_CONTEXT_LEN_CAP),
+        max_matches_per_file,
+    ))
+}
+
+fn lexical_result(
+    snippets: &SnippetBudget,
+    result: VaultResult<Vec<LexicalResult>>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    // RMCP suppresses a cancelled reply. Report a failed invocation without
+    // serializing partial results or logging a protocol error.
+    if snippets.is_cancelled() {
+        return Ok(CallToolResult::error(vec![ContentBlock::text(
+            "Search cancelled",
+        )]));
+    }
+    let hits = result.map_err(|error| match error.lexical_input_hint() {
+        Some(hint) => rmcp::ErrorData::invalid_params(hint, None),
+        None => error.into(),
+    })?;
+    // Indenting nested positions can outweigh the context saved on short notes.
+    if hits.iter().any(LexicalResult::has_grouped_matches) {
+        let text = serde_json::to_string(&hits)
+            .map_err(|error| VaultError::Other(format!("JSON serialization failed: {error}")))?;
+        return super::output::with_text(&super::output::Results { results: hits }, text);
+    }
+    super::output::results(hits)
+}
+
 // ── search_text ─────────────────────────────────────────────────────
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct SearchTextParams {
-    /// Natural-language search query. Supports stemming (e.g. "program"
-    /// matches "programming"). Results are ranked by BM25 relevance.
+    /// Use a few keywords or an indexed expression such as `cache AND expiry`.
+    /// Apostrophes, parentheses and colons can change or invalidate the expression.
+    /// Without the index, the whole query is a literal substring.
     pub query: String,
     /// Characters of context around each match (default: 100).
     #[serde(default)]
@@ -29,10 +97,10 @@ pub struct SearchTextParams {
     /// Maximum number of file results to return (default: 20).
     #[serde(default)]
     pub max_results: Option<usize>,
-    /// Enable fuzzy matching with edit distance 1 (tolerates typos). Default: false.
+    /// Allow one edit in indexed text terms. Ignored for literal search. Default: false.
     #[serde(default)]
     pub fuzzy: Option<bool>,
-    /// Restrict search to specific note fields. Default: all fields.
+    /// Default fields for unqualified indexed terms. Ignored for literal search.
     /// Allowed values: `title`, `headings`, `tags`, `body`, `frontmatter`.
     #[serde(default)]
     pub fields: Option<Vec<SearchField>>,
@@ -42,18 +110,26 @@ pub async fn search_text(
     vault: &Vault,
     params: SearchTextParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let context_length = params
-        .context_length
-        .unwrap_or(100)
-        .min(MAX_CONTEXT_LEN_CAP);
+    search_text_with_snippets(vault, params.into(), || false).await
+}
+
+pub(super) async fn search_text_with_snippets(
+    vault: &Vault,
+    input: SearchInput<SearchTextParams>,
+    is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    let params = input.params;
+    let snippets = snippet_budget(params.context_length, input.max_matches_per_file)?
+        .group_matches(input.group_matches)
+        .cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
     let fuzzy = params.fuzzy.unwrap_or(false);
 
     let fields = params.fields.as_deref();
     let results = vault
-        .search_text_with_limit(&params.query, context_length, max_results, fuzzy, fields)
-        .await?;
-    super::output::results(results)
+        .search_text_with_limit(&params.query, snippets.clone(), max_results, fuzzy, fields)
+        .await;
+    lexical_result(&snippets, results)
 }
 
 // ── search_regex ────────────────────────────────────────────────────
@@ -74,16 +150,24 @@ pub async fn search_regex(
     vault: &Vault,
     params: SearchRegexParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let context_length = params
-        .context_length
-        .unwrap_or(100)
-        .min(MAX_CONTEXT_LEN_CAP);
+    search_regex_with_snippets(vault, params.into(), || false).await
+}
+
+pub(super) async fn search_regex_with_snippets(
+    vault: &Vault,
+    input: SearchInput<SearchRegexParams>,
+    is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    let params = input.params;
+    let snippets = snippet_budget(params.context_length, input.max_matches_per_file)?
+        .group_matches(input.group_matches)
+        .cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
 
     let results = vault
-        .search_regex_with_limit(&params.pattern, context_length, max_results)
-        .await?;
-    super::output::results(results)
+        .search_regex_with_limit(&params.pattern, snippets.clone(), max_results)
+        .await;
+    lexical_result(&snippets, results)
 }
 
 // ── search_metadata ─────────────────────────────────────────────────
@@ -229,11 +313,11 @@ const DEFAULT_PREFETCH_COUNT: usize = 50;
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct SearchSemanticParams {
-    /// Natural-language query for semantic search. Does not require exact
-    /// keyword matches — conceptually similar notes are returned.
+    /// Ask a natural-language question. With lexical_prefetch=true, use
+    /// search_text keywords or query syntax instead (for example, "cache expire").
     pub query: String,
-    /// Number of results to return (default: 10).
-    #[serde(default)]
+    /// Number of notes to return (default: 10). Use top_k or max_results, never both.
+    #[serde(default, alias = "max_results")]
     pub top_k: Option<usize>,
     /// If true, include the full note content in each result. Default: false.
     #[serde(default)]
@@ -246,7 +330,7 @@ pub struct SearchSemanticParams {
     pub lexical_prefetch: Option<bool>,
     /// Blending weight for hybrid re-ranking: `alpha * BM25 + (1-alpha) * semantic`.
     /// Only used when `lexical_prefetch` is true. Lower values favor semantic similarity.
-    /// Overrides the `OBSIDIAN_HYBRID_ALPHA` env var for this query. Range: 0.0–1.0, default: 0.25.
+    /// Overrides `OBSIDIAN_SEMANTIC_ALPHA` for this query. Range: 0.0–1.0, default: 0.25.
     #[serde(default)]
     pub alpha: Option<f32>,
 }
@@ -271,7 +355,7 @@ pub async fn search_semantic(
             None::<serde_json::Value>,
         ));
     }
-    let results = if vault.is_remote() || runtime.uses_local_backend() {
+    let local = || {
         search_semantic_local(
             vault,
             &params.query,
@@ -280,7 +364,9 @@ pub async fn search_semantic(
             lexical_prefetch,
             alpha,
         )
-        .await
+    };
+    let results = if vault.is_remote() || runtime.uses_local_backend() {
+        local().await
     } else {
         let result = search_semantic_daemon(
             vault,
@@ -292,23 +378,14 @@ pub async fn search_semantic(
             runtime,
         )
         .await;
-        let use_local = runtime.uses_local_backend()
-            || ((runtime.daemon_client.is_some() || runtime.pending_daemon_bootstrap.is_some())
-                && local_backend_available(vault)
-                && result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| runtime.activate_local_fallback(error)));
-        if use_local {
-            search_semantic_local(
-                vault,
-                &params.query,
-                top_k,
-                include_content,
-                lexical_prefetch,
-                alpha,
-            )
-            .await
+        // A concurrent fallback affects later searches. Only this call's own
+        // outage may switch it to the local backend.
+        if let Err(error) = &result
+            && (runtime.daemon_client.is_some() || runtime.pending_daemon_bootstrap.is_some())
+            && local_backend_available(vault)
+            && runtime.activate_local_fallback(error)
+        {
+            local().await
         } else {
             result
         }
@@ -316,6 +393,9 @@ pub async fn search_semantic(
     let results = match results {
         Ok(results) => results,
         Err(error) => {
+            if lexical_prefetch && let Some(hint) = error.lexical_input_hint() {
+                return Err(rmcp::ErrorData::invalid_params(hint, None));
+            }
             return Err(if vault.is_authenticated() {
                 authenticated_semantic_tool_error(error)
             } else if vault.is_scoped() {
@@ -326,7 +406,24 @@ pub async fn search_semantic(
         }
     };
 
-    super::output::results(results)
+    semantic_output(results)
+}
+
+fn semantic_output(
+    mut page: SemanticPage<SemanticSearchResult>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    page.coverage = page.coverage.filter(|c| c.vector_notes < c.total_notes);
+    // Keep the original result array in the first text block.
+    let text = serde_json::to_string_pretty(&page.results)
+        .map_err(|error| VaultError::Other(format!("JSON serialization failed: {error}")))?;
+    let mut output = super::output::with_text(&page, text)?;
+    if let Some(coverage) = page.coverage {
+        output.content.push(ContentBlock::text(format!(
+            "Incomplete semantic index. {} of {} visible notes were searchable by meaning.",
+            coverage.vector_notes, coverage.total_notes
+        )));
+    }
+    Ok(output)
 }
 
 async fn search_semantic_daemon(
@@ -337,7 +434,7 @@ async fn search_semantic_daemon(
     lexical_prefetch: bool,
     alpha: f32,
     runtime: &SemanticRuntime,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     if runtime.uses_local_backend() {
         return Err(VaultError::DaemonUnavailable(
             "local fallback is already selected".into(),
@@ -365,7 +462,7 @@ async fn search_semantic_daemon(
             )
             .await
     };
-    let daemon_result = match query(&handle).await {
+    let mut daemon_result = match query(&handle).await {
         Err(VaultError::DaemonRpc {
             code: protocol::ERR_VAULT_NOT_ATTACHED,
             ..
@@ -392,6 +489,18 @@ async fn search_semantic_daemon(
             "semantic daemon returned more notes than requested".into(),
         ));
     }
+    if let Some(coverage) = &mut daemon_result.coverage {
+        if daemon_result.results.len() > coverage.vector_notes
+            || coverage.vector_notes > coverage.total_notes
+            || coverage.total_notes > allowed_paths.len()
+        {
+            return Err(VaultError::DaemonProtocol(
+                "semantic daemon returned inconsistent coverage".into(),
+            ));
+        }
+        // The MCP catalog can already include notes the daemon has not seen.
+        coverage.total_notes = allowed_paths.len();
+    }
     let mut seen = std::collections::HashSet::new();
     for hit in &daemon_result.results {
         if !allowed_paths.contains(&hit.path) || !seen.insert(hit.path.as_str()) {
@@ -406,11 +515,7 @@ async fn search_semantic_daemon(
             .check_result_revision(std::path::Path::new(&hit.path), &hit.source_revision)
             .await?;
     }
-    Ok(daemon_result
-        .results
-        .into_iter()
-        .map(SemanticSearchResult::from)
-        .collect())
+    Ok(daemon_result.map(SemanticSearchResult::from))
 }
 
 #[cfg(has_embeddings)]
@@ -421,11 +526,14 @@ async fn search_semantic_local(
     include_content: bool,
     lexical_prefetch: bool,
     alpha: f32,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     let storage = vault.storage().await?;
     let scoring_vault = vault.clone();
     let scoring_query = query.to_owned();
-    let hits = tokio::task::spawn_blocking(move || {
+    let SemanticPage {
+        results: hits,
+        coverage,
+    } = tokio::task::spawn_blocking(move || {
         if !scoring_vault.is_authenticated() {
             scoring_vault.activate_embeddings();
         }
@@ -449,12 +557,14 @@ async fn search_semantic_local(
     } else {
         None
     };
-    for hit in &hits {
-        vault
-            .check_result_revision(&hit.path, &hit.entry.source_revision)
-            .await?;
+    if vault.is_authenticated() {
+        for hit in &hits {
+            vault
+                .check_result_revision(&hit.path, hit.source_revision())
+                .await?;
+        }
     }
-    let results = if vault.is_authenticated() {
+    let results = if vault.is_scoped() {
         crate::vault::semantic_results::render_many_authorized(vault, hits, query, include_content)
             .await?
     } else {
@@ -475,7 +585,7 @@ async fn search_semantic_local(
             .check_result_revision(&result.path, &result.source_revision)
             .await?;
     }
-    Ok(results)
+    Ok(SemanticPage { results, coverage })
 }
 
 #[cfg(not(has_embeddings))]
@@ -486,7 +596,7 @@ async fn search_semantic_local(
     _include_content: bool,
     _lexical_prefetch: bool,
     _alpha: f32,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     Err(VaultError::Embedding(
         "Semantic search is not available. Rebuild with --features embeddings or --features embeddings-api".to_string(),
     ))
@@ -581,7 +691,6 @@ mod tests {
         client::semantic_daemon::{DaemonConnectPolicy, SemanticDaemonClient},
         daemon::server::IpcEndpoint,
     };
-    #[cfg(unix)]
     use serde_json::json;
     #[cfg(unix)]
     use tokio::io::{AsyncWriteExt, BufReader};
@@ -624,8 +733,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn inspected_daemon_client(socket_path: PathBuf) -> SemanticDaemonClient {
-        SemanticDaemonClient::with_health(
+    fn inspected_runtime(socket_path: PathBuf, mode: SemanticMode) -> SemanticRuntime {
+        let client = SemanticDaemonClient::with_health(
             IpcEndpoint::UnixSocket(socket_path),
             DaemonConnectPolicy::default(),
             protocol::HealthResult {
@@ -638,7 +747,17 @@ mod tests {
                 semantic_home: "/tmp/semantic".into(),
                 capabilities: protocol::semantic_capabilities(),
             },
-        )
+        );
+        SemanticRuntime {
+            mode,
+            pending_daemon_bootstrap: None,
+            daemon_client: Some(client),
+            daemon_unavailable_reason: None,
+            prefetch_count: 50,
+            attachments: Default::default(),
+            local_fallback_active: Default::default(),
+            daemon_health_pending: Default::default(),
+        }
     }
 
     #[cfg(unix)]
@@ -717,6 +836,7 @@ mod tests {
         socket_path: PathBuf,
         filtered_path: &'static str,
         raw_note: String,
+        coverage: serde_json::Value,
     ) -> tokio::task::JoinHandle<usize> {
         let source_revision = crate::vault::source::source_revision(&raw_note);
         let source_bytes = raw_note.len();
@@ -773,6 +893,7 @@ mod tests {
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
+                                "coverage": coverage,
                                 "results": [
                                     {
                                         "path": "rust.md",
@@ -956,6 +1077,104 @@ mod tests {
     // ── search_text ─────────────────────────────────────────────────
 
     #[tokio::test]
+    async fn malformed_index_queries_provide_literal_search_guidance_without_echoing_input() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("note.md"), "job::enqueue").unwrap();
+        let vault = Vault::open(&tantivy_config(directory.path()))
+            .await
+            .unwrap();
+        for params in [
+            SearchTextParams {
+                query: "private::job".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "[private]".into(),
+                fuzzy: Some(true),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private:job".into(),
+                fields: Some(vec![SearchField::Body]),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "*^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "body:*".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private OR path:(* OR job)^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private OR (*^2)".into(),
+                fuzzy: Some(true),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "job AND + *".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "/ready OR *^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private (job)*^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private job^2*^2".into(),
+                ..Default::default()
+            },
+        ] {
+            let error = search_text(&vault, params).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert!(error.message.contains("search_regex"));
+            assert!(!format!("{error:?}").contains("private"));
+        }
+        let quoted = SearchTextParams {
+            query: "\"job::enqueue\"".into(),
+            ..Default::default()
+        };
+        let result = search_text(&vault, quoted).await.unwrap();
+        let hit = &result.structured_content.unwrap()["results"][0];
+        assert_eq!(hit["path"], "note.md");
+        assert_eq!(hit["matches"][0]["context"], "job::enqueue");
+        for query in [
+            "*",
+            "(*)^2",
+            "job*",
+            "/job*",
+            "body:/job*",
+            "job* NOT\ttest",
+            "/job* OR (*)^2",
+            "job OR *?test",
+            r#""job enq"*"#,
+            r#""job *^2" OR /enqueue"#,
+        ] {
+            let result = search_text(
+                &vault,
+                SearchTextParams {
+                    query: query.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.structured_content.unwrap()["results"][0]["path"],
+                "note.md",
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn search_text_finds_match() {
         let (_dir, vault) = setup_search_vault().await;
         let result = search_text(
@@ -990,6 +1209,108 @@ mod tests {
 
         let parsed: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
         assert_eq!(parsed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn grouped_search_reads_once_and_reduces_short_responses() {
+        use crate::test_helpers::EXACT_FILE_OPENS;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "red and red").unwrap();
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            for regex in [false, true] {
+                let search = async |group_matches: bool| {
+                    EXACT_FILE_OPENS.set(0);
+                    let result = if regex {
+                        let args = json!({"pattern":"red","group_matches":group_matches});
+                        search_regex_with_snippets(
+                            &vault,
+                            serde_json::from_value(args).unwrap(),
+                            || false,
+                        )
+                        .await
+                    } else {
+                        let args = json!({"query":"red","group_matches":group_matches});
+                        search_text_with_snippets(
+                            &vault,
+                            serde_json::from_value(args).unwrap(),
+                            || false,
+                        )
+                        .await
+                    }
+                    .unwrap();
+                    assert_eq!(EXACT_FILE_OPENS.get(), 1);
+                    result
+                };
+                let separate = search(false).await;
+                let grouped = search(true).await;
+                let text = extract_text(&grouped);
+                assert!(extract_text(&separate).contains('\n'));
+                assert!(!text.contains('\n'));
+                assert!(text.len() < extract_text(&separate).len());
+                assert!(
+                    serde_json::to_vec(&grouped).unwrap().len()
+                        < serde_json::to_vec(&separate).unwrap().len()
+                );
+                let matches = json!([{
+                    "line":0,"context":"red and red","match_start":0,"match_end":3,
+                    "also":[{"line":0,"match_start":8,"match_end":11}]
+                }]);
+                // Compare scores within each representation. Parsing a JSON
+                // float can round the last bit of the in-memory score.
+                let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+                let mut expected = parse(extract_text(&separate));
+                expected[0]["matches"] = matches.clone();
+                assert_eq!(parse(text), expected);
+                let mut expected = separate.structured_content.unwrap();
+                expected["results"][0]["matches"] = matches;
+                assert_eq!(grouped.structured_content, Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_search_stops_between_files_even_without_a_match() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, test_config};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["first.md", "second.md"] {
+            std::fs::write(dir.path().join(name), "needle").unwrap();
+        }
+        let cancelled = || EXACT_FILE_OPENS.get() > 0;
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            for (regex, group_matches) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                EXACT_FILE_OPENS.set(0);
+                let result = if regex {
+                    let params = SearchRegexParams {
+                        pattern: "absent".into(),
+                        ..Default::default()
+                    };
+                    let mut input = SearchInput::from(params);
+                    input.group_matches = group_matches;
+                    search_regex_with_snippets(&vault, input, cancelled).await
+                } else {
+                    let params = SearchTextParams {
+                        query: "needle".into(),
+                        ..Default::default()
+                    };
+                    let mut input = SearchInput::from(params);
+                    input.group_matches = group_matches;
+                    search_text_with_snippets(&vault, input, cancelled).await
+                }
+                .unwrap();
+                assert_eq!(EXACT_FILE_OPENS.get(), 1);
+                assert_eq!(result.is_error, Some(true));
+                assert!(result.structured_content.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1052,26 +1373,33 @@ mod tests {
                 );
                 assert_eq!(EXACT_FILE_OPENS.get(), expected);
             }
+            let no_context = SnippetBudget::bounded(0, None);
+            let snippets = SnippetBudget::bounded(10, None);
             EXACT_FILE_OPENS.set(0);
             let hits = vault
-                .search_text_with_limit("needle", 0, 1, false, None)
+                .search_text_with_limit("needle", no_context.clone(), 1, false, None)
                 .await
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(EXACT_FILE_OPENS.get(), usize::from(!ranked));
 
             EXACT_FILE_OPENS.set(0);
-            assert!(vault.search_regex_with_limit("[", 10, 0).await.is_err());
+            assert!(
+                vault
+                    .search_regex_with_limit("[", snippets.clone(), 0)
+                    .await
+                    .is_err()
+            );
             if ranked {
                 assert!(
                     vault
-                        .search_text_with_limit("\"", 10, 0, false, None)
+                        .search_text_with_limit("\"", snippets.clone(), 0, false, None)
                         .await
                         .is_err()
                 );
                 assert!(
                     vault
-                        .search_text_with_limit("\"", 10, 0, true, None)
+                        .search_text_with_limit("\"", snippets, 0, true, None)
                         .await
                         .unwrap()
                         .is_empty()
@@ -1081,7 +1409,7 @@ mod tests {
             let all = vault.search_text("needle", 0).await.unwrap();
             assert_eq!(all.len(), if ranked { 200 } else { 205 });
             let first = vault
-                .search_text_with_limit("needle", 0, 1, false, None)
+                .search_text_with_limit("needle", no_context, 1, false, None)
                 .await
                 .unwrap();
             assert_eq!(first[0].path, all[0].path);
@@ -1579,6 +1907,21 @@ mod tests {
     }
 
     #[test]
+    fn semantic_search_accepts_one_result_limit() {
+        for field in ["top_k", "max_results"] {
+            let params: SearchSemanticParams =
+                serde_json::from_value(serde_json::json!({"query":"test", (field):5})).unwrap();
+            assert_eq!(params.top_k, Some(5));
+        }
+        for args in [
+            serde_json::json!({"query":"test","top_k":5,"max_results":3}),
+            serde_json::json!({"query":"test","max_results":-1}),
+        ] {
+            assert!(serde_json::from_value::<SearchSemanticParams>(args).is_err());
+        }
+    }
+
+    #[test]
     fn semantic_params_with_alpha() {
         let params: SearchSemanticParams =
             serde_json::from_str(r#"{"query": "q", "alpha": 0.7, "lexical_prefetch": true}"#)
@@ -1590,7 +1933,7 @@ mod tests {
     #[cfg(unix)]
     fn validate_semantic_output(result: &CallToolResult) {
         let schema = serde_json::to_value(rmcp::handler::server::tool::schema_for_output::<
-            crate::tools::output::Results<Vec<SemanticSearchResult>>,
+            SemanticPage<SemanticSearchResult>,
         >())
         .unwrap();
         let structured = result.structured_content.as_ref().unwrap();
@@ -1618,6 +1961,78 @@ mod tests {
         }
     }
 
+    #[cfg(has_embeddings)]
+    async fn vault_with_failing_local_model() -> (tempfile::TempDir, Vault) {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_vault(dir.path());
+        let mut config = test_config(dir.path());
+        config.embeddings = true;
+        config.embedding_provider = Some(EmbeddingProvider::Local);
+        config.embeddings_model = "definitely-not-a-real-local-model".into();
+        let vault = Vault::open(&config).await.unwrap();
+        (dir, vault)
+    }
+
+    #[cfg(all(unix, has_embeddings))]
+    #[tokio::test]
+    async fn concurrent_auto_fallback_preserves_an_in_flight_daemon_reply() {
+        let (dir, vault) = vault_with_failing_local_model().await;
+        let scope = vault.exclude().scope_id(vault.root());
+        let outage = VaultError::DaemonUnavailable("another connection failed".into());
+        for succeeds in [true, false] {
+            let socket = dir.path().join(format!("query-{succeeds}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let runtime = inspected_runtime(socket, SemanticMode::Auto);
+            let respond = async {
+                for method in ["ensure_vault", "search_semantic"] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (reader, mut writer) = stream.into_split();
+                    let request = crate::test_daemon_rpc::scoped_request(
+                        &mut BufReader::new(reader),
+                        &mut writer,
+                    )
+                    .await;
+                    assert_eq!(request["method"], method);
+                    let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
+                    if method == "ensure_vault" {
+                        reply["result"] = json!({
+                            "vault_id":"test", "scope_id":scope, "attachment_id":"held",
+                            "ready":true, "watch_enabled":false, "model_name":"test"
+                        });
+                    } else {
+                        assert!(runtime.activate_local_fallback(&outage));
+                        if succeeds {
+                            reply["result"] = json!({"results":[]});
+                        } else {
+                            reply["error"] = json!({
+                                "code":protocol::ERR_VAULT_NOT_READY, "message":"still warming"
+                            });
+                        }
+                    }
+                    writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            };
+            let params = SearchSemanticParams {
+                query: "rust".into(),
+                ..Default::default()
+            };
+            let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(respond, search_semantic(&vault, params, 0.25, &runtime))
+            })
+            .await
+            .unwrap();
+            assert!(runtime.uses_local_backend());
+            if succeeds {
+                assert_eq!(extract_text(&result.unwrap()), "[]");
+            } else {
+                assert_eq!(result.unwrap_err().message, "still warming");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_prefetch_preserves_configured_count() {
@@ -1626,16 +2041,8 @@ mod tests {
         let socket_path = socket_dir.path().join("semanticd.sock");
         let server = start_prefetch_capture_server(socket_path.clone());
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 7,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let mut runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
+        runtime.prefetch_count = 7;
 
         let result = search_semantic(
             &vault,
@@ -1652,6 +2059,15 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert!(parsed.is_empty(), "mock daemon returns empty result set");
@@ -1665,6 +2081,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn daemon_coverage_must_agree_with_visible_paths_and_hits() {
+        let (_dir, vault) = setup_excluded_search_vault().await;
+        for (total, vectors) in [(2, 1), (1, 2), (1, 0)] {
+            let socket_dir = tempfile::tempdir().unwrap();
+            let socket = socket_dir.path().join("semanticd.sock");
+            let server = start_semantic_filter_server(
+                socket.clone(),
+                "Archive/hidden.md",
+                vault.read_note(Path::new("rust.md")).await.unwrap(),
+                json!({"total_notes":total,"vector_notes":vectors}),
+            );
+            let runtime = inspected_runtime(socket, SemanticMode::Daemon);
+            let params = SearchSemanticParams {
+                query: "rust".into(),
+                ..Default::default()
+            };
+            let result =
+                search_semantic_daemon(&vault, &params, 1, false, false, 0.25, &runtime).await;
+            assert!(matches!(result, Err(VaultError::DaemonProtocol(_))));
+            assert_eq!(server.await.unwrap(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn daemon_semantic_sends_visible_paths_before_ranking() {
         let (_dir, vault) = setup_search_vault().await;
         let socket_dir = tempfile::tempdir().expect("tempdir");
@@ -1673,18 +2114,10 @@ mod tests {
             socket_path.clone(),
             "missing-hidden.md",
             vault.read_note(Path::new("rust.md")).await.unwrap(),
+            json!({"total_notes":1,"vector_notes":1}),
         );
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
 
         let result = search_semantic(
             &vault,
@@ -1701,6 +2134,13 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        // The MCP catalog has three newly visible notes the daemon lacks.
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["coverage"],
+            json!({"total_notes":4,"vector_notes":1})
+        );
+        assert_eq!(result.content.len(), 2);
+        assert!(result.content[1].as_text().unwrap().text.contains("1 of 4"));
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert_eq!(parsed.len(), 1);
@@ -1720,18 +2160,10 @@ mod tests {
             socket_path.clone(),
             "Archive/hidden.md",
             vault.read_note(Path::new("rust.md")).await.unwrap(),
+            json!({"total_notes":1,"vector_notes":1}),
         );
 
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Daemon,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
 
         let result = search_semantic(
             &vault,
@@ -1748,6 +2180,15 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert_eq!(parsed.len(), 1);
@@ -1760,27 +2201,12 @@ mod tests {
     #[cfg(all(unix, has_embeddings))]
     #[tokio::test]
     async fn auto_mode_preserves_daemon_warming_error_without_local_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_vault(dir.path());
-        let mut config = test_config(dir.path());
-        config.embeddings = true;
-        config.embedding_provider = Some(EmbeddingProvider::Local);
-        config.embeddings_model = "definitely-not-a-real-local-model".into();
-        let vault = Vault::open(&config).await.unwrap();
+        let (_dir, vault) = vault_with_failing_local_model().await;
 
         let socket_dir = tempfile::tempdir().expect("tempdir");
         let socket_path = socket_dir.path().join("semanticd.sock");
         let server = start_semantic_not_ready_server(socket_path.clone());
-        let runtime = SemanticRuntime {
-            mode: SemanticMode::Auto,
-            pending_daemon_bootstrap: None,
-            daemon_client: Some(inspected_daemon_client(socket_path)),
-            daemon_unavailable_reason: None,
-            prefetch_count: 50,
-            attachments: Default::default(),
-            local_fallback_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            daemon_health_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let runtime = inspected_runtime(socket_path, SemanticMode::Auto);
 
         let error = search_semantic(
             &vault,
@@ -1820,13 +2246,7 @@ mod tests {
     #[cfg(has_embeddings)]
     #[tokio::test]
     async fn auto_mode_still_falls_back_for_actual_daemon_unavailability() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_vault(dir.path());
-        let mut config = test_config(dir.path());
-        config.embeddings = true;
-        config.embedding_provider = Some(EmbeddingProvider::Local);
-        config.embeddings_model = "definitely-not-a-real-local-model".into();
-        let vault = Vault::open(&config).await.unwrap();
+        let (_dir, vault) = vault_with_failing_local_model().await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while vault.embedding_load_error().is_none() {
                 tokio::task::yield_now().await;
