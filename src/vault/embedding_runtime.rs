@@ -26,7 +26,7 @@ use super::embeddings::{
     CacheFile, ChunkEmbedding, Embedder, EmbeddingStore, NoteEmbeddingEntry,
     validate_embedding_batch,
 };
-use super::index::VaultIndex;
+use super::index::{IndexedRevision, VaultIndex};
 use super::storage::Storage;
 
 #[cfg(not(test))]
@@ -548,7 +548,7 @@ impl EmbeddingRuntime {
 
     /// Report existing evidence or retained note work without creating a generation.
     /// Called while the source index is locked; use only the state-to-store lock order.
-    pub(crate) fn has_current_or_pending(&self, path: &Path, source_revision: &str) -> bool {
+    pub(crate) fn has_current_or_pending(&self, path: &Path, revision: &IndexedRevision) -> bool {
         if !self.control.shared.source_is_live() {
             return false;
         }
@@ -599,7 +599,10 @@ impl EmbeddingRuntime {
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
                 .note(&path)
-                .is_some_and(|entry| entry.source_revision == source_revision)
+                .is_some_and(|entry| {
+                    entry.source_revision == revision.hash.as_ref()
+                        && entry.body_range.start_byte == revision.body_start
+                })
         })
     }
 
@@ -811,10 +814,9 @@ where
         return;
     }
 
-    let current_paths = current_paths(&shared.index);
     let expected_identity = model.space_identity().clone();
     let cache = shared.cache.clone();
-    let current_count = current_paths.len();
+    let current_count = note_count(&shared);
     let load_cache = move || cache.load(&expected_identity, current_count);
     let loaded = tokio::task::spawn_blocking(load_cache).await;
     let (loaded, cache_error) = match loaded {
@@ -869,13 +871,27 @@ where
     let mut store =
         loaded.unwrap_or_else(|| EmbeddingStore::new_with_identity(model.space_identity().clone()));
     let previously_publishable = store.first_pass_complete();
-    let pruned = match store.retain_paths(&current_paths) {
-        Ok(dirty) => dirty,
-        Err(error) => {
+    // A cached projection can serve queries during reconciliation. Retire
+    // incompatible body boundaries before exposing any of those entries.
+    let (empty, rejected) = {
+        let index = shared
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let rejected = store.rejected_paths(|path, entry| {
+            index.retains_embedding(path, &entry.source_revision, entry.body_range.start_byte)
+        });
+        (index.notes().is_empty(), rejected)
+    };
+    // Removing a projection accounts for its encoded vectors. Do this outside
+    // the metadata lock, especially when many cached notes have disappeared.
+    let pruned = !rejected.is_empty();
+    for path in rejected {
+        if let Err(error) = store.remove(Path::new(&path)) {
             record_terminal_failure(&shared, error);
             return;
         }
-    };
+    }
     let has_cached_vectors = !store.is_empty();
     let store = Arc::new(RwLock::new(store));
 
@@ -889,8 +905,7 @@ where
         state.checkpoint_pending = pruned;
         state.model = Some(Arc::clone(&model));
         state.store = Some(Arc::clone(&store));
-        state.store_queryable =
-            previously_publishable && (current_paths.is_empty() || has_cached_vectors);
+        state.store_queryable = previously_publishable && (empty || has_cached_vectors);
         state.initial_started = true;
         state.initial_remaining = initial_paths
             .iter()
@@ -914,7 +929,6 @@ where
         update_pending_status(&mut state);
     }
 
-    drop(current_paths);
     finalize_reconciliation_if_complete(&shared, &store);
     if !shared.source_is_live() {
         return;
@@ -1593,6 +1607,8 @@ async fn prepare_work_observed(
                     }
                     if previous.as_ref().is_some_and(|previous| {
                         super::source::source_revision_matches(&raw, &previous.source_revision)
+                            && previous.body_range.start_byte
+                                == super::frontmatter::body_start(&raw)
                     }) {
                         return Ok(PreparationOutcome::Unchanged);
                     }
@@ -4174,12 +4190,13 @@ mod tests {
         );
         let shared = &runtime.control.shared;
         let generation = shared.state.lock().unwrap().next_generation;
-        assert!(runtime.has_current_or_pending(path, "unpublished"));
+        let unpublished = IndexedRevision::new("unpublished");
+        assert!(runtime.has_current_or_pending(path, &unpublished));
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
         let (batch, _, _) = take_due_batch(shared);
         assert_eq!(batch.len(), 1);
         assert_eq!(runtime.status().pending_notes, 1);
-        assert!(runtime.has_current_or_pending(path, "unpublished"));
+        assert!(runtime.has_current_or_pending(path, &unpublished));
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
 
         runtime.submit_remove(path);
@@ -4191,19 +4208,19 @@ mod tests {
         runtime.submit_upsert(Path::new("two.md"));
         assert_eq!(runtime.status().pending_notes, 2);
         assert!(
-            !runtime.has_current_or_pending(path, "unpublished"),
+            !runtime.has_current_or_pending(path, &unpublished),
             "a superseded in-flight upsert must not hide the current removal"
         );
         let (batch, _, _) = take_due_batch(shared);
         assert_eq!(batch[0].kind, PendingKind::Remove);
-        assert!(!runtime.has_current_or_pending(path, "unpublished"));
+        assert!(!runtime.has_current_or_pending(path, &unpublished));
 
         runtime.submit(path, PendingKind::AwaitingLexical);
         let generation = shared.state.lock().unwrap().next_generation;
-        assert!(runtime.has_current_or_pending(path, "unpublished"));
+        assert!(runtime.has_current_or_pending(path, &unpublished));
         assert_eq!(shared.state.lock().unwrap().next_generation, generation);
         runtime.retire();
-        assert!(!runtime.has_current_or_pending(path, "unpublished"));
+        assert!(!runtime.has_current_or_pending(path, &unpublished));
     }
 
     #[tokio::test]
@@ -4261,8 +4278,8 @@ mod tests {
             async move { Ok(loaded as Arc<dyn Embedder>) },
         );
         wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
-        let original_revision = super::super::source::source_revision("# One\nold body");
-        let changed_revision = super::super::source::source_revision("# One\nnew body");
+        let original_revision = IndexedRevision::new("# One\nold body");
+        let changed_revision = IndexedRevision::new("# One\nnew body");
         assert!(runtime.has_current_or_pending(Path::new("one.md"), &original_revision));
         assert!(!runtime.has_current_or_pending(Path::new("one.md"), &changed_revision));
         model.transient.store(false, AtomicOrdering::SeqCst);
@@ -4846,15 +4863,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn matching_raw_revision_skips_tokenization_and_frontmatter_edits_refresh_metadata() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = Path::new("one.md");
-        let original = "# One\nunchanged body\n";
-        std::fs::write(directory.path().join(path), original).unwrap();
-        let index = test_index(directory.path()).await;
-        let prepared = prepare_note(path, original, &FakeEmbedder::new()).unwrap();
-        let entry = NoteEmbeddingEntry {
+    fn cached_note(path: &Path, raw: &str) -> NoteEmbeddingEntry {
+        let prepared = prepare_note(path, raw, &FakeEmbedder::new()).unwrap();
+        NoteEmbeddingEntry {
             source_revision: prepared.source_revision,
             source_bytes: prepared.source_bytes,
             body_range: prepared.body_range,
@@ -4874,10 +4885,101 @@ mod tests {
                     block_kind: chunk.block_kind,
                 })
                 .collect(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn bom_frontmatter_retires_only_incompatible_cached_ranges_before_search() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Path::new("one.md");
+        let signed = "\u{feff}---\ntags: [fresh]\n---\ntext";
+        let other = Path::new("two.md");
+        std::fs::write(directory.path().join(path), signed).unwrap();
+        std::fs::write(directory.path().join(other), "other").unwrap();
+        let index = test_index(directory.path()).await;
+        let identity = FakeEmbedder::new().identity;
+        let mut cache = EmbeddingStore::new_with_identity(identity.clone());
+        // A previous parser included the YAML in the body despite the exact raw revision.
+        let mut prior = cached_note(path, signed);
+        prior.tags.clear();
+        prior.body_range.start_byte = 0;
+        prior.chunks[0].range = prior.body_range;
+        prior.chunks[0].input_hash = prepared_text_hash(&format!("one\n{signed}"));
+        cache.insert_note(path.to_owned(), prior).unwrap();
+        cache
+            .insert_note(other.to_owned(), cached_note(other, "other"))
+            .unwrap();
+        cache.set_first_pass_complete(true);
+        let cache_path = directory.path().join("cache.bin");
+        cache.save(&cache_path).unwrap();
+        let (started, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let (release, releases) = std::sync::mpsc::channel();
+        let runtime = EmbeddingRuntime::spawn(
+            directory.path().to_owned(),
+            Arc::clone(&index),
+            cache_path.clone(),
+            async move {
+                Ok(Arc::new(SequencedBlockingEmbedder {
+                    identity,
+                    calls: AtomicUsize::new(0),
+                    started,
+                    releases: Mutex::new(releases),
+                }) as Arc<dyn Embedder>)
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), calls.recv())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let keys = vec![path.as_os_str().to_owned(), other.as_os_str().to_owned()];
+        let entries = runtime.query_snapshot().unwrap().capture_entries(keys);
+        assert!(entries.contains_key(other.as_os_str()));
+        assert!(!entries.contains_key(path.as_os_str()));
+        release.send(()).unwrap();
+        wait_for_status(&runtime, |status| status.phase == EmbeddingPhase::Ready).await;
+        let mut revision = IndexedRevision::new(signed);
+        assert!(runtime.has_current_or_pending(path, &revision));
+        revision.body_start = 0;
+        assert!(!runtime.has_current_or_pending(path, &revision));
+        drop(runtime);
+        let corrected = EmbeddingStore::load(&cache_path)
+            .unwrap()
+            .note(path)
+            .unwrap();
+        assert_eq!(corrected.tags, ["fresh"]);
+        assert_eq!(
+            corrected.body_range.start_byte,
+            signed.find("text").unwrap()
+        );
+        assert_eq!(
+            corrected.chunks[0].input_hash,
+            prepared_text_hash("one\ntext")
+        );
+
+        let model = Arc::new(FakeEmbedder::new());
+        let loaded = Arc::clone(&model);
+        let reopened =
+            EmbeddingRuntime::spawn(directory.path().to_owned(), index, cache_path, async move {
+                Ok(loaded as Arc<dyn Embedder>)
+            });
+        wait_for_status(&reopened, |status| status.phase == EmbeddingPhase::Ready).await;
+        assert_eq!(model.tokenizations.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn matching_raw_revision_skips_tokenization_and_frontmatter_edits_refresh_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Path::new("one.md");
+        let original = "# One\nunchanged body\n";
+        std::fs::write(directory.path().join(path), original).unwrap();
+        let index = test_index(directory.path()).await;
         let model = Arc::new(FakeEmbedder::new());
         let mut cache = EmbeddingStore::new_with_identity(model.identity.clone());
-        cache.insert_note(path.to_path_buf(), entry).unwrap();
+        cache
+            .insert_note(path.to_path_buf(), cached_note(path, original))
+            .unwrap();
         cache.set_first_pass_complete(true);
         let cache_path = directory.path().join("cache.bin");
         cache.save(&cache_path).unwrap();

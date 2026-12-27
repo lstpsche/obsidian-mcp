@@ -719,10 +719,7 @@ fn build_document(
         .collect::<Vec<_>>()
         .join(" | ");
 
-    let body = match frontmatter::extract_raw_frontmatter(content) {
-        Some((_, body_start)) => &content[body_start..],
-        None => content,
-    };
+    let body = frontmatter::get_body(content);
 
     let fm_text = meta
         .frontmatter

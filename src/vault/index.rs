@@ -104,10 +104,29 @@ impl WatchPaths {
     }
 }
 
+/// Identical bytes can have a different body boundary after a parser upgrade.
+/// Keep that boundary with the revision so a warm cache can be checked before use.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct IndexedRevision {
+    pub(super) hash: Box<str>,
+    #[cfg(has_embeddings)]
+    pub(super) body_start: usize,
+}
+
+impl IndexedRevision {
+    pub(super) fn new(content: &str) -> Self {
+        Self {
+            hash: super::source::source_revision(content).into_boxed_str(),
+            #[cfg(has_embeddings)]
+            body_start: frontmatter::body_start(content),
+        }
+    }
+}
+
 pub struct VaultIndex {
     generation: u64,
     notes: HashMap<OsString, NoteMetadata>,
-    source_revisions: HashMap<OsString, String>,
+    source_revisions: HashMap<OsString, IndexedRevision>,
     tags: HashMap<String, HashSet<OsString>>,
     link_resolver: LinkResolver,
     // Path changes can alter ambiguity throughout the vault. Materialize
@@ -130,7 +149,7 @@ pub struct VaultIndex {
 pub(crate) struct AuthorizedSnapshot {
     pub generation: u64,
     pub notes: HashMap<OsString, NoteMetadata>,
-    pub revisions: HashMap<OsString, String>,
+    pub revisions: HashMap<OsString, IndexedRevision>,
     pub attachments: HashMap<OsString, u64>,
     pub excluded: HashSet<OsString>,
     filesystem: Option<fs::VaultRoot>,
@@ -204,11 +223,7 @@ impl VaultIndex {
         stat: FileStat,
     ) -> VaultResult<bool> {
         if !self.notes.contains_key(path.as_os_str())
-            || self
-                .source_revisions
-                .get(path.as_os_str())
-                .map(String::as_str)
-                != Some(revision)
+            || self.source_revision(path) != Some(revision)
         {
             return Ok(false);
         }
@@ -255,10 +270,8 @@ impl VaultIndex {
                 let note = parse_note_metadata(path, &content, stat)?;
                 let (total, _) = self.observed_byte_totals(path, note.stat.size, false)?;
                 self.replace_note(path, note, total);
-                self.source_revisions.insert(
-                    path.as_os_str().to_owned(),
-                    super::source::source_revision(&content),
-                );
+                self.source_revisions
+                    .insert(path.as_os_str().to_owned(), IndexedRevision::new(&content));
                 Ok(Some(content))
             }
             FileClass::Excluded => {
@@ -407,13 +420,30 @@ impl VaultIndex {
     pub(crate) fn source_revision(&self, path: &Path) -> Option<&str> {
         self.source_revisions
             .get(path.as_os_str())
-            .map(String::as_str)
+            .map(|r| r.hash.as_ref())
+    }
+
+    #[cfg(has_embeddings)]
+    pub(super) fn retains_embedding(
+        &self,
+        path: &std::ffi::OsStr,
+        revision: &str,
+        body_start: usize,
+    ) -> bool {
+        // A changed file may still serve its last projection with a revision
+        // warning. A different interpretation of the same bytes cannot.
+        self.notes.contains_key(path)
+            && self.source_revisions.get(path).is_some_and(|indexed| {
+                indexed.hash.as_ref() != revision || indexed.body_start == body_start
+            })
     }
 
     /// Copy only exact note revisions for semantic change detection. Metadata,
     /// attachments and link structures remain in the retained projection.
     #[cfg(has_embeddings)]
-    pub(crate) fn source_revisions_snapshot(&self) -> VaultResult<HashMap<OsString, String>> {
+    pub(crate) fn source_revisions_snapshot(
+        &self,
+    ) -> VaultResult<HashMap<OsString, IndexedRevision>> {
         self.notes
             .keys()
             .map(|path| {
@@ -584,10 +614,9 @@ impl VaultIndex {
                                 .or_default()
                                 .insert(path.as_os_str().to_owned());
                         }
-                        index.source_revisions.insert(
-                            path.as_os_str().to_owned(),
-                            super::source::source_revision(&content),
-                        );
+                        index
+                            .source_revisions
+                            .insert(path.as_os_str().to_owned(), IndexedRevision::new(&content));
                         index.notes.insert(path.as_os_str().to_owned(), metadata);
                     }
                     Err(error) => {

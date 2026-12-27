@@ -538,17 +538,15 @@ impl EmbeddingStore {
         self.first_pass_complete = complete;
     }
 
-    pub(crate) fn retain_paths(&mut self, paths: &HashSet<OsString>) -> VaultResult<bool> {
-        let removed = self
-            .embeddings
-            .keys()
-            .filter(|path| !paths.contains(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in &removed {
-            self.remove(Path::new(path))?;
-        }
-        Ok(!removed.is_empty())
+    pub(crate) fn rejected_paths(
+        &self,
+        keep: impl Fn(&std::ffi::OsStr, &NoteEmbeddingEntry) -> bool,
+    ) -> Vec<OsString> {
+        self.embeddings
+            .iter()
+            .filter(|(path, entry)| !keep(path, entry))
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     pub fn query(&self, query_vec: &[f32], top_k: usize) -> Vec<(PathBuf, f32)> {
@@ -3462,11 +3460,9 @@ mod tests {
         }
         assert!(store.remove(Path::new("first.md")).unwrap());
         assert!(!store.remove(Path::new("missing.md")).unwrap());
-        assert!(
-            store
-                .retain_paths(&HashSet::from([OsString::from("third.md")]))
-                .unwrap()
-        );
+        let rejected = store.rejected_paths(|path, _| path == "third.md");
+        assert_eq!(rejected, [OsString::from("second.md")]);
+        assert!(store.remove(Path::new(&rejected[0])).unwrap());
         assert_eq!(store.total_chunks, 2);
         assert_eq!(
             store.encoded_entries_bytes,

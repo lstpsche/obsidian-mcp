@@ -179,7 +179,9 @@ The first index of a scope, or a rebuild after an incompatible model, profile or
 
 ## How notes are embedded
 
-Chunking is automatic and has no settings. The server embeds the complete Markdown body after frontmatter, together with the filename title. A note that fits the model's input uses one embedding. A longer note is split along headings and blocks, and every piece keeps its title and parent-heading context.
+Chunking is automatic and has no settings. The server embeds the Markdown body after any leading UTF-8 byte order mark (BOM) and frontmatter, together with the filename title. A note that fits the model's input uses one embedding. A longer note is split along headings and blocks, and every piece keeps its title and parent-heading context.
+
+If you use a separate semantic daemon, upgrade it with the server. Older indexers can send the YAML in BOM-prefixed notes as part of the body. The updated indexer recomputes affected embeddings on the next load, which can incur API usage.
 
 The local backend uses its tokenizer's effective input capacity, normally 512 tokens. An API backend uses its profile's limits. A search query longer than the model's input is rejected with the measured and supported token counts rather than silently truncated.
 

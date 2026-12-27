@@ -20,6 +20,19 @@ fn parser_options() -> Options {
     Options::ENABLE_HEADING_ATTRIBUTES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
 }
 
+/// Pulldown recognizes a metadata block only at the start of its input.
+/// All returned ranges must still address the original source bytes.
+fn markdown_events(
+    content: &str,
+    options: Options,
+) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    let (bom, markdown) = frontmatter::split_bom(content);
+    let base = bom.len();
+    Parser::new_ext(markdown, options)
+        .into_offset_iter()
+        .map(move |(event, range)| (event, range.start + base..range.end + base))
+}
+
 // ---------------------------------------------------------------------------
 // Static regex patterns
 // ---------------------------------------------------------------------------
@@ -29,7 +42,7 @@ static WIKILINK_RE: LazyLock<Regex> =
 
 /// Tag after whitespace or line start; first char must be a letter.
 static INLINE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)(?:^|[ \t])#([a-zA-Z][\w/-]*)").expect("valid inline tag regex")
+    Regex::new(r"(?m)(?:^|[ \t]|\A\u{feff})#([a-zA-Z][\w/-]*)").expect("valid inline tag regex")
 });
 
 static BLOCK_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -148,8 +161,7 @@ fn excluded_range(
 
 fn code_block_ranges(content: &str) -> Vec<Range<usize>> {
     let mut start = None;
-    Parser::new_ext(content, parser_options())
-        .into_offset_iter()
+    markdown_events(content, parser_options())
         .filter_map(|(event, range)| excluded_range(&mut start, &event, &range))
         .collect()
 }
@@ -236,9 +248,7 @@ pub(crate) fn semantic_structure_allocation_bound(content: &str) -> usize {
     let mut in_heading = false;
     let mut blocks = 0usize;
     let mut depth = 0usize;
-    for (event, _) in
-        Parser::new_ext(content, parser_options() | Options::ENABLE_TABLES).into_offset_iter()
-    {
+    for (event, _) in markdown_events(content, parser_options() | Options::ENABLE_TABLES) {
         match &event {
             Event::Start(tag) if is_block_tag(tag) => depth += 1,
             Event::End(tag) if is_block_end(*tag) => {
@@ -284,7 +294,7 @@ pub(crate) fn inline_tag_allocation_bound(content: &str) -> usize {
     }
     // This is intentionally the same dialect as code_block_ranges, including
     // text in excess table cells that the table-enabled parser may discard.
-    for (event, range) in Parser::new_ext(content, parser_options()).into_offset_iter() {
+    for (event, range) in markdown_events(content, parser_options()) {
         let exclusion = excluded_range(&mut block_start, &event, &range);
         if let Some(range) = exclusion {
             exclusions += 1;
@@ -334,7 +344,6 @@ fn extract_structure(
     } else {
         parser_options()
     };
-    let parser = Parser::new_ext(content, options);
     let mut headings = Vec::new();
     let mut blocks = Vec::new();
     let mut block_depth = 0usize;
@@ -348,7 +357,7 @@ fn extract_structure(
     let mut current_line = 0usize;
     let mut lines = LineCursor::new(content);
 
-    for (event, range) in parser.into_offset_iter() {
+    for (event, range) in markdown_events(content, options) {
         if let Some(ranges) = &mut exclusions
             && let Some(range) = excluded_range(&mut exclusion_start, &event, &range)
         {
@@ -646,7 +655,9 @@ pub(super) fn find_block_ref(content: &str, block_id: &str) -> Option<BlockRef> 
         .block_ref_ids()
         .find(|id| id.as_str() == block_id)?;
     let marker_start = id.start() - 1; // ASCII caret preceding the captured ID.
-    let start = content[..marker_start].rfind('\n').map_or(0, |i| i + 1);
+    let start = content[..marker_start]
+        .rfind('\n')
+        .map_or_else(|| frontmatter::split_bom(content).0.len(), |i| i + 1);
     let (end, end_with_newline) = match content[id.end()..].find('\n') {
         Some(offset) => {
             let lf = id.end() + offset;
