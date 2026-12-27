@@ -432,6 +432,12 @@ pub(super) fn list_rooted(
     Ok(dated_paths.into_iter().map(|(_, p)| p).collect())
 }
 
+// In filenames Z and ZZ end at minutes, even before another numeric field.
+// Jiff's offset parser would also consume the next two digits as seconds.
+static FILENAME_OFFSET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*([-+−])([0-9]{2})[:\s]*([0-5][0-9])").expect("valid filename offset regex")
+});
+
 /// Parse the full relative stem, including any date fields in parent folders.
 fn try_parse_date(stem: &str, pattern: &str) -> Option<Date> {
     // A folder and its filename can specify the same field. Parsing the whole
@@ -469,14 +475,19 @@ fn try_parse_date(stem: &str, pattern: &str) -> Option<Date> {
             input = &input[1..];
             continue;
         }
-        // Both offset spellings accept HHMM and HH:MM. Long names also
-        // accept the usual English abbreviations.
+        if matches!(token, "%z" | "%:z") {
+            let (raw, [sign, hours, minutes]) = FILENAME_OFFSET.captures(input)?.extract();
+            // Offsets only constrain repeated fields. They never shift the calendar day.
+            let value = hours.parse::<i16>().ok()? * 60 + minutes.parse::<i16>().ok()?;
+            record(&mut offset, if sign == "+" { value } else { -value })?;
+            input = &input[raw.len()..];
+            continue;
+        }
+        // Long names also accept the usual English abbreviations.
         let (part, n) = BrokenDownTime::parse_prefix(token, input)
             .or_else(|error| match token {
                 "%B" => BrokenDownTime::parse_prefix("%b", input),
                 "%A" => BrokenDownTime::parse_prefix("%a", input),
-                "%z" => BrokenDownTime::parse_prefix("%:z", input),
-                "%:z" => BrokenDownTime::parse_prefix("%z", input),
                 _ => Err(error),
             })
             .ok()?;
@@ -499,7 +510,6 @@ fn try_parse_date(stem: &str, pattern: &str) -> Option<Date> {
             "%p" | "%P" => record(&mut pm, part.meridiem()? == strtime::Meridiem::PM)?,
             "%M" | "%-M" => record(&mut minute, part.minute()?)?,
             "%S" | "%-S" => record(&mut second, input[..n].trim().parse::<i8>().ok()?)?,
-            "%z" | "%:z" if n <= 6 => record(&mut offset, part.offset()?)?,
             "%s" if input[..n]
                 .trim()
                 .starts_with(|ch: char| ch.is_ascii_digit()) =>
@@ -1168,8 +1178,20 @@ mod tests {
     }
 
     #[test]
-    fn quarter_lists_check_repeated_and_escaped_fields() {
+    fn periodic_lists_check_adjacent_repeated_and_escaped_fields() {
         for (format, first, second, mismatched) in [
+            (
+                "YYYY-MM-DD ZZHH",
+                "Q/2026-04-03 +030018.md",
+                "Q/2026-04-04 -033023.md",
+                "Q/2026-04-05 +030024.md",
+            ),
+            (
+                "YYYY-MM-DD ZHH ZZ",
+                "Q/2026-04-03 −03 3018 -0330.md",
+                "Q/2026-04-04 +000023 -0000.md",
+                "Q/2026-04-05 +030018 +0330.md",
+            ),
             (
                 "YYYY/YYYY-[Q]Q",
                 "Q/2025/2025-Q4.md",
@@ -1234,6 +1256,23 @@ mod tests {
                 filter_recent_paths(&config, paths.into(), 10).unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn offset_minutes_end_before_adjacent_clock_fields() {
+        let day = Some(jiff::civil::date(2026, 4, 3));
+        for token in ["Z", "ZZ"] {
+            let pattern = momentjs_to_strftime(&format!("YYYY-MM-DD {token}HHmm"));
+            for value in ["+03001850", "+03:001850", "−03:301850"] {
+                assert_eq!(
+                    try_parse_date(&format!("2026-04-03 {value}"), &pattern),
+                    day
+                );
+            }
+            for value in ["+03601850", "+03:00185000", "+03:00:301850"] {
+                assert!(try_parse_date(&format!("2026-04-03 {value}"), &pattern).is_none());
+            }
         }
     }
 
