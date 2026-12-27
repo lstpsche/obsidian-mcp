@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::access::clients::ClientPolicy;
 use crate::error::{VaultError, VaultResult};
 
-use super::index::{AuthorizedSnapshot, VaultIndex};
+use super::index::{AuthorizedSnapshot, IndexedRevision, VaultIndex};
 use super::source::source_revision;
 use super::tantivy_index::TantivyIndex;
 
@@ -33,7 +33,7 @@ impl AuthorizedProjection {
 struct ProjectionState {
     observed_generation: Option<u64>,
     fingerprint: Option<[u8; 32]>,
-    revisions: HashMap<OsString, String>,
+    revisions: HashMap<OsString, IndexedRevision>,
     contents: Arc<HashMap<OsString, Arc<str>>>,
     projection: Option<Arc<AuthorizedProjection>>,
 }
@@ -166,10 +166,10 @@ impl AuthorizedProjectionRegistry {
                 let path = Path::new(key);
                 let content = read_source(path)?;
                 let observed = source_revision(&content);
-                if &observed != expected {
+                if observed != expected.hash.as_ref() {
                     return Err(VaultError::SourceChanged {
                         path: path.to_owned(),
-                        expected_revision: expected.clone(),
+                        expected_revision: expected.hash.to_string(),
                         current_revision: observed,
                     });
                 }
@@ -294,6 +294,7 @@ fn fingerprint(snapshot: &AuthorizedSnapshot) -> VaultResult<[u8; 32]> {
                 .revisions
                 .get(path)
                 .ok_or_else(|| projection_error("authorized source revision is missing"))?
+                .hash
                 .as_bytes(),
         );
         let stat = serde_json::to_vec(&snapshot.notes[path].stat)

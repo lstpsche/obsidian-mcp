@@ -481,6 +481,11 @@ pub(crate) fn render_snapshot(
                         "indexed source length does not match the observed revision".into(),
                     ));
                 }
+                if hit.entry.body_range != snapshot.body_range() {
+                    return Err(VaultError::InvalidSourceRange(
+                        "indexed body range does not match the observed Markdown body".into(),
+                    ));
+                }
                 if let Some(section) = result.evidence.section_range {
                     snapshot.validate_range(section)?;
                     if section.start_byte > range.start_byte || section.end_byte < range.end_byte {
@@ -690,8 +695,7 @@ mod tests {
     fn note_entry(raw: &str, ends: &[usize], vectors: &[[f32; 2]]) -> NoteEmbeddingEntry {
         assert_eq!(ends.len(), vectors.len());
         assert_eq!(ends.last().copied(), Some(raw.len()));
-        let body_start =
-            super::super::frontmatter::extract_raw_frontmatter(raw).map_or(0, |(_, start)| start);
+        let body_start = super::super::frontmatter::body_start(raw);
         let body_range = SourceRange {
             start_byte: body_start,
             end_byte: raw.len(),
@@ -1068,6 +1072,31 @@ mod tests {
             let result = render(dir.path(), hit, "tail", include_content);
             assert_eq!(result.source_status, SourceStatus::Unavailable);
             assert_eq!(result.score, 1.0);
+            assert!(
+                result.content.is_none() && result.snippet.is_none() && result.preview.is_none()
+            );
+            assert_eq!(result.context_error.unwrap().code, "invalid_source_range");
+        }
+    }
+
+    #[test]
+    fn bom_legacy_range_cannot_render_frontmatter_as_body() {
+        let raw = "\u{feff}---\nkey: metadata\n---\ntext";
+        let mut entry = note_entry(raw, &[raw.len()], &[[1.0, 0.0]]);
+        entry.body_range.start_byte = 0;
+        entry.chunks[0].range = entry.body_range;
+        let captured = capture(vec![("note.md", entry)]);
+        for include in [false, true] {
+            let hit = rank_semantic(captured.clone(), &[1.0, 0.0], 1)
+                .unwrap()
+                .remove(0);
+            let result = render_snapshot(
+                Ok(source::SourceSnapshot::new(raw.into())),
+                hit,
+                "text",
+                include,
+            );
+            assert_eq!(result.source_status, SourceStatus::Unavailable);
             assert!(
                 result.content.is_none() && result.snippet.is_none() && result.preview.is_none()
             );

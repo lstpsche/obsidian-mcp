@@ -888,20 +888,27 @@ async fn every_private_read_surface_is_scoped_and_revocation_is_immediate() {
 #[cfg(feature = "embeddings-api")]
 #[tokio::test]
 async fn private_provider_never_receives_raw_sensitive_inferred_or_unclassified_documents() {
-    let server = Reader::start_with_notes(true, |_root| {
+    let server = Reader::start_with_notes(true, |root| {
+        let own = root.join(format!("Organize/Work/{ALICE}"));
+        let signed = content("channel", "CA", "violet-origin")
+            .replace("memory_schema:", "code: header-only-value\nmemory_schema:");
+        std::fs::write(own.join("decision.md"), format!("\u{feff}{signed}")).unwrap();
+        let wrong = content("dm", "UB", "wrong-signed-origin");
+        std::fs::write(own.join("wrong.md"), format!("\u{feff}{wrong}")).unwrap();
+        std::fs::write(
+            own.join("invalid.md"),
+            "\u{feff}---\nbad: [\n---\ninvalid-signed-origin",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
-            let hidden = _root.join("aliased-source.md");
+            let hidden = root.join("aliased-source.md");
             std::fs::write(
                 &hidden,
                 content("channel", "CA", "hardlink-provider-secret"),
             )
             .unwrap();
-            std::fs::hard_link(
-                &hidden,
-                _root.join(format!("Organize/Work/{ALICE}/duplicate.md")),
-            )
-            .unwrap();
+            std::fs::hard_link(&hidden, own.join("duplicate.md")).unwrap();
         }
     })
     .await;
@@ -930,6 +937,9 @@ async fn private_provider_never_receives_raw_sensitive_inferred_or_unclassified_
     for forbidden in [
         "raw-capture-secret",
         "hardlink-provider-secret",
+        "header-only-value",
+        "wrong-signed-origin",
+        "invalid-signed-origin",
         "wrong-origin-secret",
         "exact-path-secret",
         "sensitive-provider-secret",
@@ -957,8 +967,11 @@ async fn private_provider_never_receives_raw_sensitive_inferred_or_unclassified_
         .join(format!("Organize/Work/{ALICE}/decision.md"));
     std::fs::write(
         &own_path,
-        content("channel", "CA", "transition-provider-secret")
-            .replace("sensitivity: normal", "sensitivity: sensitive"),
+        format!(
+            "\u{feff}{}",
+            content("channel", "CA", "transition-provider-secret")
+        )
+        .replace("sensitivity: normal", "sensitivity: sensitive"),
     )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {

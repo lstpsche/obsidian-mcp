@@ -18,6 +18,7 @@ use super::authorized_index::AuthorizedProjection;
 use super::embedding_runtime::{EmbeddingAuthorization, EmbeddingRuntime, PendingKind};
 use super::embeddings::{CacheFile, Embedder, EmbeddingModel};
 use super::fs::VaultRoot;
+use super::index::IndexedRevision;
 use super::{Vault, VaultInner, source, storage::Storage};
 
 const RECONCILIATION_INTERVAL: Duration = Duration::from_millis(250);
@@ -65,7 +66,7 @@ impl ActivatedClient {
 #[derive(Default)]
 struct SemanticRevisions {
     generation: Option<u64>,
-    notes: HashMap<OsString, String>,
+    notes: HashMap<OsString, IndexedRevision>,
 }
 
 struct SemanticEntry {

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde_yaml::Value as YamlValue;
 
-use super::frontmatter::{editable_frontmatter, render_edited_content, yaml_write_error};
+use super::frontmatter::{
+    editable_frontmatter, render_edited_content, split_bom, yaml_write_error,
+};
 use super::parser::{HeadingPos, extract_headings_with_offsets, find_block_ref};
 use crate::error::{VaultError, VaultResult};
 use crate::models::{PatchOperation, PatchRequest, PatchTargetType};
@@ -71,7 +73,7 @@ fn last_newline(prefix: &str) -> &'static str {
 }
 
 fn ensure_trailing_newline(s: &mut String, newline: &str) {
-    if !s.is_empty() && !s.ends_with('\n') {
+    if !s.ends_with('\n') && !split_bom(s).1.is_empty() {
         s.push_str(newline);
     }
 }
@@ -239,13 +241,9 @@ fn patch_block(content: &str, request: &PatchRequest, path: &Path) -> VaultResul
             };
             let newline = last_newline(&content[..block.end_with_newline]);
             result.push_str(&content[..insertion]);
-            if !result.is_empty() && !result.ends_with('\n') {
-                result.push_str(newline);
-            }
+            ensure_trailing_newline(&mut result, newline);
             result.push_str(&request.content);
-            if !result.is_empty() && !result.ends_with('\n') {
-                result.push_str(newline);
-            }
+            ensure_trailing_newline(&mut result, newline);
             result.push_str(&content[insertion..]);
         }
     }
@@ -334,7 +332,8 @@ fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> Vaul
         }
     }
 
-    render_edited_content(&mapping, body)
+    let (bom, _) = split_bom(content);
+    render_edited_content(bom, &mapping, body)
 }
 
 // ============================================================
@@ -1126,6 +1125,44 @@ Final thoughts.
         let headings = extract_headings_with_offsets(content);
         assert_eq!(headings.len(), 1);
         assert_eq!(headings[0].text, "Real Heading");
+    }
+
+    #[test]
+    fn bom_heading_offsets_and_edits_refer_to_the_raw_source() {
+        let header = "\u{feff}---\n# YAML [[Secret]] #hidden ^id\nkey: val\n---\n";
+        let body = "# Café\ntext #visible\n";
+        let content = format!("{header}{body}");
+        let headings = extract_headings_with_offsets(&content);
+        assert_eq!(headings.len(), 1);
+        assert_eq!((headings[0].offset, headings[0].line), (header.len(), 4));
+        assert!(find_block_ref(&content, "id").is_none());
+        assert!(super::super::parser::extract_wikilinks(&content).is_empty());
+        assert_eq!(
+            super::super::parser::extract_inline_tags(&content),
+            ["visible"]
+        );
+        let request = req(
+            PatchOperation::Replace,
+            PatchTargetType::Frontmatter,
+            "key",
+            "changed",
+        );
+        let updated = apply_patch(&content, &request, p()).unwrap();
+        assert_eq!(updated, format!("\u{feff}---\nkey: changed\n---\n{body}"));
+    }
+
+    #[test]
+    fn bom_stays_first_in_a_patched_block() {
+        let content = "\u{feff}one ^a";
+        let empty = req(PatchOperation::Prepend, PatchTargetType::Block, "a", "");
+        assert_eq!(apply_patch(content, &empty, p()).unwrap(), content);
+        for (op, expected) in [
+            (PatchOperation::Prepend, "\u{feff}two\none ^a"),
+            (PatchOperation::Replace, "\u{feff}two ^a"),
+        ] {
+            let request = req(op, PatchTargetType::Block, "a", "two");
+            assert_eq!(apply_patch(content, &request, p()).unwrap(), expected);
+        }
     }
 
     #[test]

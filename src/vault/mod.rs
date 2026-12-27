@@ -3522,13 +3522,13 @@ impl Vault {
             observation
                 .as_ref()
                 .and_then(|(raw, _)| raw.as_ref())
-                .map(|raw| source::source_revision(raw))
+                .map(|raw| index::IndexedRevision::new(raw))
         } else {
             None
         };
         let mut index = self.write_index();
         if let (Some(revision), Some((_, stat))) = (&unchanged_revision, &observation)
-            && index.refresh_unchanged_note(path, revision, stat.clone())?
+            && index.refresh_unchanged_note(path, &revision.hash, stat.clone())?
         {
             #[cfg(has_embeddings)]
             if let Some(runtime) = self.inner.embedding_runtime.get()

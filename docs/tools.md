@@ -108,7 +108,9 @@ Regex search scans note content and can require remote reads on SFTP. Accents an
 | `note_inspect` | `path`, `view?`, `fields?`, `expected_revision?`, `heading_offset?`, `max_headings?`, `max_bytes?` | Metadata, candidate patch targets, or a bounded revision-checked heading list |
 | `frontmatter` | `action`, `path`, `key?`, `value?` | Get (`"get"`), set (`"set"`) or remove (`"remove"`) frontmatter fields |
 
-Frontmatter edits use a pair of unindented `---` lines at the start of the note. An indented `---` inside a multiline value belongs to that value. Field edits serialize the YAML again, which can change formatting and remove comments. Removing the last field keeps empty delimiters if the body would otherwise become frontmatter.
+Frontmatter uses a pair of unindented `---` lines at the start of a note, optionally after a UTF-8 byte order mark (BOM). An indented `---` inside a multiline value belongs to that value. Field edits serialize the YAML again, which can change formatting and remove comments. Removing the last field keeps empty delimiters when the body could be mistaken for frontmatter or its first character could become a leading BOM.
+
+Raw reads, revisions and byte offsets include the three bytes of a leading BOM. Field edits, inserts and patches preserve it. A full `note_write` replaces all bytes, so include the BOM in the new content to keep it.
 
 Property names are strings, including names such as `2026`. The `targets` view of `note_inspect` lists them in source order. If the mapping is invalid or property names repeat, inspection still lists headings and block IDs but leaves the property list empty.
 

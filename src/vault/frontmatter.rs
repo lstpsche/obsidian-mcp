@@ -5,19 +5,23 @@ use serde_yaml::{Mapping, Value as YamlValue};
 
 use crate::error::{VaultError, VaultResult};
 
+/// Keep a leading UTF-8 signature separate from Markdown and all edits.
+pub(super) fn split_bom(content: &str) -> (&str, &str) {
+    match content.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", content),
+    }
+}
+
 /// Extract raw frontmatter string from markdown content.
 /// Returns `None` if no frontmatter block exists.
 /// Returns `(yaml_str, body_start_byte_offset)`.
 pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
-    let after_open = if content.starts_with("---\n") {
-        4
-    } else if content.starts_with("---\r\n") {
-        5
-    } else {
-        return None;
-    };
-
-    let rest = &content[after_open..];
+    let (_, markdown) = split_bom(content);
+    let rest = markdown
+        .strip_prefix("---\n")
+        .or_else(|| markdown.strip_prefix("---\r\n"))?;
+    let after_open = content.len() - rest.len();
     let mut pos = 0;
 
     loop {
@@ -46,7 +50,7 @@ pub fn extract_raw_frontmatter(content: &str) -> Option<(&str, usize)> {
 /// `---` without a line break. Keep the same CR handling as the delimiter parser.
 pub(super) fn checked_body_start(content: &str, inserted: &str) -> VaultResult<usize> {
     let Some((_, start)) = extract_raw_frontmatter(content) else {
-        return Ok(0);
+        return Ok(split_bom(content).0.len());
     };
     if start == content.len() && !content.ends_with('\n') {
         let next = inserted.trim_start_matches('\r');
@@ -69,12 +73,15 @@ pub(super) fn checked_append(mut content: String, suffix: &str) -> VaultResult<S
     Ok(content)
 }
 
-/// Get the body content (everything after frontmatter).
+/// Start of the Markdown body in the raw bytes, after any signature and properties.
+pub(super) fn body_start(content: &str) -> usize {
+    extract_raw_frontmatter(content)
+        .map_or_else(|| split_bom(content).0.len(), |(_, offset)| offset)
+}
+
+/// Get the body content (everything after the UTF-8 signature and frontmatter).
 pub fn get_body(content: &str) -> &str {
-    match extract_raw_frontmatter(content) {
-        Some((_, body_start)) => &content[body_start..],
-        None => content,
-    }
+    &content[body_start(content)..]
 }
 
 /// Parse frontmatter YAML into a `serde_json::Value` (JSON object).
@@ -202,14 +209,18 @@ fn has_string_keys(value: &YamlValue) -> bool {
     }
 }
 
-pub(super) fn render_edited_content(fields: &Mapping, body: &str) -> VaultResult<String> {
+pub(super) fn render_edited_content(
+    bom: &str,
+    fields: &Mapping,
+    body: &str,
+) -> VaultResult<String> {
     if !fields.values().all(has_string_keys) {
         return Err(VaultError::Other(
             "Quote non-string keys in nested YAML mappings before editing frontmatter".into(),
         ));
     }
     let yaml = serde_yaml::to_string(fields).map_err(yaml_write_error)?;
-    Ok(format!("---\n{yaml}---\n{body}"))
+    Ok(format!("{bom}---\n{yaml}---\n{body}"))
 }
 
 /// Set a field in frontmatter. If frontmatter doesn't exist, creates it.
@@ -219,14 +230,15 @@ pub fn set_frontmatter_field(
     key: &str,
     value: serde_json::Value,
 ) -> VaultResult<String> {
+    let (bom, markdown) = split_bom(content);
     let (mut fields, body) = editable_frontmatter(content)
         .map_err(yaml_parse_error)?
-        .unwrap_or_else(|| (Mapping::new(), content));
+        .unwrap_or_else(|| (Mapping::new(), markdown));
     fields.insert(
         YamlValue::String(key.to_owned()),
         serde_yaml::to_value(value).map_err(yaml_write_error)?,
     );
-    render_edited_content(&fields, body)
+    render_edited_content(bom, &fields, body)
 }
 
 /// Remove a field from frontmatter. Returns the modified full file content.
@@ -239,15 +251,17 @@ pub fn remove_frontmatter_field(content: &str, key: &str) -> VaultResult<String>
         return Ok(content.to_string());
     }
 
+    let (bom, _) = split_bom(content);
     if fields.is_empty() {
-        // Removing the delimiters must not turn a leading Markdown fragment
-        // into a new set of properties.
-        if extract_raw_frontmatter(body).is_some() {
-            return Ok(format!("---\n---\n{body}"));
+        // Keep body text from becoming a signature or a second set of properties.
+        if (bom.is_empty() && body.starts_with('\u{feff}'))
+            || extract_raw_frontmatter(body).is_some()
+        {
+            return Ok(format!("{bom}---\n---\n{body}"));
         }
-        Ok(body.to_string())
+        Ok(format!("{bom}{body}"))
     } else {
-        render_edited_content(&fields, body)
+        render_edited_content(bom, &fields, body)
     }
 }
 
@@ -256,7 +270,10 @@ pub fn rebuild_content(frontmatter: Option<&serde_json::Value>, body: &str) -> S
     match frontmatter {
         Some(fm) if fm.as_object().is_some_and(|m| !m.is_empty()) => {
             match serde_yaml::to_string(fm) {
-                Ok(yaml) => format!("---\n{yaml}---\n{body}"),
+                Ok(yaml) => {
+                    let (bom, markdown) = split_bom(body);
+                    format!("{bom}---\n{yaml}---\n{markdown}")
+                }
                 Err(e) => {
                     tracing::warn!("Failed to serialize frontmatter, dropping it: {e}");
                     body.to_string()
@@ -277,6 +294,54 @@ mod tests {
     #[test]
     fn extract_no_frontmatter() {
         assert!(extract_raw_frontmatter("# Just a heading\n").is_none());
+    }
+
+    #[test]
+    fn bom_is_only_an_encoding_signature_at_byte_zero() {
+        let body = "# Café\r\n\u{feff}text";
+        for newline in ["\n", "\r\n"] {
+            let header = format!("\u{feff}---{newline}key: val{newline}---{newline}");
+            let content = format!("{header}{body}");
+            let (yaml, offset) = extract_raw_frontmatter(&content).unwrap();
+            assert_eq!(yaml, format!("key: val{newline}"));
+            assert_eq!(offset, header.len());
+            assert_eq!(checked_body_start(&content, "start").unwrap(), offset);
+            assert_eq!(get_body(&content), body);
+            let after = set_frontmatter_field(&content, "key", json!("new")).unwrap();
+            assert!(after.starts_with("\u{feff}---\n"));
+            assert_eq!(
+                parse_frontmatter(&after).unwrap(),
+                Some(json!({"key": "new"}))
+            );
+            assert_eq!(
+                remove_frontmatter_field(&after, "key").unwrap(),
+                format!("\u{feff}{body}")
+            );
+            for prefix in [" ", "\u{feff}", "\n"] {
+                assert!(extract_raw_frontmatter(&format!("{prefix}{content}")).is_none());
+            }
+        }
+        assert!(checked_body_start("\u{feff}---\nkey: val\n---", "text").is_err());
+    }
+
+    #[test]
+    fn bom_stays_first_when_adding_frontmatter_or_body_text() {
+        let content = "\u{feff}# Title\n";
+        assert_eq!(get_body(content), "# Title\n");
+        assert_eq!(get_body("\u{feff}\u{feff}text"), "\u{feff}text");
+        let added = set_frontmatter_field(content, "key", json!("val")).unwrap();
+        assert_eq!(added, "\u{feff}---\nkey: val\n---\n# Title\n");
+        assert_eq!(rebuild_content(Some(&json!({"key":"val"})), content), added);
+        assert_eq!(
+            checked_body_start(content, "text\n").unwrap(),
+            '\u{feff}'.len_utf8()
+        );
+        assert_eq!(remove_frontmatter_field(&added, "key").unwrap(), content);
+
+        let embedded = "---\nkey: val\n---\n\u{feff}text";
+        let removed = remove_frontmatter_field(embedded, "key").unwrap();
+        assert_eq!(get_body(&removed), "\u{feff}text");
+        assert_eq!(removed, "---\n---\n\u{feff}text");
     }
 
     #[test]
