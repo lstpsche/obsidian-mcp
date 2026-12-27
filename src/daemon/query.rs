@@ -13,6 +13,7 @@ use super::protocol::{
 use super::vault_context::VaultContext;
 use super::vault_registry::{VaultAttachment, VaultRegistry};
 use crate::error::VaultError;
+use crate::models::SemanticPage;
 
 const DEFAULT_TOP_K: usize = 10;
 const DEFAULT_PREFETCH_COUNT: usize = 50;
@@ -104,6 +105,15 @@ pub async fn search_semantic(
     registry: &VaultRegistry,
     params: SearchSemanticParams,
 ) -> QueryResult<SearchResult> {
+    search_semantic_page(registry, params)
+        .await
+        .map(SearchResult::from)
+}
+
+pub(super) async fn search_semantic_page(
+    registry: &VaultRegistry,
+    params: SearchSemanticParams,
+) -> QueryResult<SemanticPage<SemanticHit>> {
     let context = require_context(registry, &params.vault_root, &params.attachment_id)?;
     require_semantic_ready(&context)?;
     let top_k = params.top_k.unwrap_or(DEFAULT_TOP_K);
@@ -118,9 +128,7 @@ pub async fn search_semantic(
                 include_content,
             )
             .map_err(map_vault_error)?;
-        Ok(SearchResult {
-            results: results.into_iter().map(SemanticHit::from).collect(),
-        })
+        Ok(results.map(SemanticHit::from))
     })
     .await
     .map_err(|error| {
@@ -137,11 +145,18 @@ pub async fn search_hybrid(
     registry: &VaultRegistry,
     params: SearchHybridParams,
 ) -> QueryResult<SearchResult> {
+    search_hybrid_page(registry, params)
+        .await
+        .map(SearchResult::from)
+}
+
+pub(super) async fn search_hybrid_page(
+    registry: &VaultRegistry,
+    params: SearchHybridParams,
+) -> QueryResult<SemanticPage<SemanticHit>> {
     let context = require_context(registry, &params.vault_root, &params.attachment_id)?;
     if params.query.is_empty() {
-        return Ok(SearchResult {
-            results: Vec::new(),
-        });
+        return Ok(SemanticPage::empty());
     }
     require_semantic_ready(&context)?;
 
@@ -164,9 +179,7 @@ pub async fn search_hybrid(
                 Some(hint) => QueryError::new(protocol::ERR_INVALID_PARAMS, hint),
                 None => map_vault_error(error),
             })?;
-        Ok(SearchResult {
-            results: results.into_iter().map(SemanticHit::from).collect(),
-        })
+        Ok(results.map(SemanticHit::from))
     })
     .await
     .map_err(|error| {

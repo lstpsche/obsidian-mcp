@@ -54,6 +54,50 @@ pub struct SemanticContextError {
     pub current_revision: Option<String>,
 }
 
+/// Counts from one query's accessible note set, before ranking or lexical prefetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct SemanticCoverage {
+    /// Distinct visible notes in the query's index.
+    pub total_notes: usize,
+    /// Notes with vectors eligible for this search, counting each note once.
+    pub vector_notes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct SemanticPage<T> {
+    pub results: Vec<T>,
+    /// On MCP results, present when some visible notes lacked eligible vectors.
+    /// Older daemons cannot report coverage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SemanticCoverage>,
+}
+
+impl<T> SemanticPage<T> {
+    pub(crate) fn empty() -> Self {
+        Self {
+            results: Vec::new(),
+            coverage: None,
+        }
+    }
+
+    pub(crate) fn map<U>(self, f: impl FnMut(T) -> U) -> SemanticPage<U> {
+        SemanticPage {
+            results: self.results.into_iter().map(f).collect(),
+            coverage: self.coverage,
+        }
+    }
+}
+
+#[cfg(has_embeddings)]
+impl SemanticCoverage {
+    pub(crate) fn with_results<T>(self, results: Vec<T>) -> SemanticPage<T> {
+        SemanticPage {
+            results,
+            coverage: Some(self),
+        }
+    }
+}
+
 /// A ranked note and the revision-bound semantic evidence behind its score.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SemanticNoteResult {

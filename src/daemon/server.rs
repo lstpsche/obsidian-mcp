@@ -387,7 +387,7 @@ async fn route_request_with_control(
                     Ok(params) => params,
                     Err(err) => return RouteOutcome::response(*err),
                 };
-            match query::search_semantic(&state.registry, params).await {
+            match query::search_semantic_page(&state.registry, params).await {
                 Ok(result) => response_from_result(request.id, &result),
                 Err(err) => response_from_query_error(request.id, err),
             }
@@ -398,7 +398,7 @@ async fn route_request_with_control(
                 Ok(params) => params,
                 Err(err) => return RouteOutcome::response(*err),
             };
-            match query::search_hybrid(&state.registry, params).await {
+            match query::search_hybrid_page(&state.registry, params).await {
                 Ok(result) => response_from_result(request.id, &result),
                 Err(err) => response_from_query_error(request.id, err),
             }

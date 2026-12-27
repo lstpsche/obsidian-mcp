@@ -192,7 +192,15 @@ Supported resource ceilings, cache reuse and retry behavior are specified in [Se
 ## Reading results
 
 `top_k` counts distinct notes. You can also use `max_results` as in text and regex search.
-Supply only one of these names. The table describes the fields in each result.
+Supply only one of these names.
+
+If the semantic index is incomplete, the response includes `coverage` alongside `results`. For example, `{"results":[],"coverage":{"total_notes":12,"vector_notes":9}}` means that three of the twelve visible notes had no usable vectors. Check keywords with `search_text` if you need to search those notes. Use `vault_info` to check indexing progress and errors.
+
+The counts come from the same search, before lexical prefetch and `top_k`. Each note counts once, even if it has many passages. A retained vector can still rank a note after an edit. Check the hit's `context_error` before using its text.
+
+The first text block remains a JSON array of hits. An incomplete search adds a second text block with the counts. Complete searches, empty queries and a zero limit omit `coverage`. Older daemons cannot report coverage, so its absence alone does not establish that the index is complete.
+
+The table describes the fields in each result.
 
 | Field | Meaning |
 |-------|---------|

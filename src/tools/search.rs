@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::config::SemanticMode;
 use crate::daemon::protocol;
 use crate::error::{VaultError, VaultResult};
-use crate::models::{SearchField, SearchResult};
+use crate::models::{SearchField, SearchResult, SemanticPage};
 use crate::vault::Vault;
 use crate::vault::search_utils::SnippetBudget;
 
@@ -383,7 +383,24 @@ pub async fn search_semantic(
         }
     };
 
-    super::output::results(results)
+    semantic_output(results)
+}
+
+fn semantic_output(
+    mut page: SemanticPage<SemanticSearchResult>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    page.coverage = page.coverage.filter(|c| c.vector_notes < c.total_notes);
+    // Keep the original result array in the first text block.
+    let text = serde_json::to_string_pretty(&page.results)
+        .map_err(|error| VaultError::Other(format!("JSON serialization failed: {error}")))?;
+    let mut output = super::output::with_text(&page, text)?;
+    if let Some(coverage) = page.coverage {
+        output.content.push(ContentBlock::text(format!(
+            "Incomplete semantic index. {} of {} visible notes were searchable by meaning.",
+            coverage.vector_notes, coverage.total_notes
+        )));
+    }
+    Ok(output)
 }
 
 async fn search_semantic_daemon(
@@ -394,7 +411,7 @@ async fn search_semantic_daemon(
     lexical_prefetch: bool,
     alpha: f32,
     runtime: &SemanticRuntime,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     if runtime.uses_local_backend() {
         return Err(VaultError::DaemonUnavailable(
             "local fallback is already selected".into(),
@@ -422,7 +439,7 @@ async fn search_semantic_daemon(
             )
             .await
     };
-    let daemon_result = match query(&handle).await {
+    let mut daemon_result = match query(&handle).await {
         Err(VaultError::DaemonRpc {
             code: protocol::ERR_VAULT_NOT_ATTACHED,
             ..
@@ -449,6 +466,18 @@ async fn search_semantic_daemon(
             "semantic daemon returned more notes than requested".into(),
         ));
     }
+    if let Some(coverage) = &mut daemon_result.coverage {
+        if daemon_result.results.len() > coverage.vector_notes
+            || coverage.vector_notes > coverage.total_notes
+            || coverage.total_notes > allowed_paths.len()
+        {
+            return Err(VaultError::DaemonProtocol(
+                "semantic daemon returned inconsistent coverage".into(),
+            ));
+        }
+        // The MCP catalog can already include notes the daemon has not seen.
+        coverage.total_notes = allowed_paths.len();
+    }
     let mut seen = std::collections::HashSet::new();
     for hit in &daemon_result.results {
         if !allowed_paths.contains(&hit.path) || !seen.insert(hit.path.as_str()) {
@@ -463,11 +492,7 @@ async fn search_semantic_daemon(
             .check_result_revision(std::path::Path::new(&hit.path), &hit.source_revision)
             .await?;
     }
-    Ok(daemon_result
-        .results
-        .into_iter()
-        .map(SemanticSearchResult::from)
-        .collect())
+    Ok(daemon_result.map(SemanticSearchResult::from))
 }
 
 #[cfg(has_embeddings)]
@@ -478,11 +503,14 @@ async fn search_semantic_local(
     include_content: bool,
     lexical_prefetch: bool,
     alpha: f32,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     let storage = vault.storage().await?;
     let scoring_vault = vault.clone();
     let scoring_query = query.to_owned();
-    let hits = tokio::task::spawn_blocking(move || {
+    let SemanticPage {
+        results: hits,
+        coverage,
+    } = tokio::task::spawn_blocking(move || {
         if !scoring_vault.is_authenticated() {
             scoring_vault.activate_embeddings();
         }
@@ -534,7 +562,7 @@ async fn search_semantic_local(
             .check_result_revision(&result.path, &result.source_revision)
             .await?;
     }
-    Ok(results)
+    Ok(SemanticPage { results, coverage })
 }
 
 #[cfg(not(has_embeddings))]
@@ -545,7 +573,7 @@ async fn search_semantic_local(
     _include_content: bool,
     _lexical_prefetch: bool,
     _alpha: f32,
-) -> Result<Vec<SemanticSearchResult>, VaultError> {
+) -> VaultResult<SemanticPage<SemanticSearchResult>> {
     Err(VaultError::Embedding(
         "Semantic search is not available. Rebuild with --features embeddings or --features embeddings-api".to_string(),
     ))
@@ -786,6 +814,7 @@ mod tests {
         socket_path: PathBuf,
         filtered_path: &'static str,
         raw_note: String,
+        coverage: serde_json::Value,
     ) -> tokio::task::JoinHandle<usize> {
         let source_revision = crate::vault::source::source_revision(&raw_note);
         let source_bytes = raw_note.len();
@@ -842,6 +871,7 @@ mod tests {
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
+                                "coverage": coverage,
                                 "results": [
                                     {
                                         "path": "rust.md",
@@ -1814,7 +1844,7 @@ mod tests {
     #[cfg(unix)]
     fn validate_semantic_output(result: &CallToolResult) {
         let schema = serde_json::to_value(rmcp::handler::server::tool::schema_for_output::<
-            crate::tools::output::Results<Vec<SemanticSearchResult>>,
+            SemanticPage<SemanticSearchResult>,
         >())
         .unwrap();
         let structured = result.structured_content.as_ref().unwrap();
@@ -1940,6 +1970,15 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert!(parsed.is_empty(), "mock daemon returns empty result set");
@@ -1953,6 +1992,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn daemon_coverage_must_agree_with_visible_paths_and_hits() {
+        let (_dir, vault) = setup_excluded_search_vault().await;
+        for (total, vectors) in [(2, 1), (1, 2), (1, 0)] {
+            let socket_dir = tempfile::tempdir().unwrap();
+            let socket = socket_dir.path().join("semanticd.sock");
+            let server = start_semantic_filter_server(
+                socket.clone(),
+                "Archive/hidden.md",
+                vault.read_note(Path::new("rust.md")).await.unwrap(),
+                json!({"total_notes":total,"vector_notes":vectors}),
+            );
+            let runtime = inspected_runtime(socket, SemanticMode::Daemon);
+            let params = SearchSemanticParams {
+                query: "rust".into(),
+                ..Default::default()
+            };
+            let result =
+                search_semantic_daemon(&vault, &params, 1, false, false, 0.25, &runtime).await;
+            assert!(matches!(result, Err(VaultError::DaemonProtocol(_))));
+            assert_eq!(server.await.unwrap(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn daemon_semantic_sends_visible_paths_before_ranking() {
         let (_dir, vault) = setup_search_vault().await;
         let socket_dir = tempfile::tempdir().expect("tempdir");
@@ -1961,6 +2025,7 @@ mod tests {
             socket_path.clone(),
             "missing-hidden.md",
             vault.read_note(Path::new("rust.md")).await.unwrap(),
+            json!({"total_notes":1,"vector_notes":1}),
         );
 
         let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
@@ -1980,6 +2045,13 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        // The MCP catalog has three newly visible notes the daemon lacks.
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["coverage"],
+            json!({"total_notes":4,"vector_notes":1})
+        );
+        assert_eq!(result.content.len(), 2);
+        assert!(result.content[1].as_text().unwrap().text.contains("1 of 4"));
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert_eq!(parsed.len(), 1);
@@ -1999,6 +2071,7 @@ mod tests {
             socket_path.clone(),
             "Archive/hidden.md",
             vault.read_note(Path::new("rust.md")).await.unwrap(),
+            json!({"total_notes":1,"vector_notes":1}),
         );
 
         let runtime = inspected_runtime(socket_path, SemanticMode::Daemon);
@@ -2018,6 +2091,15 @@ mod tests {
         .await
         .expect("daemon search should succeed");
         validate_semantic_output(&result);
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .get("coverage")
+                .is_none()
+        );
         let parsed: Vec<serde_json::Value> =
             serde_json::from_str(extract_text(&result)).expect("parse result");
         assert_eq!(parsed.len(), 1);

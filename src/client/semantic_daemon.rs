@@ -266,6 +266,7 @@ impl SemanticDaemonClient {
     ) -> VaultResult<SearchResult> {
         self.search(attachment, query, top_k, include_content, None, None)
             .await
+            .map(SearchResult::from)
     }
 
     pub async fn search_hybrid(
@@ -286,6 +287,7 @@ impl SemanticDaemonClient {
             Some((prefetch, alpha)),
         )
         .await
+        .map(SearchResult::from)
     }
 
     /// Both direct calls and MCP queries route to the held view. MCP also
@@ -298,7 +300,7 @@ impl SemanticDaemonClient {
         include_content: bool,
         allowed_paths: Option<&[String]>,
         hybrid: Option<(usize, f32)>,
-    ) -> VaultResult<SearchResult> {
+    ) -> VaultResult<crate::models::SemanticPage<protocol::SemanticHit>> {
         let attachment_id = attachment.result.attachment_id.clone();
         let vault_root = attachment.root.clone();
         let query = query.to_owned();
