@@ -419,17 +419,16 @@ impl Vault {
         if config.sftp_location()?.is_some() {
             ExcludeSet::build(config.exclude_patterns.clone())?;
             crate::config::source::SftpSettings::from_env()?;
-            return Ok(());
+        } else {
+            let root = Self::local_root(config, authenticated)?;
+            // Startup creates .obsidian-mcp before resolving machine data. Even a
+            // missing alias can become valid then, so check only existing roots.
+            let machine = match config.mcp_data_dir.as_deref() {
+                Some(path) if path.try_exists()? => Some(path),
+                _ => None,
+            };
+            data::effective_policy(&root, machine, &config.exclude_patterns)?;
         }
-        let root = Self::local_root(config, authenticated)?;
-        // Startup creates .obsidian-mcp before resolving machine data. Even a
-        // missing alias can become valid then, so check only existing roots.
-        let machine = match config.mcp_data_dir.as_deref() {
-            Some(path) if path.try_exists()? => Some(path),
-            _ => None,
-        };
-        data::effective_policy(&root, machine, &config.exclude_patterns)?;
-        // Both active and deferred local owners create a coordinator at startup.
         // Authenticated owners prepare embeddings later for each read policy.
         #[cfg(has_embeddings)]
         if config.embeddings && !authenticated {

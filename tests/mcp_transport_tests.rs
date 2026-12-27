@@ -257,6 +257,8 @@ async fn rejected_replacements_leave_the_current_vault_running() {
     std::fs::create_dir(&portable).unwrap();
     std::fs::write(portable.join("ignore"), "[invalid\n").unwrap();
     let bad_exclusion = ("OBSIDIAN_EXCLUDE_PATHS", "[invalid");
+    let remote = Some(std::path::Path::new("sftp://127.0.0.1:1/notes"));
+    let bad_interval = ("OBSIDIAN_SFTP_POLL_INTERVAL_SECS", "0");
     #[cfg(has_embeddings)]
     let use_embeddings = ("OBSIDIAN_EMBEDDINGS", "true");
     let bad_filter = ("OBSIDIAN_TOOLS", "note_read,!note_write");
@@ -271,6 +273,10 @@ async fn rejected_replacements_leave_the_current_vault_running() {
         ("restart", Some(root), root, Some(stdio_token)),
         ("serve", Some(root), root, Some(bad_exclusion)),
         ("restart", Some(bad_ignore.path()), root, None),
+        // A bad log directory prevents even a faulty preflight from starting SSH.
+        ("restart", remote, file.as_path(), Some(bad_interval)),
+        #[cfg(has_embeddings)]
+        ("serve", remote, file.as_path(), Some(use_embeddings)),
         #[cfg(has_embeddings)]
         ("serve", Some(root), root, Some(use_embeddings)),
     ] {
@@ -287,7 +293,15 @@ async fn rejected_replacements_leave_the_current_vault_running() {
         let output = launcher.output().await.unwrap();
         assert!(!output.status.success(), "{launcher:?}");
         assert!(server.child.try_wait().unwrap().is_none(), "{output:?}");
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("[invalid"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("[invalid"));
+        if settings == Some(bad_interval) {
+            assert!(error.contains(bad_interval.0), "{error}");
+        }
+        #[cfg(has_embeddings)]
+        if settings == Some(use_embeddings) {
+            assert!(error.contains("OBSIDIAN_EMBEDDING_BATCH_SIZE"), "{error}");
+        }
         assert!(!root.join(".obsidian-mcp").exists());
     }
     server.initialize("read").await;
