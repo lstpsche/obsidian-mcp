@@ -65,6 +65,7 @@ pub(crate) struct SemanticCoverage {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct SemanticPage<T> {
+    /// Matching entries, in the same order as the text response.
     pub results: Vec<T>,
     /// On MCP results, present when some visible notes lacked eligible vectors.
     /// Older daemons cannot report coverage.
