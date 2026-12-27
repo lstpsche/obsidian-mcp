@@ -45,7 +45,13 @@ For `note_patch` heading targets, bare heading text such as `"Log"` is canonical
 - **Field boosts:** title 5x, tags 4x, headings 3x, frontmatter 2x, body 1x.
 - **Fuzzy matching:** `fuzzy: true` tolerates single-character typos (edit distance 1).
 - **Field filtering:** `fields: ["title", "tags"]` restricts the search.
-- Results include scores, snippets and character offsets for literal matches. Stemming or fuzzy matching can return a score without a snippet.
+- Results include scores, snippets and character offsets for literal matches in the raw note. Stemming or fuzzy matching can return a score without a snippet.
+
+In text fields, ranked snippets highlight positive terms case-insensitively. For example, `red AND blue` highlights `red` and `blue`. Operators and excluded terms produce no matches of their own. A quoted phrase such as `"red, blue"` must occur with the same punctuation and spacing to produce a snippet.
+
+Scores and ordering can change when the index is rebuilt. For exclusions, prefer `apple NOT orange` over `apple AND (* NOT orange)`. A proximity query such as `"red blue green"~1` can also match different notes after a rebuild. Use `"red blue green"` for adjacent terms or `search_regex` for literal source text.
+
+With `tags` in `fields`, the tag search treats each word as an alternative tag, including `AND` or `NOT`. For example, `red AND blue` can also find `#and`. For an exact tag, call `search_metadata` with `{"type":"tag","tag":"red","include_nested":false}`.
 
 `search_text` and `search_regex` return up to `max_results` files (default 20, maximum 200). Set `max_matches_per_file` to a positive integer to select the first N snippets in source order in each file. For example, `{"query":"deploy","max_matches_per_file":2}` keeps the first two literal matches per file without changing the ranking.
 

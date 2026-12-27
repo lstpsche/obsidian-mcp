@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use tantivy::collector::sort_key::{NaturalComparator, SortBySimilarityScore};
 use tantivy::collector::{SortKeyComputer, TopNComputer};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, EnableScoring, Occur, Query, QueryParser, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, EnableScoring, Occur, Query,
+    QueryParser, QueryParserError, TermQuery, TermSetQuery,
 };
+use tantivy::query_grammar::{self, UserInputAst};
 use tantivy::schema::{
     FAST, Facet, Field, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder,
     TextFieldIndexing, TextOptions,
@@ -29,6 +31,137 @@ pub const TITLE_BOOST: f32 = 5.0;
 pub const HEADINGS_BOOST: f32 = 3.0;
 pub const TAGS_BOOST: f32 = 4.0;
 pub const FRONTMATTER_BOOST: f32 = 2.0;
+
+// In Tantivy 0.26 a misplaced word-initial '*' can become a fieldless
+// existence check and panic. Probe only those stars, with the strict grammar.
+// The lenient parser interprets paths like /ready* as incomplete regexes.
+fn invalid_wildcard(input: &str) -> bool {
+    use query_grammar::{Delimiter, UserInputLeaf};
+
+    fn invalid_term(ast: &UserInputAst) -> bool {
+        match ast {
+            UserInputAst::Clause(children) => children.iter().any(|(_, child)| invalid_term(child)),
+            UserInputAst::Boost(child, _) => invalid_term(child),
+            UserInputAst::Leaf(inner) => matches!(
+                inner.as_ref(),
+                UserInputLeaf::Literal(lit)
+                    if lit.delimiter == Delimiter::None && lit.phrase.starts_with("*?")
+            ),
+        }
+    }
+
+    let mut probe = String::new();
+    let mut start = 0;
+    for (offset, _) in input.match_indices('*') {
+        let before = &input[..offset];
+        if !before.is_empty()
+            && !before.ends_with(char::is_whitespace)
+            && !before.ends_with(['(', '+', '-', ':'])
+        {
+            continue;
+        }
+        // Use ordinary words for the probe. Tag stars before a reserved
+        // delimiter (except a closing group) with *? and all others with **.
+        // This keeps literal *? distinct and lets the parser handle quotes,
+        // ranges, escapes and spaces after unary operators.
+        let reserved = input[offset + 1..].starts_with(|c: char| {
+            matches!(
+                c,
+                '^' | '`' | ':' | '{' | '}' | '"' | '\'' | '[' | ']' | '(' | '\\'
+            ) || c.is_whitespace() && !matches!(c, ' ' | '\n' | '\r' | '\t')
+        });
+        probe.push_str(&input[start..=offset]);
+        probe.push(if reserved { '?' } else { '*' });
+        start = offset + 1;
+    }
+    if probe.is_empty() {
+        return false;
+    }
+    probe.push_str(&input[start..]);
+    match query_grammar::parse_query(&probe) {
+        Ok(ast) => invalid_term(&ast),
+        Err(_) => true,
+    }
+}
+
+// Tantivy 0.26 asks exclusion scorers about candidates before their first
+// matching document. PhraseScorer assumes a forward seek even in that case.
+// Excluded scores never contribute to ranking. ConstScoreQuery uses the
+// checked DocSet seek and leaves all positive scores intact.
+fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dyn Query>> {
+    fn has_exclusion(ast: &UserInputAst) -> bool {
+        match ast {
+            UserInputAst::Clause(clauses) => clauses
+                .iter()
+                .any(|(op, q)| *op == Some(Occur::MustNot) || has_exclusion(q)),
+            UserInputAst::Boost(child, _) => has_exclusion(child),
+            UserInputAst::Leaf(_) => false,
+        }
+    }
+
+    fn uses_positions(query: &dyn Query) -> bool {
+        let mut positions = false;
+        query.query_terms(&mut |_, needed| positions |= needed);
+        positions
+    }
+
+    fn build(
+        parser: &QueryParser,
+        ast: UserInputAst,
+        guarded: &mut bool,
+    ) -> tantivy::Result<Box<dyn Query>> {
+        match ast {
+            UserInputAst::Clause(clauses) => {
+                let mut children = Vec::with_capacity(clauses.len());
+                for (occur, clause) in clauses {
+                    let mut child = build(parser, clause, guarded)?;
+                    if child.is::<EmptyQuery>() {
+                        continue;
+                    }
+                    let op = occur.unwrap_or(Occur::Should);
+                    if op == Occur::MustNot && uses_positions(child.as_ref()) {
+                        *guarded = true;
+                        child = Box::new(ConstScoreQuery::new(child, 0.0));
+                    }
+                    children.push((op, child));
+                }
+                if children.is_empty() {
+                    return Ok(Box::new(EmptyQuery));
+                }
+                Ok(Box::new(BooleanQuery::new(children)))
+            }
+            UserInputAst::Boost(child, boost) => Ok(Box::new(BoostQuery::new(
+                build(parser, *child, guarded)?,
+                boost.into_inner() as f32,
+            ))),
+            leaf => Ok(parser.build_query_from_user_input_ast(leaf)?),
+        }
+    }
+
+    if invalid_wildcard(input) {
+        return Err(QueryParserError::SyntaxError(input.to_owned()).into());
+    }
+    // The string parser simplifies nested clauses before scoring. Preserve
+    // that order of addition: small score differences can affect hybrid ranks.
+    let query = parser.parse_query(input)?;
+    if !input.contains('-') && !input.contains("NOT") {
+        return Ok(query);
+    }
+    // Punctuation alone can create a multi-position phrase.
+    if !uses_positions(query.as_ref()) {
+        return Ok(query);
+    }
+    let ast = query_grammar::parse_query(input)
+        .map_err(|_| QueryParserError::SyntaxError(input.to_owned()))?;
+    if !has_exclusion(&ast) {
+        return Ok(query);
+    }
+    // Build the filters inside the groups. Compiled boosts have opaque children.
+    // Keep native scoring if only positive clauses require positions.
+    let mut guarded = false;
+    let filtered = build(parser, ast, &mut guarded)?;
+    Ok(if guarded { filtered } else { query })
+}
 
 /// Pre-built Tantivy schema with cached field handles for fast document construction.
 pub struct TantivySchema {
@@ -423,9 +556,7 @@ impl TantivyIndex {
         query_parser.set_field_boost(self.ts.f_body, 1.0);
         query_parser.set_field_boost(self.ts.f_frontmatter_text, FRONTMATTER_BOOST);
 
-        query_parser
-            .parse_query(query)
-            .map_err(|e| VaultError::Other(format!("tantivy query parse error: {e}")))
+        Ok(parse_text_query(&query_parser, query)?)
     }
 
     /// BM25-ranked search with optional fuzzy matching and field filtering.
@@ -505,9 +636,7 @@ impl TantivyIndex {
                     qp.set_field_fuzzy(field, false, 1, true);
                 }
             }
-            let parsed = qp
-                .parse_query(query)
-                .map_err(|e| VaultError::Other(format!("tantivy query parse error: {e}")))?;
+            let parsed = parse_text_query(&qp, query)?;
             subqueries.push((Occur::Should, parsed));
         }
 
@@ -975,6 +1104,79 @@ mod tests {
     }
 
     // ── search_with_options tests ──────────────────────────────────────
+
+    #[test]
+    fn excluding_a_missing_word_preserves_positive_phrase_ranking() {
+        let (dir, notes) = setup_vault();
+        let index = TantivyIndex::build(dir.path(), &notes).unwrap();
+        for input in [
+            r#"rust systems "programming language""#,
+            r#"rust systems "rust language""#,
+        ] {
+            let expected = index.search(input, 10).unwrap();
+            assert!(!expected.is_empty());
+            assert_eq!(
+                index.search(&format!("{input} -draft"), 10).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_phrases_filter_later_documents_without_changing_scores() {
+        let index = TantivyIndex::empty().unwrap();
+        for (path, body) in [
+            ("a.md", "apple only"),
+            ("b.md", "apple banana orange"),
+            ("c.md", "apple orange banana"),
+            ("d.md", "apple banana orange"),
+        ] {
+            index
+                .replace_document(Path::new(path), &make_meta(path, path, &[], &[]), body)
+                .unwrap();
+        }
+        index.flush().unwrap();
+
+        for fields in [Some(&[SearchField::Body][..]), None] {
+            let mut expected = index
+                .search_with_options("apple", 10, false, fields)
+                .unwrap();
+            let mut complement = expected.clone();
+            expected.retain(|(path, _)| path == Path::new("a.md") || path == Path::new("c.md"));
+            complement.retain(|hit| !expected.contains(hit));
+            assert_eq!(expected.len(), 2);
+            assert!(
+                index
+                    .search_with_options(r#"-"banana orange""#, 10, false, fields)
+                    .is_err()
+            );
+            assert_eq!(
+                index
+                    .search_with_options(r#"+apple -(+apple -"banana orange")"#, 10, false, fields)
+                    .unwrap(),
+                complement,
+            );
+            let boosted = index
+                .search_with_options(r#"(+apple -"banana orange")^2"#, 10, false, fields)
+                .unwrap();
+            let doubled: Vec<_> = expected.iter().map(|(p, s)| (p.clone(), 2.0 * s)).collect();
+            assert_eq!(boosted, doubled);
+            for query in [
+                r#"+apple -"banana orange""#,
+                r#"apple NOT "banana orange""#,
+                "+apple -banana-orange",
+                r#"(+apple -"banana orange") OR absent"#,
+                r#"+apple -"banana orange" -absent"#,
+            ] {
+                assert_eq!(
+                    index.search_with_options(query, 10, false, fields).unwrap(),
+                    expected,
+                    "{query}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn zero_limit_validates_text_query_before_short_circuiting() {

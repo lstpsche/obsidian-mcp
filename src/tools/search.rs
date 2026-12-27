@@ -85,7 +85,11 @@ pub(super) async fn search_text_with_snippets(
     let fields = params.fields.as_deref();
     let results = vault
         .search_text_with_limit(&params.query, snippets, max_results, fuzzy, fields)
-        .await?;
+        .await
+        .map_err(|error| match error.lexical_input_hint() {
+            Some(hint) => rmcp::ErrorData::invalid_params(hint, None),
+            None => error.into(),
+        })?;
     super::output::results(results)
 }
 
@@ -354,6 +358,9 @@ pub async fn search_semantic(
     let results = match results {
         Ok(results) => results,
         Err(error) => {
+            if lexical_prefetch && let Some(hint) = error.lexical_input_hint() {
+                return Err(rmcp::ErrorData::invalid_params(hint, None));
+            }
             return Err(if vault.is_authenticated() {
                 authenticated_semantic_tool_error(error)
             } else if vault.is_scoped() {
@@ -994,6 +1001,87 @@ mod tests {
     }
 
     // ── search_text ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn malformed_index_queries_provide_literal_search_guidance_without_echoing_input() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("note.md"), "job::enqueue").unwrap();
+        let vault = Vault::open(&tantivy_config(directory.path()))
+            .await
+            .unwrap();
+        for params in [
+            SearchTextParams {
+                query: "private::job".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "[private]".into(),
+                fuzzy: Some(true),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private:job".into(),
+                fields: Some(vec![SearchField::Body]),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "*^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private OR (*^2)".into(),
+                fuzzy: Some(true),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "job AND + *".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "/ready OR *^2".into(),
+                ..Default::default()
+            },
+        ] {
+            let error = search_text(&vault, params).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert!(error.message.contains("search_regex"));
+            assert!(!format!("{error:?}").contains("private"));
+        }
+        let quoted = SearchTextParams {
+            query: "\"job::enqueue\"".into(),
+            ..Default::default()
+        };
+        let result = search_text(&vault, quoted).await.unwrap();
+        let hit = &result.structured_content.unwrap()["results"][0];
+        assert_eq!(hit["path"], "note.md");
+        assert_eq!(hit["matches"][0]["context"], "job::enqueue");
+        for query in [
+            "*",
+            "(*)^2",
+            "job*",
+            "/job*",
+            "body:/job*",
+            "job* NOT\ttest",
+            "/job* OR (*)^2",
+            "job OR *?test",
+            r#""job *^2" OR /enqueue"#,
+        ] {
+            let result = search_text(
+                &vault,
+                SearchTextParams {
+                    query: query.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.structured_content.unwrap()["results"][0]["path"],
+                "note.md",
+                "{query}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn search_text_finds_match() {

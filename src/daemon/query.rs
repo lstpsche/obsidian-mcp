@@ -160,7 +160,10 @@ pub async fn search_hybrid(
                 params.allowed_paths.as_deref(),
                 include_content,
             )
-            .map_err(map_vault_error)?;
+            .map_err(|error| match error.lexical_input_hint() {
+                Some(hint) => QueryError::new(protocol::ERR_INVALID_PARAMS, hint),
+                None => map_vault_error(error),
+            })?;
         Ok(SearchResult {
             results: results.into_iter().map(SemanticHit::from).collect(),
         })

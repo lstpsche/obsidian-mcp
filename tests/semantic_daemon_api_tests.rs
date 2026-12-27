@@ -1757,6 +1757,20 @@ async fn hybrid_query_capacity_is_checked_before_empty_lexical_results() {
                 "{mode}: {response}"
             );
         }
+        let invalid = server
+            .tool(
+                "search_semantic",
+                json!({"query":"private::term","top_k":1,"lexical_prefetch":true}),
+            )
+            .await;
+        assert_eq!(invalid["error"]["code"], -32602, "{mode}: {invalid}");
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("search_regex")
+        );
+        assert!(!invalid.to_string().contains("private::term"));
         let valid = server
             .tool(
                 "search_semantic",

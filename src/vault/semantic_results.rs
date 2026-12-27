@@ -1,7 +1,9 @@
 //! Source-bound semantic ranking and result construction shared by both transports.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
+use std::ops::Range;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -9,6 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use icu_casemap::CaseMapper;
+use icu_properties::{
+    CodePointMapData,
+    props::{GeneralCategory, GeneralCategoryGroup},
+};
 
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
@@ -522,24 +529,136 @@ pub(crate) fn render(
     )
 }
 
+const PREVIEW_CHARS: usize = 300;
+
+/// Choose a compact group of distinct terms. Byte offsets are relative to the
+/// scored passage, while window widths and term lengths count characters.
+fn preview_focus(text: &str, query: &str) -> Option<Range<usize>> {
+    // Strip surrounding punctuation, preserving marks, symbols and common
+    // identifier, option and tag prefixes.
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let punctuation = |c| {
+        c == '`'
+            || (!matches!(c, '-' | '_' | '#')
+                && GeneralCategoryGroup::Punctuation.contains(categories.get(c)))
+    };
+    let mut terms: Vec<_> = query
+        .split_whitespace()
+        .map(|term| term.trim_matches(punctuation))
+        .filter(|term| !term.is_empty() && term.chars().nth(PREVIEW_CHARS).is_none())
+        .collect();
+    // In a literal alternation, prefer an identifier to one of its prefixes.
+    terms.sort_unstable_by_key(|term| (Reverse(term.len()), *term));
+    terms.dedup();
+    let regex = compile_query_word_regex(&terms.join(" "))?;
+    if terms.len() == 1 {
+        return regex.find(text).map(|hit| hit.range());
+    }
+
+    // Only the latest occurrence of a term is needed for the tightest span
+    // ending at the current hit. Repetition adds no weight.
+    let mut latest = HashMap::new();
+    let mut window = VecDeque::new();
+    let mut coverage = 0;
+    let mut best = (0, Reverse(usize::MAX));
+    let mut focus = None;
+    let case = CaseMapper::new();
+    let (mut end_byte, mut end_char) = (0, 0);
+    let mut previous_match = "";
+    let mut hits = regex.find_iter(text).peekable();
+    while let Some(hit) = hits.next() {
+        // Keep the first hit for scoring and the last for the next term.
+        // Repeats can only lose other terms or widen the span. ASCII case
+        // changes preserve both the folded key and the character count.
+        let matched = hit.as_str();
+        if matched.eq_ignore_ascii_case(previous_match)
+            && hits
+                .peek()
+                .is_some_and(|next| matched.eq_ignore_ascii_case(next.as_str()))
+        {
+            continue;
+        }
+        previous_match = matched;
+        let start_char = end_char + text[end_byte..hit.start()].chars().count();
+        let term_chars = matched.chars().count();
+        end_char = start_char + term_chars;
+        end_byte = hit.end();
+        let term = case.fold_string(matched);
+        if let Some(previous) = latest.insert(term, start_char)
+            && let Ok(index) = window.binary_search_by_key(&previous, |&(pos, _, _)| pos)
+            && let Some((_, _, old_weight)) = window.remove(index)
+        {
+            coverage -= old_weight;
+        }
+        // Favor longer literals such as identifiers over a collection of
+        // short words with the same combined length.
+        let weight = term_chars * term_chars;
+        window.push_back((start_char, hit.start(), weight));
+        coverage += weight;
+
+        while let Some(&(first_char, first_byte, old_weight)) = window.front() {
+            let span = end_char - first_char;
+            // Reserve half the excerpt for context around the terms.
+            if span <= PREVIEW_CHARS / 2 || first_char == start_char {
+                let score = (coverage, Reverse(span));
+                if score > best {
+                    best = score;
+                    focus = Some(first_byte..end_byte);
+                }
+                break;
+            }
+            window.pop_front();
+            coverage -= old_weight;
+        }
+    }
+    focus
+}
+
 fn preview_range(raw: &str, evidence: SourceRange, query: &str) -> SourceRange {
-    const MAX_CHARS: usize = 300;
     let text = &raw[evidence.start_byte..evidence.end_byte];
-    let found = compile_query_word_regex(query)
-        .and_then(|regex| regex.find(text).map(|matched| matched.start()));
-    let target = found.map_or(0, |position| text[..position].chars().count());
-    let start_char = target.saturating_sub(MAX_CHARS / 2);
-    let mut start = text
+    if text.chars().nth(PREVIEW_CHARS).is_none() {
+        return evidence;
+    }
+    let focus = preview_focus(text, query).unwrap_or(0..0);
+    let room = PREVIEW_CHARS - text[focus.clone()].chars().count();
+
+    // Shift only as far as necessary to keep complete lines around a hit.
+    // This can preserve both a leading prohibition and a trailing condition.
+    let same_line = |&c: &char| !matches!(c, '\n' | '\r');
+    let before = text[..focus.start]
+        .chars()
+        .rev()
+        .take(room + 1)
+        .take_while(same_line)
+        .count();
+    let after = text[focus.end..]
+        .chars()
+        .take(room + 1)
+        .take_while(same_line)
+        .count();
+    let mut left = room / 2;
+    if before + after <= room {
+        left = left.clamp(before, room - after);
+    }
+    let mut start = text[..focus.start]
         .char_indices()
-        .nth(start_char)
-        .map_or(text.len(), |(position, _)| position);
+        .rev()
+        .nth(left)
+        .map_or(0, |(position, ch)| position + ch.len_utf8());
     let end_at_limit = |start| {
         text[start..]
             .char_indices()
-            .nth(MAX_CHARS)
+            .nth(PREVIEW_CHARS)
             .map_or(text.len(), |(position, _)| start + position)
     };
     let mut end = end_at_limit(start);
+    if end == text.len() {
+        start = text
+            .char_indices()
+            .rev()
+            .nth(PREVIEW_CHARS - 1)
+            .map_or(0, |(byte, _)| byte);
+    }
     if text[start..end].trim_start().is_empty() {
         let content_start = text.len() - text.trim_start().len();
         if content_start < text.len() {
@@ -711,6 +830,128 @@ mod tests {
         assert_eq!(full.source_revision, source::source_revision(&raw));
         assert!(full.snippet.is_none());
         assert!(full.preview.is_none());
+    }
+
+    #[test]
+    fn fitting_passage_includes_the_start_even_when_the_match_is_last() {
+        let prefix = "⚓ Outside the evidence\n";
+        let passage = format!("{}marker", "界".repeat(294));
+        let raw = format!("{prefix}{passage}\nOutside the evidence");
+        let end = prefix.len() + passage.len();
+        let entry = note_entry(
+            &raw,
+            &[prefix.len(), end, raw.len()],
+            &[[0.0, 1.0], [1.0, 0.0], [0.0, 1.0]],
+        );
+        let hit = rank_semantic(capture(vec![("report.md", entry)]), &[1.0, 0.0], 1)
+            .unwrap()
+            .remove(0);
+        let result = render_snapshot(Ok(source::SourceSnapshot::new(raw)), hit, "marker", false);
+        assert_eq!(result.snippet.as_deref(), Some(passage.as_str()));
+        let preview = result.preview.unwrap();
+        assert!(preview.complete_evidence);
+        assert_eq!(preview.range, result.evidence.range);
+        assert_eq!(preview.range.start_byte, prefix.len());
+        assert_eq!(preview.range.end_byte, end);
+    }
+
+    fn preview_text<'a>(text: &'a str, query: &str) -> &'a str {
+        let evidence = SourceRange {
+            start_byte: 0,
+            end_byte: text.len(),
+        };
+        let found = preview_range(text, evidence, query);
+        &text[found.start_byte..found.end_byte]
+    }
+
+    #[test]
+    fn previews_prefer_distinct_terms_and_break_ties_by_proximity_then_source_order() {
+        let gap = "界".repeat(350);
+        let repeated = "насос НАСОС Насос ".repeat(100);
+        let spread = format!("насос {} клапан", " ".repeat(90));
+        let close = "насос и клапан";
+        let text = format!("{repeated}{gap}{spread}{gap}A: {close}{gap}B: {close}{gap}");
+        let snippet = preview_text(&text, "насос, клапан?");
+        assert!(snippet.contains("A: насос и клапан"));
+        assert!(!snippet.contains("B:"));
+        assert_eq!(snippet.chars().count(), 300);
+    }
+
+    #[test]
+    fn repeated_hits_keep_both_ends_and_count_the_characters_in_between() {
+        let first = "вход PUMP";
+        let last = "pump выход";
+        let text = format!("{first} {} {last}", "pump 💧 Pump ".repeat(100));
+        let end = text.len();
+        assert_eq!(preview_focus(&text, "вход pump"), Some(0..first.len()));
+        let last_range = end - last.len()..end;
+        assert_eq!(preview_focus(&text, "pump выход"), Some(last_range.clone()));
+        assert_eq!(preview_focus(&text, "вход pump выход"), Some(last_range));
+
+        // These three hits fold to the same key, but only SS is two characters.
+        assert_eq!(preview_focus("ß SS ß", "ß ss"), Some(3..5));
+    }
+
+    #[test]
+    fn previews_prefer_identifiers_over_short_common_words_and_prefixes() {
+        let answer = "Set the WORKER_PAUSE_UNTIL flag in the scheduler.";
+        let text = format!(
+            "How do I set the worker count?\n{}{}",
+            " ".repeat(400),
+            answer
+        );
+        let preview = preview_text(&text, "How do I set worker and `worker_pause_until`?");
+        assert!(preview.contains(answer));
+        assert_eq!(preview.chars().count(), 300);
+    }
+
+    #[test]
+    fn previews_keep_literal_symbols_and_combining_marks_in_query_terms() {
+        let gap = "界".repeat(350);
+        for (decoy, term) in [
+            ("init", "__init__"),
+            ("inspect", "--inspect"),
+            ("cafe", "cafe\u{301}"),
+            ("launch", "🚀"),
+        ] {
+            let text = format!("{decoy}{gap}target: {term}{gap}");
+            let snippet = preview_text(&text, &format!("`{term}`？"));
+            assert!(snippet.contains("target:"), "{term}");
+        }
+    }
+
+    #[test]
+    fn previews_preserve_prohibitions_and_qualifiers_on_fitting_lines() {
+        let padding = "外".repeat(330);
+        for instruction in [
+            "Do not remove the striped cover from the cabinet marked with the serial number \
+             printed on the removable panel on the left side of the workshop model representing \
+             the auxiliary compressor.",
+            "List the auxiliary compressor on the inventory sheet for the workshop model with \
+             the replacement cover and the spare labels from the blue storage box, but only \
+             after the supervisor has confirmed the serial number.",
+        ] {
+            let text = format!("{padding}\r\n{instruction}\r\n{padding}");
+            let snippet = preview_text(&text, "auxiliary compressor");
+            assert!(snippet.contains(instruction), "{snippet}");
+            assert_eq!(snippet.chars().count(), 300);
+        }
+    }
+
+    #[test]
+    fn late_match_backfills_only_from_the_primary_span() {
+        let primary = format!("{}marker", "🌱".repeat(400));
+        let raw = format!("marker{primary}marker");
+        let evidence = SourceRange {
+            start_byte: 6,
+            end_byte: 6 + primary.len(),
+        };
+        let preview = preview_range(&raw, evidence, "marker");
+        assert_eq!(preview.end_byte, evidence.end_byte);
+        assert_eq!(
+            &raw[preview.start_byte..preview.end_byte],
+            format!("{}marker", "🌱".repeat(294))
+        );
     }
 
     #[test]
