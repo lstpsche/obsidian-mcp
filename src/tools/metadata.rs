@@ -17,7 +17,7 @@ use crate::vault::Vault;
 pub struct NoteInspectParams {
     /// Path to the note, relative to vault root.
     pub path: String,
-    /// View to return: `"metadata"` (default) for rich note metadata, or `"targets"` for patchable headings/blocks/frontmatter fields.
+    /// Use `"metadata"` (default) for rich note metadata or `"targets"` for candidate headings, blocks and frontmatter fields.
     pub view: Option<String>,
     /// Optional bounded projection. Currently only ["headings"] is supported.
     #[schemars(length(min = 1, max = 1))]

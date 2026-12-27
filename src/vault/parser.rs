@@ -44,6 +44,8 @@ static BLOCK_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub(crate) struct HeadingPos {
     pub(crate) level: u8,
+    /// True for headings nested in a list item or block quote.
+    pub(crate) in_container: bool,
     pub(crate) text: String,
     pub(crate) line: usize,
     pub(crate) offset: usize,
@@ -338,6 +340,7 @@ fn extract_structure(
     let mut block_depth = 0usize;
     let mut block_start = 0usize;
     let mut block_kind = "other";
+    let mut container_depth = 0usize;
     let mut in_heading = false;
     let mut current_level = 0u8;
     let mut current_text = String::new();
@@ -395,6 +398,8 @@ fn extract_structure(
             }
         }
         match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::Item) => container_depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => container_depth -= 1,
             Event::Start(Tag::Heading { level, .. }) => {
                 in_heading = true;
                 current_level = heading_level_to_u8(level);
@@ -419,6 +424,7 @@ fn extract_structure(
                 }
                 headings.push(HeadingPos {
                     level: current_level,
+                    in_container: container_depth != 0,
                     text: current_text.clone(),
                     line: current_line,
                     offset: current_offset,

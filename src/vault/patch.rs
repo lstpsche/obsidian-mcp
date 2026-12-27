@@ -1,9 +1,11 @@
 //! Content patching: insert, replace, and append operations on note bodies.
 
+use std::ops::Range;
 use std::path::Path;
 
 use serde_yaml::Value as YamlValue;
 
+use super::frontmatter::{editable_frontmatter, render_edited_content, yaml_write_error};
 use super::parser::{HeadingPos, extract_headings_with_offsets, find_block_ref};
 use crate::error::{VaultError, VaultResult};
 use crate::models::{PatchOperation, PatchRequest, PatchTargetType};
@@ -56,9 +58,21 @@ fn normalize_heading_target_segment(segment: &str) -> &str {
     trimmed
 }
 
-fn ensure_trailing_newline(s: &mut String) {
+/// At an unterminated final line, use the nearest preceding terminator.
+fn last_newline(prefix: &str) -> &'static str {
+    if prefix
+        .rsplit_once('\n')
+        .is_some_and(|(line, _)| line.ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn ensure_trailing_newline(s: &mut String, newline: &str) {
     if !s.is_empty() && !s.ends_with('\n') {
-        s.push('\n');
+        s.push_str(newline);
     }
 }
 
@@ -66,79 +80,135 @@ fn ensure_trailing_newline(s: &mut String) {
 // Heading patching
 // ============================================================
 
-/// Resolve the body and section boundary using the same Markdown headings as inspection.
+/// The heading indices in the selected section, including its own heading.
+fn heading_section<'s>(
+    content: &str,
+    headings: &[HeadingPos],
+    segments: impl Iterator<Item = &'s str>,
+) -> VaultResult<Option<Range<usize>>> {
+    let mut selected = None;
+    let mut scope = 0..headings.len();
+
+    for segment in segments {
+        let matches = |candidate: &str| {
+            let mut candidates = scope.clone().filter(|&index| {
+                let heading = &headings[index];
+                let raw = content[heading.offset..heading.end].lines().next();
+                let raw_text = raw.and_then(parse_heading).map(|(_, text)| text);
+                heading.text.eq_ignore_ascii_case(candidate)
+                    || raw_text.is_some_and(|text| text.eq_ignore_ascii_case(candidate))
+            });
+            let first = candidates.next();
+            if first.is_some() && candidates.next().is_some() {
+                return Err(VaultError::InvalidSourceRange(
+                    "ambiguous heading, specify a unique Parent::Child path".into(),
+                ));
+            }
+            Ok(first)
+        };
+        let trimmed = segment.trim();
+        let normalized = normalize_heading_target_segment(trimmed);
+        let mut heading = matches(trimmed)?;
+        if heading.is_none() && normalized != trimmed {
+            heading = matches(normalized)?;
+        }
+        let Some(index) = heading else {
+            return Ok(None);
+        };
+        let heading = &headings[index];
+        if heading.in_container {
+            return Err(VaultError::InvalidSourceRange(
+                "cannot patch a heading inside a list or block quote".into(),
+            ));
+        }
+        let end = (index + 1..scope.end)
+            .find(|&next| headings[next].level <= heading.level)
+            .unwrap_or(scope.end);
+        selected = Some(index..end);
+        scope = index + 1..end;
+    }
+    Ok(selected)
+}
+
 fn resolve_heading_range(
     content: &str,
     headings: &[HeadingPos],
-    target: &str,
+    request: &PatchRequest,
     path: &Path,
 ) -> VaultResult<(usize, usize)> {
-    let mut search_start = 0;
-    let mut search_end = content.len();
-    let mut after_heading = 0;
-
-    for segment in target.split(HEADING_DELIMITER) {
-        let matches = |candidate: &str| {
-            headings.iter().find(|heading| {
-                let raw = content[heading.offset..heading.end].lines().next();
-                let raw_text = raw.and_then(parse_heading).map(|(_, text)| text);
-                heading.offset >= search_start
-                    && heading.offset < search_end
-                    && (heading.text.eq_ignore_ascii_case(candidate)
-                        || raw_text.is_some_and(|text| text.eq_ignore_ascii_case(candidate)))
-            })
-        };
-        let heading = matches(segment.trim())
-            .or_else(|| matches(normalize_heading_target_segment(segment)))
-            .ok_or_else(|| VaultError::PatchTargetNotFound {
-                path: path.to_path_buf(),
-                target_type: "heading".into(),
-                target: target.into(),
-            })?;
-        after_heading = heading.end;
-        search_start = heading.end;
-        search_end = headings
-            .iter()
-            .find(|next| next.offset > heading.offset && next.level <= heading.level)
-            .map_or(content.len(), |next| next.offset)
-            .min(search_end);
+    let target = request.target.as_str();
+    let mut section = heading_section(content, headings, target.split(HEADING_DELIMITER))?;
+    // Rust paths, for example, can contain the same separator as a heading path.
+    if target.contains(HEADING_DELIMITER)
+        && let Some(literal) = heading_section(content, headings, std::iter::once(target))?
+    {
+        if section.is_some() {
+            return Err(VaultError::InvalidSourceRange(
+                "target matches both a literal heading and a nested heading path".into(),
+            ));
+        }
+        section = Some(literal);
     }
-    Ok((after_heading, search_end))
+    let section = section.ok_or_else(|| VaultError::PatchTargetNotFound {
+        path: path.to_path_buf(),
+        target_type: "heading".into(),
+        target: request.target.clone(),
+    })?;
+
+    let body_start = headings[section.start].end;
+    let Some(next) = headings.get(section.end) else {
+        return Ok((body_start, content.len()));
+    };
+    // A heading range can start after a list marker or quote prefix. Splitting
+    // there would move the next heading out of its containing Markdown block.
+    if next.in_container && !matches!(request.operation, PatchOperation::Prepend) {
+        return Err(VaultError::InvalidSourceRange(
+            "the section ends inside a list or block quote".into(),
+        ));
+    }
+    // Keep an ordinary sibling's indentation with its heading.
+    let body_end = content[..next.offset].trim_end_matches([' ', '\t']).len();
+    Ok((body_start, body_end))
+}
+
+/// A Setext heading can absorb an adjacent paragraph into its title. Only
+/// Setext headings span multiple source lines in the Markdown parser.
+fn precedes_setext_heading(content: &str, headings: &[HeadingPos], offset: usize) -> bool {
+    let Some(next) = headings.iter().find(|heading| heading.offset >= offset) else {
+        return false;
+    };
+    content[offset..next.offset]
+        .trim_matches([' ', '\t'])
+        .is_empty()
+        && content[next.offset..next.end].lines().nth(1).is_some()
 }
 
 fn patch_heading(content: &str, request: &PatchRequest, path: &Path) -> VaultResult<String> {
     let headings = extract_headings_with_offsets(content);
-    let (after_heading, section_end_byte) =
-        resolve_heading_range(content, &headings, &request.target, path)?;
-
-    let mut result = String::with_capacity(content.len() + request.content.len() + 2);
-
-    match request.operation {
-        PatchOperation::Prepend => {
-            result.push_str(&content[..after_heading]);
-            ensure_trailing_newline(&mut result);
-            result.push_str(&request.content);
-            ensure_trailing_newline(&mut result);
-            result.push_str(&content[after_heading..]);
-        }
-        PatchOperation::Append => {
-            result.push_str(&content[..section_end_byte]);
-            ensure_trailing_newline(&mut result);
-            result.push_str(&request.content);
-            ensure_trailing_newline(&mut result);
-            result.push_str(&content[section_end_byte..]);
-        }
-        PatchOperation::Replace => {
-            result.push_str(&content[..after_heading]);
-            ensure_trailing_newline(&mut result);
-            result.push_str(&request.content);
-            if section_end_byte < content.len() {
-                ensure_trailing_newline(&mut result);
-            }
-            result.push_str(&content[section_end_byte..]);
+    let (start, end) = resolve_heading_range(content, &headings, request, path)?;
+    let edit = match request.operation {
+        PatchOperation::Prepend => start..start,
+        PatchOperation::Append => end..end,
+        PatchOperation::Replace => start..end,
+    };
+    let newline = last_newline(&content[..start]);
+    let mut result = String::with_capacity(content.len() + request.content.len() + 4);
+    result.push_str(&content[..edit.start]);
+    ensure_trailing_newline(&mut result, newline);
+    result.push_str(&request.content);
+    if edit.end < content.len() || !matches!(request.operation, PatchOperation::Replace) {
+        ensure_trailing_newline(&mut result, newline);
+        if precedes_setext_heading(content, &headings, edit.end)
+            && request
+                .content
+                .lines()
+                .next_back()
+                .is_some_and(|line| !line.trim().is_empty())
+        {
+            result.push_str(newline);
         }
     }
-
+    result.push_str(&content[edit.end..]);
     Ok(result)
 }
 
@@ -170,11 +240,7 @@ fn patch_block(content: &str, request: &PatchRequest, path: &Path) -> VaultResul
             } else {
                 block.end_with_newline
             };
-            let newline = match &content[block.line.end..block.end_with_newline] {
-                "" if content[..block.line.start].ends_with("\r\n") => "\r\n",
-                "" => "\n",
-                terminator => terminator,
-            };
+            let newline = last_newline(&content[..block.end_with_newline]);
             result.push_str(&content[..insertion]);
             if !result.is_empty() && !result.ends_with('\n') {
                 result.push_str(newline);
@@ -193,85 +259,34 @@ fn patch_block(content: &str, request: &PatchRequest, path: &Path) -> VaultResul
 // Frontmatter patching
 // ============================================================
 
-struct FrontmatterRange {
-    yaml_start: usize,
-    yaml_end: usize,
-    body_start: usize,
-}
-
-/// Detect `---` delimited frontmatter at file start.
-/// Returns byte offsets: yaml content lives at `content[yaml_start..yaml_end]`,
-/// body resumes at `content[body_start..]`.
-fn frontmatter_boundaries(content: &str) -> Option<FrontmatterRange> {
-    if !content.starts_with("---") {
-        return None;
-    }
-    let first_nl = content.find('\n')?;
-    if content[..first_nl].trim_end_matches('\r').trim() != "---" {
-        return None;
-    }
-    let yaml_start = first_nl + 1;
-
-    let mut pos = yaml_start;
-    loop {
-        if pos >= content.len() {
-            return None;
-        }
-        let next_nl = content[pos..].find('\n');
-        let line_end = next_nl.map(|i| pos + i).unwrap_or(content.len());
-        let line = content[pos..line_end].trim_end_matches('\r');
-        if line.trim() == "---" {
-            let body_start = if line_end < content.len() {
-                line_end + 1
-            } else {
-                content.len()
-            };
-            return Some(FrontmatterRange {
-                yaml_start,
-                yaml_end: pos,
-                body_start,
-            });
-        }
-        match next_nl {
-            Some(_) => pos = line_end + 1,
-            None => return None,
-        }
-    }
-}
-
 fn parse_yaml_value(s: &str) -> YamlValue {
     serde_yaml::from_str(s).unwrap_or_else(|_| YamlValue::String(s.to_string()))
 }
 
-fn yaml_scalar_to_string(v: &YamlValue) -> String {
-    match v {
+fn yaml_scalar_to_string(v: &YamlValue) -> VaultResult<String> {
+    Ok(match v {
         YamlValue::String(s) => s.clone(),
         YamlValue::Bool(b) => b.to_string(),
         YamlValue::Number(n) => n.to_string(),
         YamlValue::Null => String::new(),
         other => serde_yaml::to_string(other)
-            .unwrap_or_default()
+            .map_err(yaml_write_error)?
             .trim()
             .to_string(),
-    }
+    })
 }
 
 fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> VaultResult<String> {
-    let range = frontmatter_boundaries(content).ok_or_else(|| VaultError::PatchTargetNotFound {
-        path: path.to_path_buf(),
-        target_type: "frontmatter".into(),
-        target: request.target.clone(),
-    })?;
-
-    let yaml_str = &content[range.yaml_start..range.yaml_end];
-    let mut mapping: serde_yaml::Mapping = if yaml_str.trim().is_empty() {
-        serde_yaml::Mapping::new()
-    } else {
-        serde_yaml::from_str(yaml_str).map_err(|e| VaultError::FrontmatterParse {
+    let (mut mapping, body) = editable_frontmatter(content)
+        .map_err(|source| VaultError::FrontmatterParse {
             path: path.to_path_buf(),
-            source: e,
+            source,
         })?
-    };
+        .ok_or_else(|| VaultError::PatchTargetNotFound {
+            path: path.to_path_buf(),
+            target_type: "frontmatter".into(),
+            target: request.target.clone(),
+        })?;
 
     let key = YamlValue::String(request.target.clone());
 
@@ -291,7 +306,7 @@ fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> Vaul
                     YamlValue::String(s)
                 }
                 Some(other) => {
-                    let mut s = yaml_scalar_to_string(&other);
+                    let mut s = yaml_scalar_to_string(&other)?;
                     s.push_str(&request.content);
                     YamlValue::String(s)
                 }
@@ -313,7 +328,7 @@ fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> Vaul
                 }
                 Some(other) => {
                     let mut new = request.content.clone();
-                    new.push_str(&yaml_scalar_to_string(&other));
+                    new.push_str(&yaml_scalar_to_string(&other)?);
                     YamlValue::String(new)
                 }
                 None => YamlValue::String(request.content.clone()),
@@ -322,24 +337,7 @@ fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> Vaul
         }
     }
 
-    let new_yaml = serde_yaml::to_string(&mapping).map_err(|e| VaultError::Other(e.to_string()))?;
-    let new_yaml = new_yaml
-        .strip_prefix("---\n")
-        .or_else(|| new_yaml.strip_prefix("---\r\n"))
-        .unwrap_or(&new_yaml);
-
-    let body = &content[range.body_start..];
-
-    let mut result = String::with_capacity(8 + new_yaml.len() + body.len());
-    result.push_str("---\n");
-    result.push_str(new_yaml);
-    if !new_yaml.is_empty() && !new_yaml.ends_with('\n') {
-        result.push('\n');
-    }
-    result.push_str("---\n");
-    result.push_str(body);
-
-    Ok(result)
+    render_edited_content(&mapping, body)
 }
 
 // ============================================================
@@ -349,6 +347,7 @@ fn patch_frontmatter(content: &str, request: &PatchRequest, path: &Path) -> Vaul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::frontmatter::{extract_raw_frontmatter, get_body};
 
     fn req(op: PatchOperation, tt: PatchTargetType, target: &str, content: &str) -> PatchRequest {
         PatchRequest {
@@ -361,6 +360,11 @@ mod tests {
 
     fn p() -> &'static Path {
         Path::new("test.md")
+    }
+
+    fn properties(content: &str) -> YamlValue {
+        let (raw, _) = extract_raw_frontmatter(content).unwrap();
+        serde_yaml::from_str(raw).unwrap()
     }
 
     const SAMPLE: &str = "\
@@ -421,6 +425,34 @@ Final thoughts.
     }
 
     #[test]
+    fn unterminated_heading_inherits_the_previous_line_ending() {
+        for (prefix, newline) in [
+            ("# Трек\r\nline\r\n", "\r\n"),
+            ("# Трек\nline\r\n", "\r\n"),
+            ("# Трек\r\nline\n", "\n"),
+            ("", "\n"),
+        ] {
+            let note = format!("{prefix}## Log");
+            for operation in [
+                PatchOperation::Prepend,
+                PatchOperation::Append,
+                PatchOperation::Replace,
+            ] {
+                let request = req(operation, PatchTargetType::Heading, "Log", "Entry");
+                let end = if matches!(request.operation, PatchOperation::Replace) {
+                    ""
+                } else {
+                    newline
+                };
+                assert_eq!(
+                    apply_patch(&note, &request, p()).unwrap(),
+                    format!("{note}{newline}Entry{end}")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn heading_marker_prefixed_target_matches() {
         let r = req(
             PatchOperation::Append,
@@ -467,6 +499,60 @@ Final thoughts.
     }
 
     // ---- Heading: nested path ----
+
+    #[test]
+    fn heading_patch_requires_a_unique_target_in_the_selected_section() {
+        let content = "# Jan\n## Status\nGreen\n# Feb\n## *Status*\nAmber\n";
+        for target in ["Status", "## Status", "status"] {
+            let request = req(
+                PatchOperation::Replace,
+                PatchTargetType::Heading,
+                target,
+                "Red",
+            );
+            assert!(matches!(
+                apply_patch(content, &request, p()),
+                Err(VaultError::InvalidSourceRange(_))
+            ));
+        }
+        let request = req(
+            PatchOperation::Replace,
+            PatchTargetType::Heading,
+            "Feb::Status",
+            "Red\n",
+        );
+        assert_eq!(
+            apply_patch(content, &request, p()).unwrap(),
+            content.replace("Amber", "Red")
+        );
+        let duplicate = format!("{content}## Status\nGreen\n");
+        assert!(matches!(
+            apply_patch(&duplicate, &request, p()),
+            Err(VaultError::InvalidSourceRange(_))
+        ));
+    }
+
+    #[test]
+    fn literal_heading_and_heading_path_must_not_select_different_sections() {
+        let content = "# job::enqueue\nOne\n";
+        for target in ["job::enqueue", "# job::enqueue"] {
+            let request = req(
+                PatchOperation::Replace,
+                PatchTargetType::Heading,
+                target,
+                "Two\n",
+            );
+            assert_eq!(
+                apply_patch(content, &request, p()).unwrap(),
+                content.replace("One", "Two")
+            );
+            let duplicate = format!("{content}# job\n## enqueue\nThree\n");
+            assert!(matches!(
+                apply_patch(&duplicate, &request, p()),
+                Err(VaultError::InvalidSourceRange(_))
+            ));
+        }
+    }
 
     #[test]
     fn heading_nested_path() {
@@ -671,9 +757,7 @@ Final thoughts.
             "New Title",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         assert_eq!(yaml["title"].as_str().unwrap(), "New Title");
         assert!(result.contains("# Introduction"));
     }
@@ -689,9 +773,7 @@ Final thoughts.
             "obsidian",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         let tags = yaml["tags"].as_sequence().unwrap();
         let texts: Vec<&str> = tags.iter().filter_map(|v| v.as_str()).collect();
         assert!(texts.contains(&"rust"));
@@ -711,9 +793,7 @@ Final thoughts.
             "first",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         let tags = yaml["tags"].as_sequence().unwrap();
         assert_eq!(tags[0].as_str().unwrap(), "first");
     }
@@ -729,9 +809,7 @@ Final thoughts.
             " (v2)",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         assert_eq!(yaml["title"].as_str().unwrap(), "Test Note (v2)");
     }
 
@@ -746,9 +824,7 @@ Final thoughts.
             "Prefix: ",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         assert_eq!(yaml["title"].as_str().unwrap(), "Prefix: Test Note");
     }
 
@@ -763,9 +839,7 @@ Final thoughts.
             "draft",
         );
         let result = apply_patch(SAMPLE, &r, p()).unwrap();
-        let fm = frontmatter_boundaries(&result).unwrap();
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&result[fm.yaml_start..fm.yaml_end]).unwrap();
+        let yaml = properties(&result);
         assert_eq!(yaml["status"].as_str().unwrap(), "draft");
     }
 
@@ -906,6 +980,104 @@ Final thoughts.
     }
 
     #[test]
+    fn frontmatter_patch_keeps_indented_separators_in_yaml_values() {
+        for eol in ["\n", "\r\n"] {
+            let body = "# 日誌\n\nBody\n".replace('\n', eol);
+            let header =
+                "---\ntitle: Old\nsummary: |-\n  Before\n  ---\n  После\ntags: [a, b]\n---\n"
+                    .replace('\n', eol);
+            let content = format!("{header}{body}");
+            let request = req(
+                PatchOperation::Append,
+                PatchTargetType::Frontmatter,
+                "tags",
+                "c",
+            );
+            let result = apply_patch(&content, &request, p()).unwrap();
+            let yaml = properties(&result);
+            assert_eq!(yaml["title"].as_str(), Some("Old"));
+            assert_eq!(yaml["summary"].as_str(), Some("Before\n---\nПосле"));
+            assert_eq!(yaml["tags"][2].as_str(), Some("c"));
+            assert_eq!(get_body(&result), body);
+        }
+    }
+
+    #[test]
+    fn frontmatter_patch_requires_the_same_delimiters_as_a_read() {
+        let request = req(
+            PatchOperation::Replace,
+            PatchTargetType::Frontmatter,
+            "key",
+            "changed",
+        );
+        for content in ["--- \nkey: val\n---\n", "---\nkey: val\n  ---\n"] {
+            assert!(matches!(
+                apply_patch(content, &request, p()),
+                Err(VaultError::PatchTargetNotFound { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn frontmatter_patch_uses_the_same_property_names_as_a_read() {
+        let content = "---\n2026: year\nFalse: flag\nlimit: .inf\n---\nbody";
+        let request = req(
+            PatchOperation::Append,
+            PatchTargetType::Frontmatter,
+            "2026",
+            " end",
+        );
+        let result = apply_patch(content, &request, p()).unwrap();
+        let yaml = properties(&result);
+        assert_eq!(yaml.as_mapping().unwrap().len(), 3);
+        assert_eq!(yaml["2026"].as_str(), Some("year end"));
+        assert_eq!(yaml["False"].as_str(), Some("flag"));
+        assert_eq!(yaml["limit"].as_f64(), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn heading_patch_cannot_split_a_quote_or_list() {
+        for block in [
+            "> [!note]\n> ## 記録\n> Inside",
+            "- ## 記録\n  Inside",
+            "- Item\n\n  ## 記録\n  Inside",
+            "> - ## 記録\n>   Inside",
+        ] {
+            let content = format!("## Earlier\nold\n\n{block}\n\nOutside\n## End\nKeep\n");
+            for operation in [
+                PatchOperation::Append,
+                PatchOperation::Replace,
+                PatchOperation::Prepend,
+            ] {
+                for target in ["Earlier", "## 記録"] {
+                    let request = req(operation.clone(), PatchTargetType::Heading, target, "new");
+                    let result = apply_patch(&content, &request, p());
+                    if target == "Earlier" && matches!(operation, PatchOperation::Prepend) {
+                        assert_eq!(result.unwrap(), content.replace("old", "new\nold"));
+                    } else {
+                        assert!(matches!(result, Err(VaultError::InvalidSourceRange(_))));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_section_preserves_the_next_headings_indentation() {
+        let content = "## 前\r\nold\r\n  ## 次\r\nKeep\r\n";
+        let request = req(
+            PatchOperation::Replace,
+            PatchTargetType::Heading,
+            "前",
+            "new\r\n",
+        );
+        assert_eq!(
+            apply_patch(content, &request, p()).unwrap(),
+            content.replace("old", "new")
+        );
+    }
+
+    #[test]
     fn frontmatter_body_preserved_exactly() {
         let content = "---\nkey: val\n---\nBody with special chars: *bold* [[link]] #tag\n";
         let r = req(
@@ -940,7 +1112,8 @@ Final thoughts.
             p(),
         )
         .unwrap();
-        assert_eq!(result, "# Parent\nNEW\nSibling\n=======\nkeep\n");
+        assert_eq!(result, "# Parent\nNEW\n\nSibling\n=======\nkeep\n");
+        assert_eq!(extract_headings_with_offsets(&result)[1].text, "Sibling");
         let result = apply_patch(
             content,
             &req(
@@ -953,6 +1126,20 @@ Final thoughts.
         )
         .unwrap();
         assert_eq!(result, "# Parent\nold\n\nSibling\n=======\nNEW");
+    }
+
+    #[test]
+    fn heading_insertions_keep_an_adjacent_setext_title_separate() {
+        for (operation, underline) in [
+            (PatchOperation::Prepend, "-----"),
+            (PatchOperation::Append, "====="),
+        ] {
+            let content = format!("# Parent\r\n  次\r\n{underline}\r\nkeep\r\n");
+            let request = req(operation, PatchTargetType::Heading, "Parent", "NEW");
+            let result = apply_patch(&content, &request, p()).unwrap();
+            assert_eq!(result, content.replace("  次", "NEW\r\n\r\n  次"));
+            assert_eq!(extract_headings_with_offsets(&result)[1].text, "次");
+        }
     }
 
     #[test]
