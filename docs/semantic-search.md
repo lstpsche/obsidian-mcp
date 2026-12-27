@@ -1,6 +1,6 @@
 # Semantic search
 
-`search_semantic` finds notes by meaning rather than keywords: "making money from software" surfaces notes about monetization. The tool is always listed; queries need an embedding backend in the process that owns the semantic index.
+`search_semantic` finds notes by meaning. For example, “making money from software” can find notes about monetization. Unless the [tool filter](configuration.md#tool-filtering) hides it, the tool appears even when no embedding backend is available. Queries need a backend in the process that owns the semantic index.
 
 Embedding runs in the background, so other tools never wait for semantic indexing. Notes are never rewritten.
 
@@ -17,21 +17,34 @@ Both default to `BAAI/bge-small-en-v1.5`. The provider settings below (`OBSIDIAN
 
 ### Local model
 
-With the shared daemon, a build with the `embeddings` feature needs no further settings. To run the model in-process instead:
+With the shared daemon, a build with the `embeddings` feature needs no further settings. To run the model inside the MCP server, [install with `embeddings`](installation.md#from-cratesio). Set the three variables in your client's server entry or start the server from a shell.
 
 ```sh
-OBSIDIAN_SEMANTIC_MODE=local
-OBSIDIAN_EMBEDDINGS=true
-OBSIDIAN_EMBEDDING_PROVIDER=local
+OBSIDIAN_SEMANTIC_MODE=local \
+OBSIDIAN_EMBEDDINGS=true \
+OBSIDIAN_EMBEDDING_PROVIDER=local \
+obsidian-mcp /path/to/your/notes
 ```
 
-Model files download on first use.
+Model files download on first use. For desktop clients, set the [model cache path](configuration.md#embeddings) to an absolute path to a writable folder. A client can start the server in a [working directory](https://modelcontextprotocol.io/docs/tools/debugging#working-directory) where it cannot save files. Use the same path across clients to reuse the download. Check [indexing progress](#indexing-progress) with `vault_info`.
+
+For notes and questions in different languages, try `intfloat/multilingual-e5-small`.
+Set `OBSIDIAN_SEMANTIC_MODEL` for the shared daemon or `OBSIDIAN_EMBEDDINGS_MODEL`
+for in-process indexing. Restart the process that owns the index and allow time to
+rebuild it. Use `search_semantic` for cross-language queries. Hybrid search first
+requires a keyword match, which a translation can miss.
+
+The local backend passes text to E5 without the `query: ` and `passage: ` prefixes
+recommended in the [model guide](https://huggingface.co/intfloat/multilingual-e5-small#faq).
+Check a few known results before switching models.
 
 ### API endpoint
 
 Use an OpenAI-compatible server and set the final API base URL. The server appends `/embeddings` and sends note content and queries to that endpoint. It rejects HTTP redirects to keep this data at the configured destination. For the in-process owner, also set `OBSIDIAN_SEMANTIC_MODE=local` and `OBSIDIAN_EMBEDDINGS=true`.
 
-```sh
+Choose one set of environment variables for the process that owns the index.
+
+```text
 # OpenAI
 OBSIDIAN_EMBEDDING_PROVIDER=api
 OBSIDIAN_EMBEDDING_API_KEY=sk-...
@@ -167,6 +180,8 @@ The first index of a scope, or a rebuild after an incompatible model, profile or
 Chunking is automatic and has no settings. The server embeds the complete Markdown body after frontmatter, together with the filename title. A note that fits the model's input uses one embedding. A longer note is split along headings and blocks, and every piece keeps its title and parent-heading context.
 
 The local backend uses its tokenizer's effective input capacity, normally 512 tokens. An API backend uses its profile's limits. A search query longer than the model's input is rejected with the measured and supported token counts rather than silently truncated.
+
+If `vault_info` reports an overlong input or a split boundary probe limit, call `note_inspect` with `fields: ["headings"]` for that note. If `text_truncated` is true, check the full `heading_range`. A line of one or more hyphens or equals signs directly under a paragraph can turn the entire paragraph into a heading. For a divider, leave a blank line before `---`. For a literal example, use a fenced code block. Shorten long headings when they leave too little room for the body.
 
 Supported resource ceilings, cache reuse and retry behavior are specified in [Semantic runtime](semantic-runtime/README.md#indexing-contract).
 

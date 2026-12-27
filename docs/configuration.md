@@ -8,7 +8,7 @@ Settings come from environment variables. The vault, transport and access settin
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OBSIDIAN_VAULT_PATH` | — | Local vault path or `sftp://[user@]host[:port]/absolute/remote/root`. Required unless given as the first CLI argument |
+| `OBSIDIAN_VAULT_PATH` | — | Local vault path or `sftp://[user@]host[:port]/absolute/remote/root`. Required unless supplied as a positional argument |
 | `OBSIDIAN_TRANSPORT` | `stdio` | `stdio` or `http` |
 | `OBSIDIAN_HTTP_PORT` | `37842` | HTTP listen port |
 | `OBSIDIAN_HTTP_HOST` | `127.0.0.1` | HTTP bind address |
@@ -53,6 +53,8 @@ These require a build with the `embeddings` or `embeddings-api` feature. Provide
 | `OBSIDIAN_EMBEDDINGS` | `false` | Enable the in-process embedding runtime, used in `local` mode and for `auto` fallback |
 | `OBSIDIAN_EMBEDDING_PROVIDER` | *(inferred from features)* | `local` (fastembed) or `api` (OpenAI-compatible) |
 | `OBSIDIAN_EMBEDDINGS_MODEL` | `BAAI/bge-small-en-v1.5` | HuggingFace model for the in-process local backend |
+| `FASTEMBED_CACHE_DIR` | `./.fastembed_cache` | Local model files, relative to the process working directory by default. An automatically started daemon sets this to `<semantic-home>/model/fastembed-cache` |
+| `HF_HOME` | — | When set, FastEmbed uses this directory for model files in place of `FASTEMBED_CACHE_DIR` |
 | `OBSIDIAN_EMBEDDING_API_KEY` | — | API key; required for `api`. Falls back to `OPENAI_API_KEY` |
 | `OBSIDIAN_EMBEDDING_API_BASE` | `https://api.openai.com/v1` | API base URL (fallback: `OPENAI_BASE_URL`) |
 | `OBSIDIAN_EMBEDDING_API_MODEL` | — | API model name. Falls back to `OPENAI_MODEL`, then to the owner's local model setting |
@@ -80,7 +82,6 @@ The API key, base URL and model use their fallback settings only when unset or b
 | `OBSIDIAN_SEMANTIC_RETRY_BACKOFF_MS` | `250` | Base retry backoff |
 | `OBSIDIAN_SEMANTIC_PREFETCH` | `50` | Default lexical candidate count for hybrid daemon queries |
 | `OBSIDIAN_SEMANTIC_ALPHA` | `0.25` | Default hybrid blend, `alpha * BM25 + (1 - alpha) * semantic`. `OBSIDIAN_HYBRID_ALPHA` is a backward-compatible alias |
-| `FASTEMBED_CACHE_DIR` | `<semantic-home>/model/fastembed-cache` | Daemon-internal shared fastembed cache |
 
 Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BATCH_SIZE` values are configuration errors. `OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS` is clamped to its range instead. Both binaries read their own process environment; a running shared daemon keeps its launch settings until it restarts.
 
@@ -96,6 +97,8 @@ Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BA
 | `minimal` | 6 tools: `vault_list`, `vault_info`, `note_read`, `note_create`, `note_write`, `search_text` |
 | `note_read,search_text,search_regex` | Read-only allow-list for note reads, keyword search and regex search |
 | `!note_delete,!note_move` or `!note_delete,note_move` | Deny-list excludes the named tools |
+
+To read notes, search by keyword and save new notes, set `OBSIDIAN_TOOLS=note_read,search_text,note_create`. The `note_create` tool rejects existing paths. Blocking only `note_delete` and `note_move` still allows `note_write` to replace an entire note. Use individual tool names in a list. For example, `read,note_create` enables only `note_create`.
 
 For a deny-list, prefix every name or only the first name with `!`. Remove empty items, including trailing commas, and mixed lists such as `note_read,!note_write` before upgrading. Both stop server startup in the environment or return HTTP 400 in a header. Tool names are case-sensitive and use 1 to 128 ASCII letters, digits, underscores, hyphens or dots. Profile names are case-insensitive. Unknown names in lists have no effect. Use an allow-list to keep new tools disabled by default.
 
