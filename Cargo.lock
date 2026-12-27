@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "obsidian-mcp"
-version = "5.2.1"
+version = "6.0.0"
 dependencies = [
  "axum",
  "bytes",
