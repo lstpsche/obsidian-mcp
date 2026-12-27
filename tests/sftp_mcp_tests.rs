@@ -557,6 +557,25 @@ async fn remote_search_charges_selected_files_in_order_and_keeps_the_session() {
     args["max_results"] = json!(3);
     let rejected = server.tool("search_regex", args.clone()).await;
     assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+    let mut grouped_args = args.clone();
+    grouped_args["context_length"] = json!(1);
+    grouped_args["group_matches"] = json!(true);
+    let grouped = server.tool("search_regex", grouped_args.clone()).await;
+    assert_eq!(grouped["error"], rejected["error"]);
+    grouped_args["max_matches_per_file"] = json!(2);
+    let grouped = server.tool("search_regex", grouped_args).await;
+    let hits = &grouped["result"]["structuredContent"]["results"];
+    assert_eq!(hits[0]["path"], "a.md");
+    assert!(hits[0]["matches"][0].get("also").is_none());
+    for i in [1, 2] {
+        assert_eq!(
+            hits[i]["matches"],
+            json!([{
+                "line":0,"context":"needle needle ","match_start":0,"match_end":6,
+                "also":[{"line":0,"match_start":7,"match_end":13}]
+            }])
+        );
+    }
     args["max_matches_per_file"] = json!(1);
     let selected = server.tool("search_regex", args).await;
     let results = selected["result"]["structuredContent"]["results"]

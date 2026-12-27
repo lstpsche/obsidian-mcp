@@ -8,8 +8,9 @@ use serde::Deserialize;
 use crate::config::SemanticMode;
 use crate::daemon::protocol;
 use crate::error::{VaultError, VaultResult};
-use crate::models::{SearchField, SearchResult, SemanticPage};
+use crate::models::{SearchField, SemanticPage};
 use crate::vault::Vault;
+pub(super) use crate::vault::search_utils::LexicalResult;
 use crate::vault::search_utils::SnippetBudget;
 
 use super::SemanticRuntime;
@@ -17,15 +18,29 @@ use super::SemanticRuntime;
 const MAX_RESULTS_CAP: usize = 200;
 const MAX_CONTEXT_LEN_CAP: usize = 2000;
 
-/// Keep the MCP-only option outside the public Rust parameter structs.
+/// Keep MCP-only options outside the public Rust parameter structs.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct SearchInput<T> {
     #[serde(flatten)]
-    pub(super) params: T,
+    params: T,
     /// Select the first N matches per file in source order.
     /// Must be positive. By default, include all matches within the response limits.
     #[schemars(range(min = 1))]
-    pub(super) max_matches_per_file: Option<usize>,
+    max_matches_per_file: Option<usize>,
+    /// Share touching or overlapping contexts and put later positions in `also`.
+    /// Limits count individual matches before grouping. Ignored at zero context.
+    #[serde(default)]
+    group_matches: bool,
+}
+
+impl<T> From<T> for SearchInput<T> {
+    fn from(params: T) -> Self {
+        Self {
+            params,
+            max_matches_per_file: None,
+            group_matches: false,
+        }
+    }
 }
 
 fn snippet_budget(
@@ -46,7 +61,7 @@ fn snippet_budget(
 
 fn lexical_result(
     snippets: &SnippetBudget,
-    result: VaultResult<Vec<SearchResult>>,
+    result: VaultResult<Vec<LexicalResult>>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
     // RMCP suppresses a cancelled reply. Report a failed invocation without
     // serializing partial results or logging a protocol error.
@@ -59,6 +74,12 @@ fn lexical_result(
         Some(hint) => rmcp::ErrorData::invalid_params(hint, None),
         None => error.into(),
     })?;
+    // Indenting nested positions can outweigh the context saved on short notes.
+    if hits.iter().any(LexicalResult::has_grouped_matches) {
+        let text = serde_json::to_string(&hits)
+            .map_err(|error| VaultError::Other(format!("JSON serialization failed: {error}")))?;
+        return super::output::with_text(&super::output::Results { results: hits }, text);
+    }
     super::output::results(hits)
 }
 
@@ -89,17 +110,18 @@ pub async fn search_text(
     vault: &Vault,
     params: SearchTextParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    search_text_with_snippets(vault, params, None, || false).await
+    search_text_with_snippets(vault, params.into(), || false).await
 }
 
 pub(super) async fn search_text_with_snippets(
     vault: &Vault,
-    params: SearchTextParams,
-    max_matches_per_file: Option<usize>,
+    input: SearchInput<SearchTextParams>,
     is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let snippets =
-        snippet_budget(params.context_length, max_matches_per_file)?.cancel_if(is_cancelled);
+    let params = input.params;
+    let snippets = snippet_budget(params.context_length, input.max_matches_per_file)?
+        .group_matches(input.group_matches)
+        .cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
     let fuzzy = params.fuzzy.unwrap_or(false);
 
@@ -128,17 +150,18 @@ pub async fn search_regex(
     vault: &Vault,
     params: SearchRegexParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    search_regex_with_snippets(vault, params, None, || false).await
+    search_regex_with_snippets(vault, params.into(), || false).await
 }
 
 pub(super) async fn search_regex_with_snippets(
     vault: &Vault,
-    params: SearchRegexParams,
-    max_matches_per_file: Option<usize>,
+    input: SearchInput<SearchRegexParams>,
     is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let snippets =
-        snippet_budget(params.context_length, max_matches_per_file)?.cancel_if(is_cancelled);
+    let params = input.params;
+    let snippets = snippet_budget(params.context_length, input.max_matches_per_file)?
+        .group_matches(input.group_matches)
+        .cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
 
     let results = vault
@@ -668,7 +691,6 @@ mod tests {
         client::semantic_daemon::{DaemonConnectPolicy, SemanticDaemonClient},
         daemon::server::IpcEndpoint,
     };
-    #[cfg(unix)]
     use serde_json::json;
     #[cfg(unix)]
     use tokio::io::{AsyncWriteExt, BufReader};
@@ -1190,6 +1212,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grouped_search_reads_once_and_reduces_short_responses() {
+        use crate::test_helpers::EXACT_FILE_OPENS;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "red and red").unwrap();
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            for regex in [false, true] {
+                let search = async |group_matches: bool| {
+                    EXACT_FILE_OPENS.set(0);
+                    let result = if regex {
+                        let args = json!({"pattern":"red","group_matches":group_matches});
+                        search_regex_with_snippets(
+                            &vault,
+                            serde_json::from_value(args).unwrap(),
+                            || false,
+                        )
+                        .await
+                    } else {
+                        let args = json!({"query":"red","group_matches":group_matches});
+                        search_text_with_snippets(
+                            &vault,
+                            serde_json::from_value(args).unwrap(),
+                            || false,
+                        )
+                        .await
+                    }
+                    .unwrap();
+                    assert_eq!(EXACT_FILE_OPENS.get(), 1);
+                    result
+                };
+                let separate = search(false).await;
+                let grouped = search(true).await;
+                let text = extract_text(&grouped);
+                assert!(extract_text(&separate).contains('\n'));
+                assert!(!text.contains('\n'));
+                assert!(text.len() < extract_text(&separate).len());
+                assert!(
+                    serde_json::to_vec(&grouped).unwrap().len()
+                        < serde_json::to_vec(&separate).unwrap().len()
+                );
+                let matches = json!([{
+                    "line":0,"context":"red and red","match_start":0,"match_end":3,
+                    "also":[{"line":0,"match_start":8,"match_end":11}]
+                }]);
+                // Compare scores within each representation. Parsing a JSON
+                // float can round the last bit of the in-memory score.
+                let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+                let mut expected = parse(extract_text(&separate));
+                expected[0]["matches"] = matches.clone();
+                assert_eq!(parse(text), expected);
+                let mut expected = separate.structured_content.unwrap();
+                expected["results"][0]["matches"] = matches;
+                assert_eq!(grouped.structured_content, Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_search_stops_between_files_even_without_a_match() {
         use crate::test_helpers::{EXACT_FILE_OPENS, test_config};
         let dir = tempfile::tempdir().unwrap();
@@ -1201,20 +1284,26 @@ mod tests {
             let mut config = test_config(dir.path());
             config.tantivy = ranked;
             let vault = Vault::open(&config).await.unwrap();
-            for regex in [false, true] {
+            for (regex, group_matches) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 EXACT_FILE_OPENS.set(0);
                 let result = if regex {
                     let params = SearchRegexParams {
                         pattern: "absent".into(),
                         ..Default::default()
                     };
-                    search_regex_with_snippets(&vault, params, None, cancelled).await
+                    let mut input = SearchInput::from(params);
+                    input.group_matches = group_matches;
+                    search_regex_with_snippets(&vault, input, cancelled).await
                 } else {
                     let params = SearchTextParams {
                         query: "needle".into(),
                         ..Default::default()
                     };
-                    search_text_with_snippets(&vault, params, None, cancelled).await
+                    let mut input = SearchInput::from(params);
+                    input.group_matches = group_matches;
+                    search_text_with_snippets(&vault, input, cancelled).await
                 }
                 .unwrap();
                 assert_eq!(EXACT_FILE_OPENS.get(), 1);

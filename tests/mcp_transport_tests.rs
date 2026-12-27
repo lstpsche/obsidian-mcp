@@ -1192,6 +1192,11 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(tool["outputSchema"]["type"], "object", "{name}");
+        if matches!(name, "search_text" | "search_regex") {
+            let group = &tool["inputSchema"]["properties"]["group_matches"];
+            assert_eq!(group["type"], "boolean");
+            assert_eq!(group["default"], false);
+        }
         jsonschema::meta::validate(&tool["inputSchema"]).unwrap();
         jsonschema::meta::validate(&tool["outputSchema"]).unwrap();
         jsonschema::validator_for(&tool["inputSchema"]).unwrap();
@@ -1247,8 +1252,16 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
             json!({"action":"remove","path":"schema.md","key":"value"}),
         ),
         ("search_text", json!({"query":"Schema"})),
+        (
+            "search_text",
+            json!({"query":"Schema","group_matches":true}),
+        ),
         ("search_text", json!({"query":"doesnotexist"})),
         ("search_regex", json!({"pattern":"Schema"})),
+        (
+            "search_regex",
+            json!({"pattern":"(?i)schema","group_matches":true}),
+        ),
         ("search_metadata", json!({"type":"tag","tag":"schema"})),
         (
             "search_metadata",
@@ -1295,6 +1308,15 @@ async fn advertised_schemas_match_results_and_annotations_over_http() {
         assert!(response.get("error").is_none(), "{name}: {response}");
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         validate_output(tool, &response["result"]);
+        if arguments["group_matches"] == true {
+            let mut invalid = response["result"]["structuredContent"].clone();
+            let also = &invalid["results"][0]["matches"][0]["also"];
+            assert!(!also.as_array().unwrap().is_empty());
+            for positions in [json!([]), json!([{"line":0}])] {
+                invalid["results"][0]["matches"][0]["also"] = positions;
+                assert!(!jsonschema::is_valid(&tool["outputSchema"], &invalid));
+            }
+        }
         covered.insert(name);
     }
     assert_eq!(covered.len(), 17); // Desktop launch and semantic inference require separate fixtures.
@@ -1362,6 +1384,11 @@ async fn search_limits_apply_to_selected_snippets_across_files() {
         );
         assert!(rejected.get("result").is_none());
 
+        args["group_matches"] = json!(true);
+        let grouped = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(grouped["error"], rejected["error"]);
+        args["group_matches"] = json!(false);
+
         args["max_matches_per_file"] = json!(0);
         let invalid = rpc_response(call(&args).await.unwrap()).await;
         assert_eq!(invalid["error"]["code"], -32602);
@@ -1392,11 +1419,30 @@ async fn search_limits_apply_to_selected_snippets_across_files() {
             result["structuredContent"]["results"]
         );
 
+        args["group_matches"] = json!(true);
+        let disjoint = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(disjoint["result"], *result);
+        args["context_length"] = json!(2);
+        let grouped = rpc_response(call(&args).await.unwrap()).await;
+        let mut expected = result["structuredContent"]["results"].clone();
+        for hit in expected.as_array_mut().unwrap() {
+            hit["matches"] = json!([{
+                "line":1,"context":"\n🌱needle石\nβneedle!\n","match_start":2,"match_end":8,
+                "also":[{"line":2,"match_start":11,"match_end":17}]
+            }]);
+        }
+        assert_eq!(grouped["result"]["structuredContent"]["results"], expected);
+        let text = grouped["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+
         // Under the match cap, each file fits separately but not together.
         args["max_matches_per_file"] = json!(750);
         args["context_length"] = json!(2000);
         let rejected = rpc_response(call(&args).await.unwrap()).await;
         assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
+        args["group_matches"] = json!(false);
+        let separate = rpc_response(call(&args).await.unwrap()).await;
+        assert_eq!(separate["error"], rejected["error"]);
     }
     server.stop().await;
 }

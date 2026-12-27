@@ -50,15 +50,15 @@ use crate::access::store::AuthorizedClient;
 use crate::config::Config;
 use crate::error::{VaultError, VaultResult};
 use crate::models::{
-    DocumentMap, FileStat, NoteMetadata, NotePeriod, PatchRequest, SearchField, SearchMatch,
-    SearchResult, VaultStats, WikiLink,
+    DocumentMap, FileStat, NoteMetadata, NotePeriod, PatchRequest, SearchField, SearchResult,
+    VaultStats, WikiLink,
 };
 #[cfg(has_embeddings)]
 use crate::models::{SemanticCoverage, SemanticPage};
 
 use self::exclude::ExcludeSet;
 use self::index::VaultIndex;
-use self::search_utils::SnippetBudget;
+use self::search_utils::{LexicalResult, SnippetBudget, Snippets};
 use self::tantivy_index::TantivyIndex;
 use self::watcher::ChangeWatcher;
 
@@ -137,7 +137,7 @@ async fn read_search_matches(
     regex: regex::Regex,
     mut snippets: SnippetBudget,
     reservation: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> VaultResult<Vec<SearchMatch>> {
+) -> VaultResult<Snippets> {
     // Admission may have waited for buffers. Once sent, finish the whole read.
     snippets.check_cancelled()?;
     let read = match max_bytes {
@@ -148,9 +148,9 @@ async fn read_search_matches(
         Ok(content) => content,
         Err(error) if matches!(batch, storage::ObservedBatch::Local(_)) => {
             skip_changed_search_candidate(path, error)?;
-            return Ok(Vec::new());
+            return Ok(Snippets::default());
         }
-        Err(error) if error.is_not_found() => return Ok(Vec::new()),
+        Err(error) if error.is_not_found() => return Ok(Snippets::default()),
         Err(error) => return Err(error),
     };
     source_work(move || {
@@ -2397,6 +2397,7 @@ impl Vault {
             fields,
         )
         .await
+        .map(search_utils::separate_results)
     }
 
     pub(crate) async fn search_text_with_limit(
@@ -2406,7 +2407,7 @@ impl Vault {
         max_results: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         self.search_with_reconciliation(|| {
             self.search_text_once(query, snippets.clone(), max_results, fuzzy, fields)
         })
@@ -2420,7 +2421,7 @@ impl Vault {
         max_results: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if let Some(tv) = self.selected_tantivy() {
@@ -2447,7 +2448,7 @@ impl Vault {
         pattern: &str,
         snippets: SnippetBudget,
         max_results: usize,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         self.scan_regex(pattern, snippets, Some(max_results)).await
     }
     pub async fn search_regex(
@@ -2457,13 +2458,14 @@ impl Vault {
     ) -> VaultResult<Vec<SearchResult>> {
         self.scan_regex(pattern, SnippetBudget::unbounded(context_len), None)
             .await
+            .map(search_utils::separate_results)
     }
     async fn scan_regex(
         &self,
         pattern: &str,
         snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets.clone(), limit))
             .await
     }
@@ -2473,7 +2475,7 @@ impl Vault {
         pattern: &str,
         snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if pattern.len() > 1000 {
@@ -2499,7 +2501,7 @@ impl Vault {
         regex: regex::Regex,
         snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -2520,8 +2522,8 @@ impl Vault {
             .search_source_matches(&source, paths, regex, snippets, limit)
             .await?
             .into_iter()
-            .filter(|(_, matches)| !matches.is_empty())
-            .map(|(path, matches)| SearchResult {
+            .filter(|(_, matches)| !matches.windows.is_empty())
+            .map(|(path, matches)| LexicalResult {
                 path,
                 matches,
                 score: None,
@@ -2970,7 +2972,7 @@ impl Vault {
         max_results: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-    ) -> VaultResult<Vec<SearchResult>> {
+    ) -> VaultResult<Vec<LexicalResult>> {
         enum ScopedSource {
             Audience(Arc<str>),
             ClientRevision(String),
@@ -3042,9 +3044,9 @@ impl Vault {
                         };
                         let matches = match &word_re {
                             Some(regex) => snippets.find_matches(&content, regex)?,
-                            None => Vec::new(),
+                            None => Snippets::default(),
                         };
-                        Ok(SearchResult {
+                        Ok(LexicalResult {
                             path,
                             matches,
                             score: Some(score as f64),
@@ -3063,12 +3065,12 @@ impl Vault {
                 .map(|(_, matches)| matches)
                 .collect::<Vec<_>>()
         } else {
-            vec![Vec::new(); hits.len()]
+            vec![Snippets::default(); hits.len()]
         };
         Ok(hits
             .into_iter()
             .zip(matches)
-            .map(|((path, score), matches)| SearchResult {
+            .map(|((path, score), matches)| LexicalResult {
                 path,
                 matches,
                 score: Some(score as f64),
@@ -3083,7 +3085,7 @@ impl Vault {
         regex: regex::Regex,
         mut snippets: SnippetBudget,
         limit: Option<usize>,
-    ) -> VaultResult<Vec<(PathBuf, Vec<SearchMatch>)>> {
+    ) -> VaultResult<Vec<(PathBuf, Snippets)>> {
         if self.is_scoped() {
             let vault = self.clone();
             return source_work(move || {
@@ -3105,7 +3107,7 @@ impl Vault {
                         Err(error) => return Err(error),
                     };
                     let matches = snippets.find_matches(&content, &regex)?;
-                    matched += usize::from(!matches.is_empty());
+                    matched += usize::from(!matches.windows.is_empty());
                     results.push((path, matches));
                     if limit.is_some_and(|limit| matched >= limit) {
                         break;
@@ -3211,7 +3213,7 @@ impl Vault {
                     result?
                 };
                 snippets.include(&matches)?;
-                matched += usize::from(!matches.is_empty());
+                matched += usize::from(!matches.windows.is_empty());
                 results.push((path.clone(), matches));
                 if limit.is_some_and(|limit| matched >= limit) {
                     return Ok(results);
@@ -4210,7 +4212,7 @@ mod tests {
         assert!(limited.unwrap_err().is_search_result_limit());
         let exact = SnippetBudget::bounded(0, Some(16_384));
         let hits = vault.search_regex_with_limit("", exact, 1).await.unwrap();
-        assert_eq!(hits[0].matches.len(), 16_384);
+        assert_eq!(hits[0].matches.windows.len(), 16_384);
         assert_eq!(
             vault.search_regex("", 0).await.unwrap()[0].matches.len(),
             16_385
@@ -4307,6 +4309,7 @@ mod tests {
                     vault
                         .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
                         .await
+                        .map(search_utils::separate_results)
                         .unwrap(),
                 ] {
                     assert_eq!(hits.len(), 1);
