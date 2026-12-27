@@ -129,8 +129,8 @@ impl<'a> ReadBatch<'a> {
         let components: Vec<&str> = requested.split('/').filter(|s| !s.is_empty()).collect();
         for (index, name) in components.iter().enumerate() {
             let parent = absolute(&self.storage.canonical, &actual);
-            let candidate = match self.find_entry(&parent, name).await? {
-                Some((name, _)) => absolute(&parent, &name),
+            let canonical = match self.canonical_entry(&parent, name).await? {
+                Some(path) => path,
                 None if allow_missing => {
                     actual = [actual.as_str(), &components[index..].join("/")]
                         .into_iter()
@@ -141,40 +141,55 @@ impl<'a> ReadBatch<'a> {
                 }
                 None => return Err(VaultError::NoteNotFound(path.to_owned())),
             };
-            let canonical = self.session.realpath(&candidate).await?;
             actual = relative_under(&self.storage.canonical, &canonical)?;
         }
         Ok(resolved(&self.storage.canonical, actual))
     }
 
-    async fn find_entry(
-        &mut self,
-        parent: &str,
-        name: &str,
-    ) -> VaultResult<Option<(String, FileAttrs)>> {
-        let native_match = match self.session.lstat(&absolute(parent, name)).await {
-            Ok(_) => true,
-            Err(error) if error.is_not_found() => false,
-            Err(error) => return Err(error),
-        };
+    async fn canonical_entry(&mut self, parent: &str, name: &str) -> VaultResult<Option<String>> {
+        let candidate = absolute(parent, name);
         let cached = self.directories.get(parent);
+        if cached.is_some_and(|names| names.contains_key(name)) {
+            // The spelling is already known. Drain both checks before visiting
+            // any child, even if the native lookup fails.
+            let (native, canonical) = tokio::join!(
+                self.native_match(&candidate),
+                self.session.realpath(&candidate)
+            );
+            native?;
+            return canonical.map(Some);
+        }
+
         // A newly observed native match must not be redirected to a previously
         // listed Unicode or case equivalent. Refresh before selecting its spelling.
-        if cached.is_none()
-            || (native_match && !cached.is_some_and(|names| names.contains_key(name)))
-        {
+        let native_match = self.native_match(&candidate).await?;
+        if cached.is_none() || native_match {
             self.observe_directory(parent).await?;
         }
         let mut matcher = EntryMatcher::new(name, native_match);
         if let Some(names) = self.directories.get(parent) {
-            if let Some(attrs) = names.get(name) {
-                return Ok(Some((name.to_owned(), *attrs)));
+            if names.contains_key(name) {
+                return self.session.realpath(&candidate).await.map(Some);
             }
             for (name, attrs) in names {
                 matcher.observe(name.clone(), *attrs);
             }
         }
-        matcher.finish()
+        let Some((name, _)) = matcher.finish()? else {
+            return Ok(None);
+        };
+        self.session
+            .realpath(&absolute(parent, &name))
+            .await
+            .map(Some)
+    }
+
+    async fn native_match(&self, path: &str) -> VaultResult<bool> {
+        match self.session.lstat(path).await {
+            Ok(_) => Ok(true),
+            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn observe_directory(&mut self, parent: &str) -> VaultResult<()> {
@@ -341,16 +356,61 @@ mod tests {
         server.abort();
     }
 
+    fn cache_entry(batch: &mut ReadBatch<'_>, name: &str) {
+        batch.directories.insert(
+            "/vault".into(),
+            HashMap::from([(name.into(), FileAttrs::new())]),
+        );
+        batch.name_bytes = "/vault".len() + name.len();
+        batch.entry_count = 1;
+    }
+
+    #[tokio::test]
+    async fn exact_lookup_drains_both_replies_when_lstat_is_denied() {
+        let (mut storage, files, server) = fake_storage(Fault::ParallelDeniedLookup).await;
+        storage.timeout = Duration::from_secs(2);
+        let mut batch = ReadBatch::new(&storage).await.unwrap();
+        cache_entry(&mut batch, "denied.md");
+
+        // The server sends the denial only after receiving both requests,
+        // then holds the canonical reply until released.
+        let result = {
+            let lookup = batch.prepare(Path::new("denied.md"));
+            tokio::pin!(lookup);
+            tokio::select! {
+                _ = &mut lookup => panic!("lookup returned before the server sent both replies"),
+                _ = async {
+                    while !files.lock().unwrap().parallel_rejected {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), &mut lookup)
+                    .await
+                    .is_err()
+            );
+            files.lock().unwrap().parallel_release.notify_one();
+            lookup.await
+        };
+        assert!(matches!(
+            result,
+            Err(VaultError::Storage {
+                operation,
+                kind: StorageErrorKind::PermissionDenied,
+                ..
+            }) if operation == "lstat"
+        ));
+        assert!(batch.session.is_healthy());
+        assert!(files.lock().unwrap().read_paths.is_empty());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_new_native_match_refreshes_a_cached_equivalent() {
         let (storage, files, server) = fake_storage(Fault::Normal).await;
         let mut batch = ReadBatch::new(&storage).await.unwrap();
-        batch.directories.insert(
-            "/vault".into(),
-            HashMap::from([("NOTE.md".into(), FileAttrs::new())]),
-        );
-        batch.name_bytes = "/vault".len() + "NOTE.md".len();
-        batch.entry_count = 1;
+        cache_entry(&mut batch, "NOTE.md");
         let target = batch.prepare(Path::new("note.md")).await.unwrap();
         assert_eq!(target.relative, Path::new("note.md"));
         assert_eq!(files.lock().unwrap().opened_directories, 1);

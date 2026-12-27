@@ -1259,7 +1259,10 @@ impl VaultIndex {
             };
             let content = match observed {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(error) => {
+                    super::skip_changed_search_candidate(Path::new(path), error)?;
+                    continue;
+                }
             };
 
             let matches = super::search_utils::SnippetBudget::unbounded(context_len)

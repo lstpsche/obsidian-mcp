@@ -27,7 +27,7 @@ use crate::vault::path::{ResolvedPath, VaultPath};
 use session::{HandleLifetime, Session};
 
 pub(crate) const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
-const CHUNK_BYTES: u32 = 32 * 1024;
+pub(crate) const CHUNK_BYTES: u32 = 32 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RemoteEntry {
@@ -847,6 +847,7 @@ impl SftpStorage {
         content: &str,
         expected: &str,
     ) -> VaultResult<PathBuf> {
+        crate::vault::source::validate_revision(expected)?;
         let progress = PublicationProgress::default();
         let result = self
             .timed_operation(
@@ -922,15 +923,12 @@ impl SftpStorage {
             Err(error) => return Err(error),
         };
         if let Some(expected) = expected_revision {
-            let current = previous
-                .as_ref()
-                .map(|(_, revision)| revision.as_str())
-                .unwrap_or("missing");
-            if current != expected {
+            let current = previous.as_ref().map(|(_, revision)| revision.as_str());
+            if current != Some(expected) {
                 return Err(VaultError::SourceChanged {
                     path: path.to_owned(),
                     expected_revision: expected.into(),
-                    current_revision: current.into(),
+                    current_revision: current.unwrap_or("missing").into(),
                 });
             }
         }
@@ -2211,6 +2209,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let absent = Path::new("new/missing.md");
+        let revision = crate::vault::source::source_revision("old");
+        assert!(matches!(
+            storage.write_file_if_revision(absent, "new", &revision).await,
+            Err(VaultError::SourceChanged { current_revision, .. }) if current_revision == "missing"
+        ));
+        assert!(!root.path().join("new").exists());
         storage
             .create_file(Path::new("private.md"), "one")
             .await
@@ -2283,6 +2288,7 @@ mod tests {
         DisconnectWrite,
         ParallelDeniedChild,
         ParallelProtocolChild,
+        ParallelDeniedLookup,
         GrowingRead,
         UnknownReadSize,
         RenameCleanupFailure,
@@ -2307,8 +2313,8 @@ mod tests {
         pub(super) paths: Vec<String>,
         temporary_path: Option<String>,
         temporary_mode: Option<u32>,
-        parallel_rejected: bool,
-        parallel_release: Arc<tokio::sync::Notify>,
+        pub(super) parallel_rejected: bool,
+        pub(super) parallel_release: Arc<tokio::sync::Notify>,
         read_blocked: bool,
         read_release: Arc<tokio::sync::Notify>,
     }
@@ -2358,8 +2364,8 @@ mod tests {
             }
             server.write_u32(version.len() as u32).await.unwrap();
             server.write_all(&version).await.unwrap();
-            let mut held_directory = None;
-            let mut denied_directory = None;
+            let mut held_reply = None;
+            let mut denied_reply = None;
             let mut parallel_done = false;
             let mut read_released = false;
             while let Ok(len) = server.read_u32().await {
@@ -2379,6 +2385,9 @@ mod tests {
                         16 => {
                             let path = fake_path(&request);
                             files.paths.push(path.clone());
+                            if fault == Fault::ParallelDeniedLookup && path == "/vault/denied.md" {
+                                deferred = 1;
+                            }
                             let canonical = match (fault, path.as_str()) {
                                 (Fault::ContainedAliases, "/vault/alias.md") => "/vault/note.md",
                                 (Fault::ContainedAliases, "/vault/alias-dir") => "/vault",
@@ -2397,7 +2406,10 @@ mod tests {
                         7 | 17 => {
                             let path = fake_path(&request);
                             files.paths.push(path.clone());
-                            if fault == Fault::StatFailure && path == "/vault/failing.md" {
+                            if fault == Fault::ParallelDeniedLookup && path == "/vault/denied.md" {
+                                status = 3;
+                                deferred = 2;
+                            } else if fault == Fault::StatFailure && path == "/vault/failing.md" {
                                 status = 4;
                             } else if path == "/vault"
                                 || path == "/vault/note.md"
@@ -2672,14 +2684,14 @@ mod tests {
                 }
                 if deferred != 0 {
                     if deferred == 1 {
-                        held_directory = Some(response);
+                        held_reply = Some(response);
                     } else {
-                        denied_directory = Some(response);
+                        denied_reply = Some(response);
                     }
-                    if held_directory.is_none() || denied_directory.is_none() {
+                    if held_reply.is_none() || denied_reply.is_none() {
                         continue;
                     }
-                    let denied = denied_directory.take().unwrap();
+                    let denied = denied_reply.take().unwrap();
                     server.write_u32(denied.len() as u32).await.unwrap();
                     server.write_all(&denied).await.unwrap();
                     let release = {
@@ -2689,7 +2701,7 @@ mod tests {
                     };
                     release.notified().await;
                     parallel_done = true;
-                    response = held_directory.take().unwrap();
+                    response = held_reply.take().unwrap();
                     if fault == Fault::ParallelProtocolChild {
                         response[0] = 104;
                         response.truncate(5);
@@ -3754,6 +3766,13 @@ mod tests {
     #[tokio::test]
     async fn transformation_revision_is_checked_before_upload_creation() {
         let (storage, files, task) = fake_storage(Fault::Normal).await;
+        // A missing destination has no revision that can authorize creation.
+        assert!(matches!(
+            storage
+                .write_file_if_revision(Path::new("new.md"), "transformed", "missing")
+                .await,
+            Err(VaultError::InvalidSourceRange(_))
+        ));
         let expected = crate::vault::source::source_revision("earlier revision");
         assert!(matches!(
             storage

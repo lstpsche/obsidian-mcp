@@ -430,6 +430,10 @@ impl SshFixture {
     }
 
     async fn read_note(&self) -> Value {
+        self.read("note_read", json!({"path":"note.md"})).await
+    }
+
+    async fn read(&self, name: &str, arguments: Value) -> Value {
         let mut child = self.command().spawn().unwrap();
         let address = http_listening::ready(&mut child).await.unwrap();
         let client = Client::builder()
@@ -442,7 +446,7 @@ impl SshFixture {
                 &client,
                 &format!("http://{address}"),
                 "tools/call",
-                json!({"name":"note_read","arguments":{"path":"note.md"}}),
+                json!({"name":name,"arguments":arguments}),
                 http_rpc::MODERN,
             )
             .send()
@@ -586,4 +590,22 @@ async fn native_ssh_enforces_host_keys_and_key_authentication() {
     assert!(!fixture.vault.join(".obsidian-mcp").exists());
     #[cfg(feature = "embeddings-api")]
     fixture.semantic_read().await;
+
+    let folder = fixture.vault.join("Batch");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.md"), "too long").unwrap();
+    std::fs::write(folder.join("b.md"), "okay").unwrap();
+    let bulk = fixture
+        .read("note_read_many", json!({"dir":"Batch","max_bytes":4}))
+        .await;
+    assert_eq!(
+        bulk["result"]["structuredContent"],
+        json!({
+            "notes":[{"path":"Batch/b.md","content":"okay"}],
+            "skipped":[{"path":"Batch/a.md","reason":"byte_limit"}],
+            "skipped_count":1,
+            "content_bytes":4
+        }),
+        "{bulk}"
+    );
 }

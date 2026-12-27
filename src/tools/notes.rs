@@ -443,12 +443,14 @@ pub async fn note_insert(vault: &Vault, params: NoteInsertParams) -> Result<Stri
     if position.eq_ignore_ascii_case("end") {
         vault
             .append_note(Path::new(&params.path), &params.content)
-            .await?;
+            .await
+            .map_err(super::edit_error)?;
         Ok(format!("Inserted into: {}", params.path))
     } else if position.eq_ignore_ascii_case("beginning") {
         vault
             .prepend_note(Path::new(&params.path), &params.content)
-            .await?;
+            .await
+            .map_err(super::edit_error)?;
         Ok(format!("Inserted into: {}", params.path))
     } else {
         Err(ErrorData::new(
@@ -466,7 +468,10 @@ pub async fn note_patch(vault: &Vault, params: NotePatchParams) -> Result<String
         target: params.target,
         content: params.content,
     };
-    vault.patch_note(Path::new(&params.path), &request).await?;
+    vault
+        .patch_note(Path::new(&params.path), &request)
+        .await
+        .map_err(super::edit_error)?;
     Ok(format!("Patched: {}", params.path))
 }
 
