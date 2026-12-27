@@ -1,6 +1,6 @@
 //! In-memory vault index: `NoteMetadata` for every `.md` file, fast lookups by stem/path/tag.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -20,7 +20,7 @@ use super::path::{logical_file_name, logical_file_stem, logical_separators};
 /// A directory stays present until its last tracked descendant is removed.
 #[derive(Default)]
 pub(super) struct WatchPaths {
-    spellings: std::collections::BTreeMap<(String, PathBuf), usize>,
+    spellings: BTreeMap<(String, PathBuf), usize>,
 }
 
 impl WatchPaths {
@@ -941,30 +941,36 @@ impl VaultIndex {
 
     /// A native edit can observe a renamed file before its watcher event.
     /// A folded match alone cannot distinguish a rename from two real files.
-    pub(super) fn previous_file_spelling(
+    pub(super) fn missing_file_spellings(
         &self,
         filesystem: &fs::VaultRoot,
         actual: &Path,
-    ) -> VaultResult<Option<PathBuf>> {
+    ) -> VaultResult<Vec<PathBuf>> {
         if filesystem.content_is_restricted() || self.tracks(actual) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        for previous in self.watch_paths().matching(actual, false) {
-            if previous.parent() != actual.parent() || !self.tracks(previous) {
-                continue;
-            }
-            // Resolve the entry without following a replacement symlink. After
-            // a move or delete the previous name can already be absent.
-            let stale = match filesystem.resolve_entry(previous, false) {
-                Ok(name) => name == actual,
-                Err(VaultError::NoteNotFound(_)) => true,
-                Err(error) => return Err(error),
-            };
-            if stale {
-                return Ok(Some(previous.clone()));
+        let Some(parent) = actual.parent() else {
+            return Ok(Vec::new());
+        };
+        let mut missing = self
+            .watch_paths()
+            .matching(actual, false)
+            .filter(|key| key.parent() == Some(parent) && self.tracks(key))
+            .filter_map(|key| Some((key.file_name()?, key)))
+            .collect::<BTreeMap<_, _>>();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A missing spelling can resolve to a different live Unicode sibling.
+        // Check the actual names in one pass without resolving or following links.
+        let dir = filesystem.open_dir_exact(parent)?;
+        for entry in fs::dir_entries(&dir)? {
+            missing.remove(entry?.file_name().as_os_str());
+            if missing.is_empty() {
+                break;
             }
         }
-        Ok(None)
+        Ok(missing.into_values().cloned().collect())
     }
 
     fn track_watch_path(&mut self, path: &Path) {
@@ -2806,16 +2812,20 @@ mod tests {
         stdfs::write(dir.path().join(old), "#original").unwrap();
         let mut index = VaultIndex::empty();
         index.reindex_file(dir.path(), old).unwrap();
-        assert_eq!(
-            index.previous_file_spelling(&filesystem, old).unwrap(),
-            None
+        assert!(
+            index
+                .missing_file_spellings(&filesystem, old)
+                .unwrap()
+                .is_empty()
         );
 
         stdfs::rename(dir.path().join(old), dir.path().join(actual)).unwrap();
         let restricted = filesystem.restricted_content();
-        assert_eq!(
-            index.previous_file_spelling(&restricted, actual).unwrap(),
-            None
+        assert!(
+            index
+                .missing_file_spellings(&restricted, actual)
+                .unwrap()
+                .is_empty()
         );
         assert!(index.watch_paths.get().is_none());
     }

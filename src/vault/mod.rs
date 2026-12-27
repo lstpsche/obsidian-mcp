@@ -3388,10 +3388,13 @@ impl Vault {
             .as_ref()
             .ok_or_else(|| VaultError::Other("missing local source".into()))?;
         let mut index = self.write_index();
-        let previous = index.previous_file_spelling(filesystem, path)?;
+        // Refresh the edited key even if checking its siblings failed.
+        let (missing, mut result) = match index.missing_file_spellings(filesystem, path) {
+            Ok(keys) => (keys, Ok(())),
+            Err(error) => (Vec::new(), Err(error)),
+        };
         let mut dirty = false;
-        let mut result = Ok(());
-        for key in previous.as_deref().into_iter().chain([path]) {
+        for key in missing.iter().map(PathBuf::as_path).chain([path]) {
             let was_note = index.get_note(key).is_some();
             let update = if key == path {
                 index.refresh_file(
@@ -5183,6 +5186,46 @@ mod tests {
             let index = vault.read_index();
             assert_eq!(index.get_note(Path::new(original)).unwrap().tags, ["first"]);
             assert_eq!(index.get_note(Path::new(other)).unwrap().tags, ["second"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn renamed_note_retires_all_missing_spellings_but_keeps_live_siblings() {
+        for keep_sibling in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let old = Path::new("Menu/Café.md");
+            let sibling = Path::new("Menu/Cafe\u{301}.md");
+            let actual = Path::new("Menu/café.md");
+            std::fs::create_dir(root.join("Menu")).unwrap();
+            std::fs::write(root.join(old), "coffeebean").unwrap();
+            if root.join(sibling).exists() || root.join(actual).exists() {
+                return; // This volume cannot distinguish all three names.
+            }
+            std::fs::write(root.join(sibling), "tealeaf").unwrap();
+            let vault = Vault::open(&tantivy_config(root)).await.unwrap();
+            assert_eq!(vault.read_index().notes().len(), 2);
+            std::fs::rename(root.join(old), root.join(actual)).unwrap();
+            if !keep_sibling {
+                std::fs::remove_file(root.join(sibling)).unwrap();
+            }
+
+            vault.append_note(actual, " confirmed").await.unwrap();
+            let index = vault.read_index();
+            assert!(!index.tracks(old));
+            assert_eq!(index.source_revision(old), None);
+            assert!(index.tracks(actual));
+            assert_eq!(index.tracks(sibling), keep_sibling);
+            assert_eq!(index.notes().len(), 1 + usize::from(keep_sibling));
+            let lexical = vault.tantivy().unwrap();
+            let hits = lexical.search("coffeebean", 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, actual);
+            let tea = lexical.search("tealeaf", 5).unwrap();
+            assert_eq!(tea.len(), usize::from(keep_sibling));
+            if keep_sibling {
+                assert_eq!(tea[0].0, sibling);
+            }
         }
     }
 
