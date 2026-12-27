@@ -4080,6 +4080,7 @@ mod tests {
                 self.input_policy(),
                 self.request_limits(),
                 2,
+                None,
                 |text| self.count_tokens(text),
             )
         }

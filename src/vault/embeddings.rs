@@ -155,6 +155,7 @@ pub(crate) trait Embedder: Send + Sync {
             self.input_policy(),
             self.request_limits(),
             2,
+            None,
             |text| self.count_tokens(text),
         )
     }
@@ -1493,6 +1494,7 @@ pub struct EmbeddingModel {
     request_limits: EmbeddingRequestLimits,
     counter: TokenCounter,
     request_overhead: [usize; 2],
+    padded_token_budget: Option<usize>,
 }
 
 impl EmbeddingModel {
@@ -1594,6 +1596,7 @@ impl EmbeddingModel {
 
         tokio::task::spawn_blocking(move || {
             let (model_enum, canonical_model, dim) = resolve_local_model(&model_name)?;
+            let padded_token_budget = local_padding_budget(&model_enum);
             let options = fastembed::InitOptions::new(model_enum).with_show_download_progress(true);
 
             let mut inner = fastembed::TextEmbedding::try_new(options)
@@ -1630,6 +1633,7 @@ impl EmbeddingModel {
                 request_limits,
                 counter,
                 request_overhead: [2; 2],
+                padded_token_budget,
             })
         })
         .await
@@ -1775,6 +1779,7 @@ impl EmbeddingModel {
             request_limits: contract.limits,
             counter: contract.counter,
             request_overhead,
+            padded_token_budget: None,
         })
     }
 
@@ -1816,6 +1821,7 @@ impl Embedder for EmbeddingModel {
             &self.input_policy,
             self.request_limits,
             self.request_overhead[EmbeddingPurpose::Document as usize],
+            self.padded_token_budget,
             |text| self.counter.count(text),
         )
     }
@@ -1853,6 +1859,15 @@ impl Embedder for EmbeddingModel {
     fn embed_query(&self, query: &str) -> VaultResult<Vec<f32>> {
         self.embed_authorized_query(query, None)
     }
+}
+
+#[cfg(feature = "embeddings")]
+fn local_padding_budget(model: &fastembed::EmbeddingModel) -> Option<usize> {
+    // Dynamic quantization depends on the other inputs in the same batch.
+    // Keep its existing grouping. For other models target four full BGE
+    // inputs, while still allowing 32 short inputs in one inference call.
+    (fastembed::TextEmbedding::get_quantization_mode(model) != fastembed::QuantizationMode::Dynamic)
+        .then_some(2048)
 }
 
 #[cfg(feature = "embeddings")]
@@ -3621,7 +3636,7 @@ mod tests {
         let limits = local_request_limits(policy.max_input_tokens).unwrap();
         let texts = vec!["prepared chunk"; 56];
         let accepted =
-            embedding_input::plan_batch(&texts, &policy, limits, 2, |_| Ok(512)).unwrap();
+            embedding_input::plan_batch(&texts, &policy, limits, 2, None, |_| Ok(512)).unwrap();
         assert_eq!(accepted, 32);
         assert_eq!(limits.max_total_tokens, 16_384);
         assert!(embedding_input::validate_batch(&texts, &policy, limits, 2, |_| Ok(512)).is_err());
@@ -3629,6 +3644,32 @@ mod tests {
             embedding_input::validate_batch(&texts[..accepted], &policy, limits, 2, |_| Ok(512))
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn local_planning_bounds_padding_without_reordering_or_truncating_inputs() {
+        let policy = EmbeddingInputPolicy {
+            max_input_tokens: 4096,
+            tokenizer_fingerprint: [1; 32],
+        };
+        let limits = local_request_limits(policy.max_input_tokens).unwrap();
+        let budget = local_padding_budget(&fastembed::EmbeddingModel::BGESmallENV15);
+        let plan = |texts: &[&str], budget| {
+            embedding_input::plan_batch(texts, &policy, limits, 2, budget, |text| {
+                Ok(text.parse::<usize>().unwrap())
+            })
+            .unwrap()
+        };
+        assert_eq!(plan(&["64"; 40], budget), 32);
+        assert_eq!(plan(&["512"; 32], budget), 4);
+        assert_eq!(plan(&["512", "1", "1", "1", "1"], budget), 4);
+        assert_eq!(plan(&["1", "1", "1", "1", "512"], budget), 4);
+        assert_eq!(plan(&["4096", "1"], budget), 1);
+
+        let dynamic = local_padding_budget(&fastembed::EmbeddingModel::AllMiniLML6V2Q);
+        assert_eq!(dynamic, None);
+        assert_eq!(plan(&["512"; 32], dynamic), 32);
     }
 
     #[cfg(feature = "embeddings")]
