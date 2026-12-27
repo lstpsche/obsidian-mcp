@@ -875,13 +875,8 @@ impl ObsidianMcp {
                 router.disable_route(name);
             }
         }
-        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
-            && let Some(filter) = parts.headers.get("X-Obsidian-Tools")
-        {
-            let filter = filter
-                .to_str()
-                .map_err(|_| ErrorData::invalid_params("Invalid X-Obsidian-Tools header", None))?;
-            for name in crate::config::ToolFilter::parse_authenticated(filter)
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>() {
+            for name in crate::config::ToolFilter::from_headers(&parts.headers, true)
                 .map_err(|_| ErrorData::invalid_params("Invalid X-Obsidian-Tools filter", None))?
                 .disabled_tools()
             {

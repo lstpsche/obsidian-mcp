@@ -48,13 +48,11 @@ impl EmbeddingProvider {
 
     /// Read the optional backend selection, rejecting invalid explicit values.
     pub fn from_env() -> Result<Option<Self>, String> {
-        match std::env::var("OBSIDIAN_EMBEDDING_PROVIDER") {
-            Ok(value) if value.trim().is_empty() => Ok(None),
-            Ok(value) => Self::parse(value.trim()).map(Some).ok_or_else(|| {
-                format!("invalid OBSIDIAN_EMBEDDING_PROVIDER: {value}; expected local or api")
-            }),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(format!("cannot read OBSIDIAN_EMBEDDING_PROVIDER: {error}")),
+        match optional_env("OBSIDIAN_EMBEDDING_PROVIDER")? {
+            Some(value) if !value.trim().is_empty() => Self::parse(&value)
+                .map(Some)
+                .ok_or_else(|| "invalid OBSIDIAN_EMBEDDING_PROVIDER: expected local or api".into()),
+            _ => Ok(None),
         }
     }
 
@@ -68,7 +66,7 @@ impl EmbeddingProvider {
 
 /// Maximum number of notes submitted in one embedding reconciliation batch.
 pub fn embedding_batch_size_from_env() -> Result<usize, String> {
-    let raw = optional_numeric_setting("OBSIDIAN_EMBEDDING_BATCH_SIZE")?;
+    let raw = optional_env("OBSIDIAN_EMBEDDING_BATCH_SIZE")?;
     parse_embedding_batch_size(raw.as_deref())
 }
 
@@ -87,7 +85,7 @@ fn parse_embedding_batch_size(raw: Option<&str>) -> Result<usize, String> {
 
 /// Timeout shared by embedding API dimension probes and embedding requests.
 pub fn embedding_api_timeout_from_env() -> Result<std::time::Duration, String> {
-    let raw = optional_numeric_setting("OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS")?;
+    let raw = optional_env("OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS")?;
     parse_embedding_api_timeout(raw.as_deref())
 }
 
@@ -106,11 +104,12 @@ fn parse_embedding_api_timeout(raw: Option<&str>) -> Result<std::time::Duration,
         })
 }
 
-fn optional_numeric_setting(name: &str) -> Result<Option<String>, String> {
+/// Invalid text must neither select a default nor enter diagnostics via VarError.
+pub(crate) fn optional_env(name: &str) -> Result<Option<String>, String> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("cannot read {name}: {error}")),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must contain valid UTF-8")),
     }
 }
 
@@ -226,27 +225,35 @@ impl ToolFilter {
         Self::parse_inner(raw, false)
     }
 
+    /// Read one optional request filter. An absent header adds no restrictions.
+    pub fn from_headers(
+        headers: &axum::http::HeaderMap,
+        authenticated: bool,
+    ) -> Result<Self, String> {
+        let mut values = headers.get_all("X-Obsidian-Tools").iter();
+        let Some(value) = values.next() else {
+            return Ok(Self::Full);
+        };
+        if values.next().is_some() {
+            return Err("Send only one X-Obsidian-Tools header".into());
+        }
+        let raw = value
+            .to_str()
+            .map_err(|error| format!("Invalid X-Obsidian-Tools encoding: {error}"))?;
+        if authenticated {
+            Self::parse_authenticated(raw)
+        } else {
+            Self::parse(raw)
+        }
+    }
+
     fn parse_inner(raw: &str, report_unknown: bool) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(Self::Full);
         }
 
-        if trimmed.contains('!') {
-            let tools: HashSet<String> = trimmed
-                .split(',')
-                .map(|s| s.trim().trim_start_matches('!').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            for name in &tools {
-                if report_unknown && !ALL_TOOL_NAMES.contains(&name.as_str()) {
-                    tracing::warn!(tool = %name, "unknown tool name in deny-list, ignoring");
-                }
-            }
-            return Ok(Self::DenyList(tools));
-        }
-
-        if !trimmed.contains(',') {
+        if !trimmed.contains([',', '!']) {
             if let Some(profile) = resolve_profile(trimmed) {
                 return Ok(Self::Profile(profile));
             }
@@ -255,41 +262,64 @@ impl ToolFilter {
                     std::iter::once(trimmed.to_string()).collect(),
                 ));
             }
-            return Err(format!(
-                "Unknown profile or tool name '{trimmed}'. Valid profiles: full, core, read, minimal. \
+            return Err(
+                "Unknown profile or tool name. Valid profiles: full, core, read, minimal. \
                  For an allow-list of multiple tools, use comma-separated names."
-            ));
+                    .into(),
+            );
         }
 
-        let tools: HashSet<String> = trimmed
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for name in &tools {
-            if report_unknown && !ALL_TOOL_NAMES.contains(&name.as_str()) {
-                tracing::warn!(tool = %name, "unknown tool name in allow-list, ignoring");
+        // A deny-list starts with '!'. Accept both !a,b and !a,!b, never a,!b.
+        let deny = trimmed.starts_with('!');
+        let prefix_each = trimmed.matches('!').count() > 1;
+        let mut tools = HashSet::new();
+        for item in trimmed.split(',').map(str::trim) {
+            let name = match item.strip_prefix('!') {
+                Some(name) if deny => name,
+                None if !prefix_each => item,
+                _ => return Err("Invalid tool list. Use a,b or !a,!b or !a,b.".into()),
+            };
+            if !(1..=128).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(
+                    "Invalid tool list. Use 1 to 128 ASCII letters, digits, underscores, \
+                     hyphens or dots per name."
+                        .into(),
+                );
+            }
+            tools.insert(name.to_owned());
+        }
+        if report_unknown {
+            let kind = if deny { "deny-list" } else { "allow-list" };
+            for name in &tools {
+                if !ALL_TOOL_NAMES.contains(&name.as_str()) {
+                    tracing::warn!(tool = %name, "unknown tool name in {kind}, ignoring");
+                }
             }
         }
-        Ok(Self::AllowList(tools))
+        Ok(if deny {
+            Self::DenyList(tools)
+        } else {
+            Self::AllowList(tools)
+        })
     }
 
     pub fn disabled_tools(&self) -> HashSet<String> {
-        let all: HashSet<&str> = ALL_TOOL_NAMES.iter().copied().collect();
-
+        let all = ALL_TOOL_NAMES.iter().copied();
         match self {
             Self::Full => HashSet::new(),
             Self::Profile(name) => {
                 let enabled = profile_tools(name);
-                all.iter()
-                    .filter(|t| !enabled.contains(*t))
-                    .map(|t| (*t).to_string())
+                all.filter(|t| !enabled.contains(t))
+                    .map(str::to_owned)
                     .collect()
             }
             Self::AllowList(allowed) => all
-                .iter()
-                .filter(|t| !allowed.contains(**t))
-                .map(|t| (*t).to_string())
+                .filter(|t| !allowed.contains(*t))
+                .map(str::to_owned)
                 .collect(),
             Self::DenyList(denied) => denied.clone(),
         }
@@ -304,13 +334,12 @@ fn resolve_profile(name: &str) -> Option<String> {
     }
 }
 
-fn profile_tools(name: &str) -> HashSet<&'static str> {
+fn profile_tools(name: &str) -> &'static [&'static str] {
     match name {
-        "full" => ALL_TOOL_NAMES.iter().copied().collect(),
-        "core" => PROFILE_CORE.iter().copied().collect(),
-        "read" => PROFILE_READ.iter().copied().collect(),
-        "minimal" => PROFILE_MINIMAL.iter().copied().collect(),
-        _ => ALL_TOOL_NAMES.iter().copied().collect(),
+        "core" => PROFILE_CORE,
+        "read" => PROFILE_READ,
+        "minimal" => PROFILE_MINIMAL,
+        _ => ALL_TOOL_NAMES,
     }
 }
 
@@ -374,15 +403,14 @@ fn parse_endpoint_setting<T: std::str::FromStr>(name: &str) -> Result<Option<T>,
 where
     T::Err: std::fmt::Display,
 {
-    match std::env::var(name) {
-        Ok(value) => value
-            .trim()
-            .parse()
-            .map(Some)
-            .map_err(|error| format!("invalid {name}: {error}")),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("cannot read {name}: {error}")),
-    }
+    optional_env(name)?
+        .map(|value| {
+            value
+                .trim()
+                .parse()
+                .map_err(|error| format!("invalid {name}: {error}"))
+        })
+        .transpose()
 }
 
 impl Config {
@@ -445,9 +473,11 @@ impl Config {
 
         let embedding_provider = EmbeddingProvider::from_env()?;
 
-        let tool_filter = match std::env::var("OBSIDIAN_TOOLS").ok() {
-            Some(raw) if !raw.trim().is_empty() => ToolFilter::parse(raw.trim())?,
-            _ => ToolFilter::Full,
+        let tool_filter = match optional_env("OBSIDIAN_TOOLS")? {
+            Some(raw) => {
+                ToolFilter::parse(&raw).map_err(|error| format!("OBSIDIAN_TOOLS: {error}"))?
+            }
+            None => ToolFilter::Full,
         };
 
         let mcp_data_dir = normalize_optional_path_env("OBSIDIAN_MCP_DATA");
@@ -688,18 +718,13 @@ pub(crate) fn normalize_optional_path_env(var_name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn exclusion_env() -> Result<Vec<String>, String> {
-    match std::env::var("OBSIDIAN_EXCLUDE_PATHS") {
-        Ok(raw) => Ok(raw
-            .split(',')
-            .map(str::trim)
-            .filter(|rule| !rule.is_empty())
-            .map(str::to_owned)
-            .collect()),
-        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("OBSIDIAN_EXCLUDE_PATHS must contain valid UTF-8".into())
-        }
-    }
+    Ok(optional_env("OBSIDIAN_EXCLUDE_PATHS")?
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn normalize_optional_string_env(var_name: &str) -> Option<String> {
@@ -954,6 +979,10 @@ mod tests {
     #[test]
     fn tool_filter_deny_list() {
         let filter = ToolFilter::parse("!open_in_obsidian,!wikilinks").unwrap();
+        assert_eq!(
+            ToolFilter::parse(" !open_in_obsidian, wikilinks ").unwrap(),
+            filter
+        );
         let expected: HashSet<String> = ["open_in_obsidian", "wikilinks"]
             .iter()
             .map(|s| s.to_string())
@@ -979,6 +1008,63 @@ mod tests {
         let disabled = filter.disabled_tools();
         assert!(disabled.contains("fake_tool"));
         assert!(disabled.contains("note_read"));
+    }
+
+    #[test]
+    fn tool_filter_accepts_unknown_mcp_names_in_lists() {
+        let name = "x".repeat(128);
+        for parse in [ToolFilter::parse, ToolFilter::parse_authenticated] {
+            let allowed = parse("note_read,Test_1.x-y").unwrap();
+            assert!(!allowed.disabled_tools().contains("note_read"));
+            assert!(allowed.disabled_tools().contains("note_write"));
+            let denied = parse(&format!("!note_read,{name}")).unwrap();
+            assert!(denied.disabled_tools().contains("note_read"));
+            assert!(denied.disabled_tools().contains(&name));
+            assert!(parse(&format!("!note_read,{name}x")).is_err());
+        }
+    }
+
+    #[test]
+    fn tool_filter_headers_require_a_single_decodable_value_when_present() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        for authenticated in [false, true] {
+            let parse = |headers: &HeaderMap| ToolFilter::from_headers(headers, authenticated);
+            let mut headers = HeaderMap::new();
+            assert_eq!(parse(&headers), Ok(ToolFilter::Full));
+            headers.append("X-Obsidian-Tools", HeaderValue::from_static("read"));
+            assert_eq!(parse(&headers), ToolFilter::parse("read"));
+            headers.append("x-obsidian-tools", HeaderValue::from_static("full"));
+            assert!(parse(&headers).is_err());
+            headers.insert(
+                "X-Obsidian-Tools",
+                HeaderValue::from_bytes(b"\xff").unwrap(),
+            );
+            assert!(parse(&headers).is_err());
+        }
+    }
+
+    #[test]
+    fn tool_filter_rejects_malformed_lists_for_all_callers() {
+        for raw in [
+            "note_read,!note_write",
+            "note_read!",
+            "!note!read",
+            "!!note_delete",
+            "!",
+            "!,note_delete",
+            "!note_delete,!",
+            "!note_delete, note_create, !note_write",
+            "!note_delete, !note_create, note_write",
+            "!note_delete,",
+            "! note_delete",
+            "!note_delete;note_create",
+            "note_read,,search_text",
+            "note_read,note write",
+        ] {
+            assert!(ToolFilter::parse(raw).is_err(), "{raw}");
+            assert!(ToolFilter::parse_authenticated(raw).is_err(), "{raw}");
+        }
     }
 
     // ── EmbeddingProvider ─────────────────────────────────────────

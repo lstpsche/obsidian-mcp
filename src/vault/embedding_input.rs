@@ -274,11 +274,7 @@ impl ApiInputContract {
         let actual_base = normalize_api_base(base)?;
         let (tokenizer, capacity, revision, request) = if let Some(path) = profile_path {
             let bytes = read_bounded(path, MAX_PROFILE_BYTES, "embedding API profile")?;
-            let profile: ApiProfile = serde_json::from_slice(&bytes).map_err(|error| {
-                VaultError::EmbeddingConfiguration(format!(
-                    "invalid embedding API profile: {error}"
-                ))
-            })?;
+            let profile: ApiProfile = parse_api_json(bytes, "embedding API profile")?;
             if profile.version != 1 || profile.profile_revision.trim().is_empty() {
                 return Err(VaultError::EmbeddingConfiguration(
                     "embedding API profile requires version 1 and a nonempty profile_revision"
@@ -318,11 +314,7 @@ impl ApiInputContract {
                             "embedding tokenizer SHA-256 mismatch or invalid digest".into(),
                         ));
                     }
-                    let tokenizer = tokenizers::Tokenizer::from_bytes(bytes).map_err(|error| {
-                        VaultError::EmbeddingConfiguration(format!(
-                            "invalid embedding tokenizer: {error}"
-                        ))
-                    })?;
+                    let tokenizer = parse_api_json(bytes, "embedding tokenizer")?;
                     TokenCounter::hugging_face(tokenizer, add_special_tokens)?
                 }
             };
@@ -442,6 +434,22 @@ fn digest_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(feature = "embeddings-api")]
+fn parse_api_json<T: serde::de::DeserializeOwned>(
+    bytes: Vec<u8>,
+    resource: &str,
+) -> VaultResult<T> {
+    // Parser messages can include private field names or values in vault status.
+    serde_json::from_slice(&bytes).map_err(|error| {
+        VaultError::EmbeddingConfiguration(format!(
+            "invalid {resource} ({:?}) at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ))
+    })
 }
 
 #[cfg(feature = "embeddings-api")]
@@ -631,6 +639,25 @@ mod tests {
 
     #[cfg(feature = "embeddings-api")]
     #[test]
+    fn malformed_api_profile_reports_position_without_field_names_or_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        for value in [
+            serde_json::json!({"test-secret":true}),
+            serde_json::json!({"version":"test-secret"}),
+        ] {
+            std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            let error = ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path))
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("invalid embedding API profile"));
+            assert!(error.to_string().contains("line 2 column"));
+            assert!(!format!("{error:?}").contains("test-secret"));
+        }
+    }
+
+    #[cfg(feature = "embeddings-api")]
+    #[test]
     fn request_settings_cannot_alias_a_profile_revision() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
@@ -677,5 +704,16 @@ mod tests {
         profile["tokenizer"]["sha256"] = "0".repeat(64).into();
         std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
         assert!(ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path)).is_err());
+
+        let invalid = br#"{"version":"test-secret"}"#;
+        std::fs::write(dir.path().join("tokenizer.json"), invalid).unwrap();
+        profile["tokenizer"]["sha256"] = digest_hex(invalid).into();
+        std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let error = ApiInputContract::load("http://127.0.0.1:8123/v1", "probe", Some(&path))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("invalid embedding tokenizer"));
+        assert!(error.to_string().contains("line 1 column"));
+        assert!(!format!("{error:?}").contains("test-secret"));
     }
 }

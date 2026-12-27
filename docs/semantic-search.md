@@ -29,7 +29,7 @@ Model files download on first use.
 
 ### API endpoint
 
-Any OpenAI-compatible `/v1/embeddings` server works. Note content is sent to that provider. For the in-process owner, also set `OBSIDIAN_SEMANTIC_MODE=local` and `OBSIDIAN_EMBEDDINGS=true`.
+Use an OpenAI-compatible server and set the final API base URL. The server appends `/embeddings` and sends note content and queries to that endpoint. It rejects HTTP redirects to keep this data at the configured destination. For the in-process owner, also set `OBSIDIAN_SEMANTIC_MODE=local` and `OBSIDIAN_EMBEDDINGS=true`.
 
 ```sh
 # OpenAI

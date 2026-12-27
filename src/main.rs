@@ -239,9 +239,13 @@ async fn serve_http(
             mcp_config,
         );
 
-    let mcp_router = Router::new()
-        .nest_service("/mcp", mcp_service)
-        .layer(middleware::from_fn(tool_filter_middleware));
+    let mcp_router =
+        Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(middleware::from_fn_with_state(
+                access_required || memory_required,
+                tool_filter_middleware,
+            ));
     let mcp_router = if let Some(authorizer) = memory_authorizer {
         mcp_router.layer(middleware::from_fn_with_state(
             (authorizer, Arc::clone(&sessions)),
@@ -301,47 +305,29 @@ async fn serve_http(
 }
 
 async fn tool_filter_middleware(
+    axum::extract::State(authenticated): axum::extract::State<bool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let authenticated = request
-        .extensions()
-        .get::<obsidian_mcp::access::store::AuthorizedClient>()
-        .is_some();
-    let disabled = match request.headers().get("X-Obsidian-Tools") {
-        Some(header) => {
-            let filter = header
-                .to_str()
-                .map_err(|error| format!("Invalid X-Obsidian-Tools encoding: {error}"))
-                .and_then(|raw| {
-                    if authenticated {
-                        ToolFilter::parse_authenticated(raw)
-                    } else {
-                        ToolFilter::parse(raw)
-                    }
-                });
-            match filter {
-                Ok(filter) => filter.disabled_tools(),
-                Err(error) => {
-                    if authenticated {
-                        tracing::warn!(
-                            category = "invalid_tools_filter",
-                            "rejected client tool filter"
-                        );
-                        return (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "Invalid X-Obsidian-Tools filter",
-                        )
-                            .into_response();
-                    }
-                    tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
-                    return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
-                }
-            }
+    let disabled = match ToolFilter::from_headers(request.headers(), authenticated) {
+        Ok(filter) => filter.disabled_tools(),
+        Err(_) if authenticated => {
+            tracing::warn!(
+                category = "invalid_tools_filter",
+                "rejected client tool filter"
+            );
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "Invalid X-Obsidian-Tools filter",
+            )
+                .into_response();
         }
-        None => HashSet::new(),
+        Err(error) => {
+            tracing::warn!(%error, "rejected invalid X-Obsidian-Tools header");
+            return (axum::http::StatusCode::BAD_REQUEST, error).into_response();
+        }
     };
 
     REQUEST_DISABLED_TOOLS

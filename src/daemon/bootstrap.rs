@@ -555,7 +555,10 @@ async fn ensure_daemon_inner(
                 daemon_binary_path.display()
             )));
         }
-        if let Some(path_binary) = find_daemon_on_path() {
+        if let Some(path_binary) = std::env::var_os("PATH")
+            .as_deref()
+            .and_then(find_daemon_on_path)
+        {
             tracing::info!(path = %path_binary.display(), "using daemon binary found on $PATH");
             daemon_binary_path = path_binary;
             binary_origin = BinaryOrigin::Path;
@@ -563,7 +566,7 @@ async fn ensure_daemon_inner(
             daemon_binary_path = paths.daemon_binary_path.clone();
             binary_origin = BinaryOrigin::ManagedDownload;
             let download_url = resolve_download_url(config)?;
-            tracing::info!(url = %download_url, "downloading semantic daemon binary");
+            tracing::info!("downloading semantic daemon binary");
             let checksum = download_and_install(&download_url, &daemon_binary_path).await?;
             binary_sha256 = Some(checksum);
         }
@@ -817,10 +820,9 @@ fn parse_daemon_version(label: &str, version: &str) -> VaultResult<Version> {
     })
 }
 
-fn find_daemon_on_path() -> Option<PathBuf> {
+fn find_daemon_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
     let binary_name = home::daemon_binary_name();
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
+    std::env::split_paths(path)
         .map(|dir| dir.join(binary_name))
         .find(|candidate| candidate.is_file())
 }
@@ -863,17 +865,23 @@ fn target_triple() -> VaultResult<&'static str> {
 
 async fn download_and_install(url: &str, destination: &Path) -> VaultResult<String> {
     let response = reqwest::get(url).await.map_err(|err| {
-        VaultError::DaemonUnavailable(format!("failed to download daemon binary '{url}': {err}"))
+        VaultError::DaemonUnavailable(format!(
+            "failed to download daemon binary: {}",
+            err.without_url()
+        ))
     })?;
     if !response.status().is_success() {
         return Err(VaultError::DaemonUnavailable(format!(
-            "failed to download daemon binary '{url}': HTTP {}",
+            "failed to download daemon binary: HTTP {}",
             response.status()
         )));
     }
 
     let bytes = response.bytes().await.map_err(|err| {
-        VaultError::DaemonUnavailable(format!("failed to read daemon download bytes: {err}"))
+        VaultError::DaemonUnavailable(format!(
+            "failed to read daemon download bytes: {}",
+            err.without_url()
+        ))
     })?;
 
     if let Some(parent) = destination.parent() {
@@ -1596,6 +1604,38 @@ mod tests {
         assert_eq!(url, "https://example.com/custom.tar.gz");
     }
 
+    #[tokio::test]
+    async fn daemon_download_errors_keep_the_cause_without_the_url() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("daemon");
+        for (response, expected) in [
+            ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "403"),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+                "failed to read",
+            ),
+            ("", "failed to download"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!(
+                "http://{}/test-secret?key=test-secret",
+                listener.local_addr().unwrap()
+            );
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                crate::test_helpers::read_http_request_headers(&mut stream);
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let error = download_and_install(&url, &destination).await.unwrap_err();
+            server.join().unwrap();
+            assert!(matches!(error, VaultError::DaemonUnavailable(_)));
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!error.to_string().contains("test-secret"));
+            assert!(!destination.exists());
+        }
+    }
+
     #[test]
     fn resolve_download_url_uses_versioned_semanticd_asset_name() {
         let url = resolve_download_url(&BootstrapConfig::default()).expect("resolve default URL");
@@ -1663,30 +1703,16 @@ mod tests {
             std::fs::set_permissions(&fake_binary, perms).unwrap();
         }
 
-        let original_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut new_path = std::env::split_paths(&original_path).collect::<Vec<_>>();
-        new_path.insert(0, dir.path().to_path_buf());
-        let joined = std::env::join_paths(&new_path).expect("join paths");
-        // SAFETY: test-only; mutating env is acceptable in single-threaded test context
-        unsafe { std::env::set_var("PATH", &joined) };
-
-        let result = find_daemon_on_path();
-        unsafe { std::env::set_var("PATH", &original_path) };
-
-        assert_eq!(result, Some(fake_binary));
+        let empty = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([empty.path(), dir.path()]).unwrap();
+        assert_eq!(find_daemon_on_path(&path), Some(fake_binary));
     }
 
     #[test]
     fn find_daemon_on_path_returns_none_when_absent() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let original_path = std::env::var_os("PATH").unwrap_or_default();
-        // SAFETY: test-only; mutating env is acceptable in single-threaded test context
-        unsafe { std::env::set_var("PATH", dir.path()) };
-
-        let result = find_daemon_on_path();
-        unsafe { std::env::set_var("PATH", &original_path) };
-
-        assert!(result.is_none());
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert!(find_daemon_on_path(&path).is_none());
     }
 
     #[cfg(unix)]
