@@ -418,7 +418,8 @@ pub fn parse_cli_args(mut args: impl Iterator<Item = OsString>) -> Result<CliArg
                 return Err(format!("unknown option: {}", arg.to_string_lossy()));
             }
             _ if result.vault_path.is_some() => return Err("expected only one vault path".into()),
-            _ => result.vault_path = Some(normalize_native_path(arg)),
+            Some(path) => result.vault_path = Some(normalize_vault_path(path)),
+            None => result.vault_path = Some(PathBuf::from(arg)),
         }
     }
     Ok(result)
@@ -758,7 +759,11 @@ impl SemanticRuntimeConfig {
 fn normalize_vault_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let normalized = strip_matching_outer_quotes(trimmed).trim();
-    let final_value = if normalized.is_empty() {
+    // Shell arguments already preserve the intended path. Some clients pass
+    // literal quote wrappers that still need to be removed.
+    let final_value = if normalized == trimmed {
+        raw
+    } else if normalized.is_empty() {
         trimmed
     } else {
         normalized
@@ -766,15 +771,12 @@ fn normalize_vault_path(raw: &str) -> PathBuf {
     PathBuf::from(final_value)
 }
 
-fn normalize_native_path(raw: OsString) -> PathBuf {
-    match raw.to_str() {
-        Some(s) => normalize_vault_path(s),
-        None => PathBuf::from(raw),
-    }
-}
-
 pub(crate) fn normalize_optional_path_env(var_name: &str) -> Option<PathBuf> {
-    let path = normalize_native_path(std::env::var_os(var_name)?);
+    let raw = std::env::var_os(var_name)?;
+    let path = match raw.to_str() {
+        Some(value) => normalize_vault_path(value.trim()),
+        None => PathBuf::from(raw),
+    };
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
@@ -832,6 +834,19 @@ mod tests {
         let path = OsString::from_vec(b"/vault-\xff".to_vec());
         let cli = parse_cli_args([path.clone()].into_iter()).unwrap();
         assert_eq!(cli.vault_path, Some(PathBuf::from(path)));
+    }
+
+    #[test]
+    fn positional_vault_preserves_whitespace_unless_quoted() {
+        for (input, expected) in [
+            (" Notes", " Notes"),
+            ("Notes ", "Notes "),
+            ("\u{2003}京都\u{a0}", "\u{2003}京都\u{a0}"),
+            (" \"'My Vault'\" ", "My Vault"),
+        ] {
+            let cli = parse_cli_args([input.into()].into_iter()).unwrap();
+            assert_eq!(cli.vault_path.unwrap().as_os_str(), expected);
+        }
     }
 
     #[test]

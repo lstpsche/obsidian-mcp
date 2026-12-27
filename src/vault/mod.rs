@@ -411,6 +411,42 @@ fn optional_cell<T>(value: Option<T>) -> OnceLock<T> {
 }
 
 impl Vault {
+    /// Check the source settings needed at startup without creating state,
+    /// connecting to SFTP, starting inference or building an index.
+    /// Call after selecting the source and access profile. Set `authenticated`
+    /// when opening with [`Self::open_authenticated`].
+    pub fn validate_startup(config: &Config, authenticated: bool) -> VaultResult<()> {
+        if config.sftp_location()?.is_some() {
+            ExcludeSet::build(config.exclude_patterns.clone())?;
+            crate::config::source::SftpSettings::from_env()?;
+            return Ok(());
+        }
+        let root = Self::local_root(config, authenticated)?;
+        // Startup creates .obsidian-mcp before resolving machine data. Even a
+        // missing alias can become valid then, so check only existing roots.
+        let machine = match config.mcp_data_dir.as_deref() {
+            Some(path) if path.try_exists()? => Some(path),
+            _ => None,
+        };
+        data::effective_policy(&root, machine, &config.exclude_patterns)?;
+        // Both active and deferred local owners create a coordinator at startup.
+        // Authenticated owners prepare embeddings later for each read policy.
+        #[cfg(has_embeddings)]
+        if config.embeddings && !authenticated {
+            crate::config::embedding_batch_size_from_env().map_err(VaultError::Embedding)?;
+        }
+        Ok(())
+    }
+
+    fn local_root(config: &Config, authenticated: bool) -> VaultResult<fs::VaultRoot> {
+        let root = fs::VaultRoot::open(&config.vault_path)?;
+        Ok(if authenticated {
+            root.restricted_content()
+        } else {
+            root
+        })
+    }
+
     /// Open a vault: validate the path, build the index, and optionally start the watcher.
     pub async fn open(config: &Config) -> VaultResult<Self> {
         Self::open_inner(config, None, true, None).await
@@ -439,12 +475,7 @@ impl Vault {
         if let Some(location) = config.sftp_location()? {
             return Self::open_remote(config, location).await;
         }
-        let filesystem = fs::VaultRoot::open(&config.vault_path)?;
-        let filesystem = if authenticated_config.is_some() {
-            filesystem.restricted_content()
-        } else {
-            filesystem
-        };
+        let filesystem = Self::local_root(config, authenticated_config.is_some())?;
         let root = filesystem.path().to_path_buf();
         let (data, exclude) = data::initialize(
             &filesystem,

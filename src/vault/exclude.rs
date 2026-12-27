@@ -129,10 +129,15 @@ fn ignore_rules(content: &str) -> impl Iterator<Item = (usize, &str)> {
     content
         .lines()
         .enumerate()
-        .filter_map(|(i, line)| ignore_rule(line).map(|rule| (i + 1, rule)))
+        .filter_map(|(i, line)| ignore_rule(line, i == 0).map(|rule| (i + 1, rule)))
 }
 
-pub(super) fn ignore_rule(line: &str) -> Option<&str> {
+pub(super) fn ignore_rule(line: &str, first_line: bool) -> Option<&str> {
+    let line = if first_line {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
     let rule = line.trim();
     (!rule.is_empty() && !rule.starts_with('#')).then_some(rule)
 }
@@ -274,6 +279,18 @@ mod tests {
     }
 
     // ── parse_ignore_lines ──
+
+    #[test]
+    fn ignore_files_strip_one_utf8_bom_only_at_the_start() {
+        assert_eq!(
+            parse_ignore_lines("\u{feff}Archive/\r\n\u{feff}literal.md\n"),
+            ["Archive/", "\u{feff}literal.md"]
+        );
+        assert!(parse_ignore_lines("\u{feff}# comment\n").is_empty());
+        for content in ["\u{feff}\u{feff}note.md", " \u{feff}note.md"] {
+            assert_eq!(parse_ignore_lines(content), ["\u{feff}note.md"]);
+        }
+    }
 
     #[test]
     fn parse_ignore_lines_strips_comments() {

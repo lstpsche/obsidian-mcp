@@ -186,9 +186,9 @@ fn unclaimed_configuration(root: &VaultRoot, vault: &Path) -> VaultResult<Option
 }
 
 fn legacy_ignore_is_empty(reader: impl std::io::BufRead) -> std::io::Result<bool> {
-    for line in reader.split(b'\n') {
+    for (i, line) in reader.split(b'\n').enumerate() {
         // Undecodable legacy config needs the same ownership confirmation as a rule.
-        if !std::str::from_utf8(&line?).is_ok_and(|text| ignore_rule(text).is_none()) {
+        if !std::str::from_utf8(&line?).is_ok_and(|text| ignore_rule(text, i == 0).is_none()) {
             return Ok(false);
         }
     }
@@ -218,13 +218,17 @@ mod tests {
         let machine = tempfile::tempdir().unwrap();
         let portable = vault.path().join(PORTABLE);
         std::fs::create_dir(&portable).unwrap();
-        std::fs::write(portable.join("ignore"), "Archive/\n# local comment\n").unwrap();
+        std::fs::write(
+            portable.join("ignore"),
+            "\u{feff}Archive/\r\n# local comment\r\n",
+        )
+        .unwrap();
         let specific = machine
             .path()
             .join("vaults-v2")
             .join(vault_storage_key(&vault.path().canonicalize().unwrap()));
         std::fs::create_dir_all(&specific).unwrap();
-        std::fs::write(specific.join("ignore"), "Archive/**\nDrafts/\n").unwrap();
+        std::fs::write(specific.join("ignore"), "\u{feff}Drafts/\nArchive/**\n").unwrap();
         let mut config = test_config(vault.path());
         config.mcp_data_dir = Some(machine.path().to_owned());
         config.exclude_patterns = vec!["Drafts/**".into(), "Temp/".into()];
@@ -297,7 +301,11 @@ mod tests {
             .join(vault_slug(&vault.canonicalize().unwrap()));
         std::fs::create_dir_all(old.join("embeddings")).unwrap();
         std::fs::write(old.join("embeddings/embeddings.bin"), "old").unwrap();
-        std::fs::write(old.join("ignore"), "\u{2003}# user comment\r\n\u{a0}\n").unwrap();
+        std::fs::write(
+            old.join("ignore"),
+            "\u{feff}\u{2003}# user comment\r\n\u{a0}\n",
+        )
+        .unwrap();
         let mut config = test_config(&vault);
         config.mcp_data_dir = Some(machine);
         let opened = Vault::open(&config).await.unwrap();
@@ -350,13 +358,16 @@ mod tests {
         let vault = tempfile::tempdir().unwrap();
         let machine = tempfile::tempdir().unwrap();
         let portable = vault.path().join(PORTABLE);
-        std::fs::create_dir(&portable).unwrap();
-        std::fs::write(portable.join("ignore"), "private.md\n").unwrap();
-        std::fs::write(vault.path().join("private.md"), "excluded").unwrap();
         let alias = machine.path().join("alias");
         std::os::unix::fs::symlink(&portable, &alias).unwrap();
         let mut config = test_config(vault.path());
         config.mcp_data_dir = Some(alias);
+        Vault::validate_startup(&config, false).unwrap();
+        assert!(!portable.exists());
+
+        drop(Vault::open(&config).await.unwrap());
+        std::fs::write(portable.join("ignore"), "private.md\n").unwrap();
+        std::fs::write(vault.path().join("private.md"), "excluded").unwrap();
         let opened = Vault::open(&config).await.unwrap();
         assert_eq!(
             opened.mcp_data().unwrap(),

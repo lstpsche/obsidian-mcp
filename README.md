@@ -61,7 +61,7 @@ Indexes update as files change. See the [tool reference](docs/tools.md) for para
 
 ## Common setups
 
-- **Share one server across agents.** Run `obsidian-mcp serve /path/to/vault` and point clients at `http://127.0.0.1:37842/mcp`. See [Clients and transports](docs/clients.md).
+- **Share one server across agents.** Run `obsidian-mcp --http /path/to/vault` once and point clients at `http://127.0.0.1:37842/mcp`. See [Clients and transports](docs/clients.md).
 - **Search by meaning.** Install with an embedding feature and use a local model or any OpenAI-compatible endpoint. See [Semantic search](docs/semantic-search.md).
 - **Use a vault on another machine.** Run `obsidian-mcp sftp://vault-server/home/alice/notes` with your existing OpenSSH setup. See [Remote vaults](docs/remote-vaults.md).
 - **Give assistants different permissions.** Run `obsidian-mcp access setup /path/to/vault`. See [Authenticated clients](docs/access-control.md).
