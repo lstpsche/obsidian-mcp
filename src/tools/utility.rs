@@ -401,6 +401,8 @@ fn launch_uri(uri: &str) -> Result<(), VaultError> {
     tokio::spawn(async move {
         match child.wait().await {
             Ok(status) if status.success() => {}
+            // Explorer may exit with code 1 after handing the URI to its handler.
+            Ok(status) if cfg!(windows) => tracing::debug!(%status, "Explorer URI launcher exited"),
             Ok(status) => tracing::warn!(%status, "Obsidian URI launcher exited unsuccessfully"),
             Err(error) => tracing::warn!(%error, "failed to wait for Obsidian URI launcher"),
         }

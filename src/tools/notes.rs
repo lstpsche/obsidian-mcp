@@ -238,10 +238,7 @@ pub async fn note_read_many(
     vault: &Vault,
     params: NoteReadManyParams,
 ) -> Result<Json<NoteReadManyOutput>, ErrorData> {
-    read_many(vault, params, || false)
-        .await?
-        .map(Json)
-        .ok_or_else(|| ErrorData::internal_error("Unexpected batch read cancellation", None))
+    read_many_checked(vault, params, || Ok(())).await.map(Json)
 }
 
 /// Return None on cancellation, never a partial success. Stop between operations
@@ -249,8 +246,29 @@ pub async fn note_read_many(
 pub(super) async fn read_many(
     vault: &Vault,
     params: NoteReadManyParams,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
 ) -> Result<Option<NoteReadManyOutput>, ErrorData> {
+    let cancelled = is_cancelled.clone();
+    let result = read_many_checked(vault, params, move || {
+        if cancelled() {
+            Err(VaultError::Other("batch read cancelled".into()))
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    // Cancellation during the last read must also suppress a success or error.
+    if is_cancelled() {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
+async fn read_many_checked(
+    vault: &Vault,
+    params: NoteReadManyParams,
+    check: impl Fn() -> Result<(), VaultError> + Clone + Send + 'static,
+) -> Result<NoteReadManyOutput, ErrorData> {
     let max_files = validated_limit(
         params.max_files,
         DEFAULT_MAX_FILES,
@@ -290,14 +308,13 @@ pub(super) async fn read_many(
             paths.into_iter().map(PathBuf::from).collect()
         }
         (None, Some(dir)) => {
-            if is_cancelled() {
-                return Ok(None);
-            }
+            check()?;
             let mut paths = vault
                 .list_regular_files(
                     Path::new(&dir),
                     params.recursive.unwrap_or(false),
                     params.glob.as_deref(),
+                    check.clone(),
                 )
                 .await?;
             paths.retain(|path| {
@@ -314,19 +331,13 @@ pub(super) async fn read_many(
     let mut skipped = Vec::new();
     let mut skipped_count = 0;
     let mut content_bytes = 0;
-    if is_cancelled() {
-        return Ok(None);
-    }
+    check()?;
     let storage = vault.storage().await?;
-    if is_cancelled() {
-        return Ok(None);
-    }
+    check()?;
     let mut batch = storage.read_batch().await?;
     if explicit_paths {
         for candidate in &candidates {
-            if is_cancelled() {
-                return Ok(None);
-            }
+            check()?;
             if vault.is_scoped() {
                 vault.validate_path(candidate).await?;
             } else {
@@ -336,9 +347,7 @@ pub(super) async fn read_many(
     }
 
     for candidate in candidates.iter().take(inspected_count) {
-        if is_cancelled() {
-            return Ok(None);
-        }
+        check()?;
         let remaining_bytes = max_bytes - content_bytes;
         let item = if vault.is_scoped() {
             vault
@@ -386,12 +395,12 @@ pub(super) async fn read_many(
             }),
     );
 
-    Ok(Some(NoteReadManyOutput {
+    Ok(NoteReadManyOutput {
         notes,
         skipped,
         skipped_count,
         content_bytes,
-    }))
+    })
 }
 
 fn validated_limit(
@@ -680,6 +689,10 @@ mod tests {
 
         for params in [
             explicit(),
+            NoteReadManyParams {
+                max_files: Some(1),
+                ..explicit()
+            },
             NoteReadManyParams {
                 dir: Some(String::new()),
                 ..Default::default()

@@ -282,15 +282,16 @@ impl VaultIndex {
 
     /// Only admitted observations contribute to this audience's graph and statistics.
     /// Keep literal links from the source even when their targets cannot be resolved.
-    pub(crate) fn read_view(
+    pub(super) fn read_view<E>(
         filesystem: Option<fs::VaultRoot>,
         exclude: Arc<ExcludeSet>,
-        observations: impl IntoIterator<Item = (OsString, String, FileStat)>,
-    ) -> Self {
+        observations: impl IntoIterator<Item = Result<(OsString, String, FileStat), E>>,
+    ) -> Result<Self, E> {
         let mut view = Self::for_source(Arc::clone(&exclude));
         view.filesystem = filesystem;
         let mut contents = HashMap::new();
-        for (key, content, stat) in observations {
+        for observation in observations {
+            let (key, content, stat) = observation?;
             let path = Path::new(&key);
             match view.update_observation(path, Some(content), stat, &exclude) {
                 Ok(Some(content)) => {
@@ -301,7 +302,7 @@ impl VaultIndex {
             }
         }
         view.read_contents = Some(Arc::new(contents));
-        view
+        Ok(view)
     }
 
     /// Synthesize directories from visible notes. Looking up the requested
@@ -345,7 +346,11 @@ impl VaultIndex {
 
     /// A path filter alone leaves hidden documents in BM25's corpus statistics.
     /// Use the same admitted bytes for lexical indexing as for metadata.
-    pub(super) fn audience_lexical_index(&self) -> VaultResult<super::tantivy_index::TantivyIndex> {
+    pub(super) fn audience_lexical_index(
+        &self,
+        check: impl Fn() -> VaultResult<()>,
+    ) -> VaultResult<super::tantivy_index::TantivyIndex> {
+        check()?;
         let contents = self
             .read_contents
             .as_ref()
@@ -354,11 +359,13 @@ impl VaultIndex {
         let mut paths = self.notes.keys().collect::<Vec<_>>();
         paths.sort_unstable();
         for path in paths {
+            check()?;
             let content = contents
                 .get(path)
                 .ok_or_else(|| VaultError::Other("audience view is missing note content".into()))?;
             builder.add(Path::new(path), &self.notes[path], content)?;
         }
+        check()?;
         builder.finish()
     }
 
@@ -1828,11 +1835,11 @@ mod tests {
                 .unwrap();
         }
         let observation = |path: &str, content: &str| {
-            (
+            Ok::<_, ()>((
                 OsString::from(path),
                 content.to_owned(),
                 observed_stat(content.len()),
-            )
+            ))
         };
         let view = VaultIndex::read_view(
             None,
@@ -1841,7 +1848,8 @@ mod tests {
                 observation("a:b.md", "view #lower"),
                 observation("A:b.md", "view #upper"),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(view.notes().len(), 2);
         assert_eq!(view.get_note(Path::new("a:b.md")).unwrap().tags, ["lower"]);
         assert_eq!(view.get_note(Path::new("A:b.md")).unwrap().tags, ["upper"]);
@@ -1863,7 +1871,8 @@ mod tests {
             None,
             empty_exclude(),
             [observation("A:b.md", "view #upper")],
-        );
+        )
+        .unwrap();
         assert!(filtered.get_note(Path::new("a:b.md")).is_none());
         assert!(filtered.get_note(Path::new("A:b.md")).is_some());
         assert_eq!(filtered.stats().total_notes, 1);

@@ -482,7 +482,7 @@ impl ObsidianMcp {
         Parameters(params): Parameters<notes::NoteReadManyParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
-        match notes::read_many(&self.vault, params, || context.ct.is_cancelled()).await? {
+        match notes::read_many(&self.vault, params, move || context.ct.is_cancelled()).await? {
             Some(batch) => Json(batch).into_call_tool_result(),
             // RMCP suppresses the reply but logs protocol errors before dropping them.
             None => {
@@ -1729,6 +1729,71 @@ mod tests {
                 "output schema must require '{field}'"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_private_catalog_stops_after_the_first_open() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, private_scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scope_id = "slack-t1-dm-u1";
+        let granted = format!("Organize/Work/{scope_id}");
+        let folder = dir.path().join(&granted);
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = "---\nmemory_schema: slack-code/1\nsensitivity: normal\ntenant_id: tenant\n\
+                    star_label: star\nworkspace_id: T1\naudience_kind: dm\naudience_id: U1\n---\nneedle";
+        for name in ["one.md", "two.md"] {
+            std::fs::write(folder.join(name), note).unwrap();
+        }
+        let cancelled = || EXACT_FILE_OPENS.get() > 0;
+        let mut opens = Vec::new();
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config)
+                .await
+                .unwrap()
+                .with_read_scope(private_scope(scope_id, &granted))
+                .unwrap();
+            let batch = || notes::NoteReadManyParams {
+                dir: Some(granted.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                notes::note_read_many(&vault, batch())
+                    .await
+                    .unwrap()
+                    .0
+                    .notes
+                    .len(),
+                2
+            );
+            EXACT_FILE_OPENS.set(0);
+            let result = notes::read_many(&vault, batch(), cancelled).await.unwrap();
+            assert!(result.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+            let text = search::SearchTextParams {
+                query: "needle".into(),
+                ..Default::default()
+            };
+            let result = search::search_text_with_snippets(&vault, text, None, cancelled)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(result.structured_content.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+            let regex = search::SearchRegexParams {
+                pattern: "needle".into(),
+                ..Default::default()
+            };
+            let result = search::search_regex_with_snippets(&vault, regex, None, cancelled)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(result.structured_content.is_none());
+            opens.push(EXACT_FILE_OPENS.take());
+        }
+        assert_eq!(opens, [1; 6]);
     }
 
     #[tokio::test]
