@@ -1041,6 +1041,14 @@ mod tests {
                 query: "/ready OR *^2".into(),
                 ..Default::default()
             },
+            SearchTextParams {
+                query: "private (job)*^2".into(),
+                ..Default::default()
+            },
+            SearchTextParams {
+                query: "private job^2*^2".into(),
+                ..Default::default()
+            },
         ] {
             let error = search_text(&vault, params).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
@@ -1064,6 +1072,7 @@ mod tests {
             "job* NOT\ttest",
             "/job* OR (*)^2",
             "job OR *?test",
+            r#""job enq"*"#,
             r#""job *^2" OR /enqueue"#,
         ] {
             let result = search_text(

@@ -33,7 +33,7 @@ pub const TAGS_BOOST: f32 = 4.0;
 pub const FRONTMATTER_BOOST: f32 = 2.0;
 
 // In Tantivy 0.26 a misplaced word-initial '*' can become a fieldless
-// existence check and panic. Probe only those stars, with the strict grammar.
+// existence check and panic. Probe with the strict grammar.
 // The lenient parser interprets paths like /ready* as incomplete regexes.
 fn invalid_wildcard(input: &str) -> bool {
     use query_grammar::{Delimiter, UserInputLeaf};
@@ -53,11 +53,10 @@ fn invalid_wildcard(input: &str) -> bool {
     let mut probe = String::new();
     let mut start = 0;
     for (offset, _) in input.match_indices('*') {
-        let before = &input[..offset];
-        if !before.is_empty()
-            && !before.ends_with(char::is_whitespace)
-            && !before.ends_with(['(', '+', '-', ':'])
-        {
+        // A star directly after a quoted phrase marks a prefix query.
+        // Otherwise an operand can start even without a separator, for
+        // example immediately after a group, a range or a boost.
+        if input[..offset].ends_with(['\'', '"']) {
             continue;
         }
         // Use ordinary words for the probe. Tag stars before a reserved
@@ -89,16 +88,6 @@ fn invalid_wildcard(input: &str) -> bool {
 // Excluded scores never contribute to ranking. ConstScoreQuery uses the
 // checked DocSet seek and leaves all positive scores intact.
 fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dyn Query>> {
-    fn has_exclusion(ast: &UserInputAst) -> bool {
-        match ast {
-            UserInputAst::Clause(clauses) => clauses
-                .iter()
-                .any(|(op, q)| *op == Some(Occur::MustNot) || has_exclusion(q)),
-            UserInputAst::Boost(child, _) => has_exclusion(child),
-            UserInputAst::Leaf(_) => false,
-        }
-    }
-
     fn uses_positions(query: &dyn Query) -> bool {
         let mut positions = false;
         query.query_terms(&mut |_, needed| positions |= needed);
@@ -108,13 +97,14 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
     fn build(
         parser: &QueryParser,
         ast: UserInputAst,
+        simplify: bool,
         guarded: &mut bool,
     ) -> tantivy::Result<Box<dyn Query>> {
         match ast {
             UserInputAst::Clause(clauses) => {
                 let mut children = Vec::with_capacity(clauses.len());
                 for (occur, clause) in clauses {
-                    let mut child = build(parser, clause, guarded)?;
+                    let mut child = build(parser, clause, simplify, guarded)?;
                     if child.is::<EmptyQuery>() {
                         continue;
                     }
@@ -123,6 +113,17 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
                         *guarded = true;
                         child = Box::new(ConstScoreQuery::new(child, 0.0));
                     }
+                    // Match LogicalAst::simplify. Positive groups with the same
+                    // operator are flattened, including default-field expansions.
+                    // The order of floating-point additions affects close scores.
+                    if simplify
+                        && op != Occur::MustNot
+                        && let Some(group) = child.downcast_ref::<BooleanQuery>()
+                        && group.clauses().iter().all(|(inner, _)| *inner == op)
+                    {
+                        children.extend(group.clauses().iter().map(|(_, q)| (op, q.box_clone())));
+                        continue;
+                    }
                     children.push((op, child));
                 }
                 if children.is_empty() {
@@ -130,8 +131,9 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
                 }
                 Ok(Box::new(BooleanQuery::new(children)))
             }
+            // Tantivy never simplifies the clauses inside a boost.
             UserInputAst::Boost(child, boost) => Ok(Box::new(BoostQuery::new(
-                build(parser, *child, guarded)?,
+                build(parser, *child, false, guarded)?,
                 boost.into_inner() as f32,
             ))),
             leaf => Ok(parser.build_query_from_user_input_ast(leaf)?),
@@ -141,8 +143,6 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
     if invalid_wildcard(input) {
         return Err(QueryParserError::SyntaxError(input.to_owned()).into());
     }
-    // The string parser simplifies nested clauses before scoring. Preserve
-    // that order of addition: small score differences can affect hybrid ranks.
     let query = parser.parse_query(input)?;
     if !input.contains('-') && !input.contains("NOT") {
         return Ok(query);
@@ -153,13 +153,10 @@ fn parse_text_query(parser: &QueryParser, input: &str) -> tantivy::Result<Box<dy
     }
     let ast = query_grammar::parse_query(input)
         .map_err(|_| QueryParserError::SyntaxError(input.to_owned()))?;
-    if !has_exclusion(&ast) {
-        return Ok(query);
-    }
     // Build the filters inside the groups. Compiled boosts have opaque children.
     // Keep native scoring if only positive clauses require positions.
     let mut guarded = false;
-    let filtered = build(parser, ast, &mut guarded)?;
+    let filtered = build(parser, ast, true, &mut guarded)?;
     Ok(if guarded { filtered } else { query })
 }
 
@@ -1117,6 +1114,44 @@ mod tests {
             assert!(!expected.is_empty());
             assert_eq!(
                 index.search(&format!("{input} -draft"), 10).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn excluding_an_absent_phrase_preserves_exact_multifield_scores() {
+        let index = TantivyIndex::empty().unwrap();
+        for (i, body) in [
+            "apple banana",
+            "banana banana apple",
+            "apple grape banana orange",
+            "orange apple",
+            "banana",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = format!("{i}.md");
+            let meta = make_meta(&path, "apple banana", &[], &["banana", body]);
+            index
+                .replace_document(Path::new(&path), &meta, body)
+                .unwrap();
+        }
+        index.flush().unwrap();
+        for input in [
+            "apple banana",
+            "banana apple",
+            "apple banana orange",
+            "(apple banana)^2",
+        ] {
+            let expected = index.search(input, 10).unwrap();
+            assert_eq!(expected.len(), 5);
+            assert_eq!(
+                index
+                    .search(&format!(r#"{input} -"missing phrase""#), 10)
+                    .unwrap(),
                 expected,
                 "{input}"
             );

@@ -256,6 +256,9 @@ impl VaultError {
     /// Only classify invalid arguments at a search boundary. Tantivy's
     /// underlying parser diagnostics may include the full query.
     pub(crate) fn lexical_input_hint(&self) -> Option<&'static str> {
+        if matches!(self, Self::InvalidRegex { .. }) {
+            return Some("Cannot match the search literals. Shorten the query.");
+        }
         matches!(self, Self::Tantivy(tantivy::TantivyError::InvalidArgument(_))).then_some(
             "Invalid indexed search expression. Try plain words, quote a phrase, or use search_regex for literal symbols.",
         )

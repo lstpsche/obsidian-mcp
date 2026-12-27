@@ -24,7 +24,7 @@ use crate::models::{
 };
 
 use super::embeddings::{CosineQuery, NoteEmbeddingEntry};
-use super::search_utils::{compile_query_word_regex, normalize_bm25_scores};
+use super::search_utils::{compile_literal_regex, normalize_bm25_scores};
 use super::source;
 
 pub(crate) type CapturedEntries = HashMap<OsString, Arc<NoteEmbeddingEntry>>;
@@ -550,7 +550,9 @@ fn preview_focus(text: &str, query: &str) -> Option<Range<usize>> {
     // In a literal alternation, prefer an identifier to one of its prefixes.
     terms.sort_unstable_by_key(|term| (Reverse(term.len()), *term));
     terms.dedup();
-    let regex = compile_query_word_regex(&terms.join(" "))?;
+    // Literal focus is optional for semantic hits. Without it, show the
+    // start of the scored passage, including when the terms exceed regex limits.
+    let regex = compile_literal_regex(terms.iter().copied()).ok()??;
     if terms.len() == 1 {
         return regex.find(text).map(|hit| hit.range());
     }

@@ -103,7 +103,7 @@ pub(super) fn compile_ranked_query_regex(
 
     // Tags alone are whitespace-separated facets and bypass the text parser.
     if fields.is_some_and(|fs| fs.iter().all(|f| matches!(f, SearchField::Tags))) {
-        return Ok(compile_query_word_regex(query));
+        return compile_literal_regex(query.split_whitespace());
     }
 
     let ast = parse_query(query).map_err(|_| {
@@ -128,24 +128,26 @@ pub(super) fn compile_ranked_query_regex(
             },
         }
     }
-    Ok(compile_literal_regex(literals.iter().map(String::as_str)))
+    compile_literal_regex(literals.iter().map(String::as_str))
 }
 
-/// Build a case-insensitive regex matching any whitespace-separated word.
-pub(crate) fn compile_query_word_regex(query: &str) -> Option<regex::Regex> {
-    compile_literal_regex(query.split_whitespace())
-}
-
-fn compile_literal_regex<'a>(terms: impl Iterator<Item = &'a str>) -> Option<regex::Regex> {
+pub(super) fn compile_literal_regex<'a>(
+    terms: impl Iterator<Item = &'a str>,
+) -> VaultResult<Option<regex::Regex>> {
     let pattern = terms
         .filter(|text| !text.trim().is_empty())
         .map(regex::escape)
         .collect::<Vec<_>>()
         .join("|");
     if pattern.is_empty() {
-        return None;
+        return Ok(None);
     }
-    regex::Regex::new(&format!("(?i){pattern}")).ok()
+    regex::Regex::new(&format!("(?i){pattern}"))
+        .map(Some)
+        .map_err(|source| VaultError::InvalidRegex {
+            pattern: "search literals".into(),
+            source,
+        })
 }
 
 /// Min-max normalize BM25 scores to `[0, 1]`.
