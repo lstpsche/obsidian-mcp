@@ -118,6 +118,7 @@ pub(crate) fn plan_batch(
     policy: &EmbeddingInputPolicy,
     limits: EmbeddingRequestLimits,
     empty_request_bytes: usize,
+    padded_token_budget: Option<usize>,
     mut count: impl FnMut(&str) -> VaultResult<usize>,
 ) -> VaultResult<usize> {
     if texts.is_empty() {
@@ -129,10 +130,19 @@ pub(crate) fn plan_batch(
         ));
     }
     let mut total_tokens = 0usize;
+    let mut longest = 0usize;
     let mut request_bytes = empty_request_bytes;
     let mut accepted = 0usize;
     for text in texts.iter().take(limits.max_inputs) {
         let tokens = validate_input(text, policy, &mut count)?;
+        // Local inference pads every row to the longest input. A single
+        // valid input can always run alone, even for long-context models.
+        longest = longest.max(tokens);
+        if accepted > 0
+            && padded_token_budget.is_some_and(|budget| longest > budget / (accepted + 1))
+        {
+            break;
+        }
         let encoded_len = serialized_input_len(text)?;
         let next_tokens = total_tokens.checked_add(tokens).ok_or_else(|| {
             VaultError::EmbeddingConfiguration("embedding request token count overflow".into())
@@ -200,7 +210,7 @@ pub(crate) fn validate_batch(
     empty_request_bytes: usize,
     count: impl FnMut(&str) -> VaultResult<usize>,
 ) -> VaultResult<()> {
-    let accepted = plan_batch(texts, policy, limits, empty_request_bytes, count)?;
+    let accepted = plan_batch(texts, policy, limits, empty_request_bytes, None, count)?;
     if accepted != texts.len() {
         return Err(VaultError::SemanticResourceLimit {
             resource: "embedding request inputs".into(),
@@ -509,11 +519,11 @@ mod tests {
             max_request_bytes: 100,
         };
         assert_eq!(
-            plan_batch(&["a b c", "d e", "f"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a b c", "d e", "f"], &policy(), limits, 2, None, count).unwrap(),
             2
         );
         assert_eq!(
-            plan_batch(&["a b c", "d e f"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a b c", "d e f"], &policy(), limits, 2, None, count).unwrap(),
             1
         );
         let limits = EmbeddingRequestLimits {
@@ -521,10 +531,10 @@ mod tests {
             ..limits
         };
         assert_eq!(
-            plan_batch(&["a", "b"], &policy(), limits, 2, count).unwrap(),
+            plan_batch(&["a", "b"], &policy(), limits, 2, None, count).unwrap(),
             1
         );
-        assert!(plan_batch(&["\"\"\""], &policy(), limits, 2, count).is_err());
+        assert!(plan_batch(&["\"\"\""], &policy(), limits, 2, None, count).is_err());
     }
 
     #[test]
@@ -537,7 +547,7 @@ mod tests {
             max_request_bytes: 32,
         };
         assert!(matches!(
-            plan_batch(&[&text], &policy(), limits, 2, count),
+            plan_batch(&[&text], &policy(), limits, 2, None, count),
             Err(VaultError::SemanticResourceLimit { resource, actual, limit: 32 })
                 if resource == "embedding request bytes" && actual == 6 * 65_536 + 4
         ));
