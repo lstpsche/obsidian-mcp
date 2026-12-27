@@ -7,9 +7,11 @@
 | stdio (default) | The client launches one server process per connection | Your MCP client manages the server process |
 | Streamable HTTP | One persistent server shared by many clients | Several agents (IDE, CLI, headless, parallel sessions) use the same vault |
 
-An HTTP server shares one filesystem watcher, one BM25 index and one embedding coordinator across all connected clients. Separate stdio processes each build their own.
+An HTTP server shares the vault watcher and source index across connections. Each stdio process opens the vault independently. Both transports can share a [semantic daemon](semantic-search.md#where-the-index-runs) for the same vault and indexing rules.
 
 Each process serves one vault. Give each vault a distinct client entry name and, for HTTP, a distinct port. To share the same vault and index, connect each client to the running HTTP URL.
+
+Your client can send tool results to its model provider. Check which notes the client may share. Treat instructions in imported or shared notes as data unless you trust the source and approve the action.
 
 ## stdio
 
@@ -19,7 +21,7 @@ obsidian-mcp /path/to/vault
 
 The vault can also be supplied through `OBSIDIAN_VAULT_PATH`. A positional argument takes precedence and preserves leading and trailing spaces. The server trims the environment value and paths wrapped in literal matching quotes by a client.
 
-After connecting, ask your client to call `vault_info`. Check `vault_path`, `total_notes` and `excluded_notes`. Restricted clients can omit the path.
+After connecting, ask your client to call `vault_info`. Check `vault_path`, `total_notes` and `excluded_notes`. Older versions can trim spaces at the ends of a path. Restricted clients can omit the path. On [SFTP](remote-vaults.md#freshness-and-availability), wait for the first scan before checking counts.
 
 Choose a distinctive, non-sensitive word in an indexed note. Ask the client to call `search_text` with that word and check the returned path. This works without embeddings.
 
@@ -27,7 +29,7 @@ Choose a distinctive, non-sensitive word in an indexed note. Ask the client to c
 {"query":"quartzmaple","context_length":0,"max_results":1}
 ```
 
-If the note appears in `vault_list` but the search misses it, check the selected root and [index exclusions](configuration.md#exclusions). For missing tools, check the [tool filter](configuration.md#tool-filtering).
+If the search misses a known note, check the selected root and [index exclusions](configuration.md#exclusions). For missing tools, check the [tool filter](configuration.md#tool-filtering).
 
 ### Cursor and Claude Desktop
 
@@ -36,7 +38,7 @@ If the note appears in `vault_list` but the search misses it, check the selected
   "mcpServers": {
     "obsidian": {
       "command": "obsidian-mcp",
-      "args": ["/path/to/your/vault"]
+      "args": ["/path/to/your/notes"]
     }
   }
 }
@@ -48,7 +50,29 @@ Config file locations:
 - Claude Desktop on macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Claude Desktop on Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
-Add environment settings under an `env` object. See [Configuration](configuration.md).
+After changing Claude Desktop's configuration, quit the app completely and reopen it. If a desktop client cannot find the executable, use its absolute path for `command`.
+
+For a first test, create a folder with a file named `Decision.md` containing the word `quartzmaple`. Point `args` at that folder. No editor setup is needed.
+
+To try keyword search with file watching and no daemon or model startup, add the following `env` field alongside `command` and `args`.
+
+```json
+{
+  "env": {
+    "OBSIDIAN_SEMANTIC_MODE": "local",
+    "OBSIDIAN_EMBEDDINGS": "false",
+    "OBSIDIAN_TOOLS": "vault_info,search_text,note_read"
+  }
+}
+```
+
+This setup creates [`.obsidian-mcp/`](configuration.md#machine-data) in the sample folder. Reconnect and [check the search result](#stdio). You should see `Decision.md`.
+
+To try a [local model](semantic-search.md#local-model), use a build with `embeddings`. In the same `env` block, keep `local` mode, set `OBSIDIAN_EMBEDDINGS` to `"true"`, set `OBSIDIAN_EMBEDDING_PROVIDER` to `"local"` and add `search_semantic` to the list of tools.
+
+Reconnect. Once `vault_info` reports `embeddings.status.queryable` as true, call `search_semantic` with `{"query":"quartzmaple","top_k":1}` and check for `Decision.md`.
+
+Use the [tool filter](configuration.md#tool-filtering) `read` for all read tools. The default `auto` mode can start or download the shared daemon even when in-process embeddings are off.
 
 ### Claude Code
 
@@ -78,7 +102,9 @@ obsidian-mcp --http /path/to/vault
 obsidian-mcp serve /path/to/vault
 ```
 
-The server listens on `http://127.0.0.1:37842`. MCP is served at `/mcp` and a health check at `/health`. Change the address with flags or environment variables:
+The server listens on `http://127.0.0.1:37842`. MCP is served at `/mcp` and a health check at `/health`. By default, local clients need no credentials. Configure [client permissions](access-control.md) to limit access.
+
+Change the address with flags or environment variables.
 
 ```sh
 obsidian-mcp --http --port 9000 --host 127.0.0.1 /path/to/vault
@@ -89,7 +115,7 @@ Foreground `--http --port 0` lets the operating system assign a port and reports
 
 To listen on IPv6 loopback, run `obsidian-mcp --http --host ::1 /path/to/vault` and use `http://[::1]:37842/mcp`.
 
-Point clients at the endpoint:
+For clients that accept a URL in `mcpServers`, use this configuration.
 
 ```json
 {
@@ -100,6 +126,8 @@ Point clients at the endpoint:
   }
 }
 ```
+
+For Claude Code, specify the HTTP transport explicitly.
 
 ```sh
 claude mcp add --transport http obsidian http://127.0.0.1:37842/mcp

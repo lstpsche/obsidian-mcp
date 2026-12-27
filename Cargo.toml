@@ -2,10 +2,10 @@
 name = "obsidian-mcp"
 version = "5.2.1"
 edition = "2024"
-description = "MCP server for Obsidian vaults — direct filesystem access for AI agents"
+description = "MCP server for AI agents to search and edit local or remote Markdown folders"
 license = "MIT"
 repository = "https://github.com/lstpsche/obsidian-mcp"
-keywords = ["mcp", "obsidian", "vault", "ai"]
+keywords = ["mcp", "markdown", "obsidian", "vault", "ai"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

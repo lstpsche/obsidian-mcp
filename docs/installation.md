@@ -42,7 +42,7 @@ Download from [GitHub Releases](https://github.com/lstpsche/obsidian-mcp/release
 
 Release binaries for Linux, Windows and Apple Silicon macOS include both the local and API embedding backends. Intel macOS binaries include the API backend only. Every release archive is smoke-tested on its native target. The ARM64 Linux archives use the Ubuntu 24.04 release runner's glibc and C++ runtime, and Debian 12's system libraries lack symbols required by their bundled ONNX Runtime. To use a remote embedding provider on Debian 12, build locally with `--no-default-features --features embeddings-api`.
 
-Semantic daemon archives are published per target as `obsidian-semanticd-<version>-<target>.tar.gz` (Unix) or `.zip` (Windows), together with `checksums.sha256`.
+The shared daemon ships in a separate `obsidian-semanticd-<version>-<target>.tar.gz` (Unix) or `.zip` (Windows) archive. For manual setup, verify both archives against `checksums.sha256` and put the matching executables in the same directory. To skip daemon startup and downloads, see the [keyword-only client example](clients.md#cursor-and-claude-desktop).
 
 `obsidian-mcp upgrade` does not update release-archive installations. Replace the binaries manually.
 
@@ -77,13 +77,13 @@ For authenticated HTTP, keep the backend on loopback and follow the [remote clie
 
 ## From source
 
-With the repository cloned, install the latest `main`:
+Install the current checkout from the repository root.
 
 ```sh
-./bin/install-edge
+cargo install --locked --path .
 ```
 
-This pulls `main` and runs `cargo install --path . --features embeddings`.
+Use the [same feature flags](#from-cratesio) as for a registry install. On Unix, `./bin/install-edge` first pulls `origin/main` into the current branch with `--ff-only`, then installs from the working tree with `embeddings` (`embeddings-api` on Intel macOS). A failed pull stops the install.
 
 ## Next steps
 

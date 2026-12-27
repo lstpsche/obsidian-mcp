@@ -4,10 +4,12 @@ Local vaults expose 19 tools. [SFTP vaults](remote-vaults.md) expose the same se
 
 All paths are relative to the vault root and use `/` separators.
 
-Check `tools/list` before using an edit option. Tools that can change files reject
-unknown top-level arguments, including on the read actions of `frontmatter` and
-`periodic`. Custom keys inside frontmatter are allowed. Older versions can ignore
-an unsupported option and still perform the edit.
+Before relying on an optional argument, check that the connected server's
+`tools/list` response includes it in that tool's `inputSchema`. Older versions
+can ignore an unsupported option and still perform an edit or search the whole
+vault. Tools that can change files reject unknown top-level arguments, including
+on the read actions of `frontmatter` and `periodic`. Custom keys inside
+frontmatter are allowed.
 
 ## Navigation
 
@@ -123,7 +125,9 @@ In nested mappings, quote keys that YAML would treat as numbers, Booleans or nul
 
 `periodic` reads Obsidian's daily-notes and Periodic Notes plugin configuration, including date formats, folders and templates.
 
-For example, set the daily note format to `YYYY/[Q]Q/YYYY-MM-DD` to group notes by year and quarter. With the folder `Journal`, `2026-04-03` goes to `Journal/2026/Q2/2026-04-03.md`. The list uses the dates in the configured paths and returns the newest first.
+Use `YYYY/[Q]Q/YYYY-MM-DD` to group daily notes by year and quarter. With the folder `Journal`, `2026-04-03` goes to `Journal/2026/Q2/2026-04-03.md`. The list uses the dates in the configured paths and returns the newest first.
+
+Keep the month in calendar dates. With `YYYY-[Q]Q-DD`, April 4 and May 4 share a filename and May 31 can be missing from the list.
 
 Templates can use `{{title}}`, `{{date}}`, `{{date:YYYY-MM-DD}}`, `{{time}}` and `{{time:HH:mm:ss}}`. Date variables use the requested day, which defaults to the server's local day. Time variables use the server's current local clock, including when you create a note for another day. Supply `content` to skip the template.
 
@@ -155,7 +159,9 @@ Budgets count content bytes, not the total MCP response size.
 
 ## Output format
 
-Every tool advertises an object-shaped `outputSchema` and returns matching `structuredContent`, while keeping its text output: Markdown for full note reads, JSON arrays for searches and listings, and confirmation messages for writes. Revision and range reads also emit their typed page as JSON text, so text-only clients see revision and continuation metadata.
+Check for both a JSON-RPC `error` and a tool result with `isError: true` before reading `structuredContent`. An empty `results` array signals a successful search with no hits.
+
+Every tool advertises an object-shaped `outputSchema`. Successful calls return matching `structuredContent` alongside the text output. Full note reads return Markdown, searches and listings return JSON arrays, and writes return confirmation messages. Revision and range reads also emit their typed page as JSON text, so text-only clients see revision and continuation metadata.
 
 Structured results use `content` for text, `results` for collections and `message` for confirmations. `vault_info`, `note_inspect` and `note_read_many` keep their domain-specific fields; `periodic` includes an `action` discriminator.
 

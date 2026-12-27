@@ -864,8 +864,8 @@ impl ServerHandler for ObsidianMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Check tools/list for available Obsidian operations. Use paths relative to \
-                 the vault root with / separators.",
+                "Check tools/list for available operations. Use paths relative to the \
+                 configured Markdown folder (vault) with / separators.",
             )
     }
 }

@@ -1,4 +1,4 @@
-//! Vault layer — pure filesystem operations on an Obsidian vault.
+//! Vault layer for a local or remote folder of Markdown notes.
 //!
 //! Knows nothing about MCP; provides the data model and I/O primitives
 //! that tool handlers delegate to.

@@ -4,11 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "Pulling latest main..."
-if ! git pull --ff-only origin main; then
-  echo "Warning: git pull failed — installing from current local state." >&2
+git pull --ff-only origin main
+
+features=embeddings
+if [[ "$(uname -sm)" == "Darwin x86_64" ]]; then
+  # ONNX Runtime has no prebuilt Intel macOS library.
+  features=embeddings-api
 fi
 
 echo "Installing obsidian-mcp from local source..."
-cargo install --path . --features embeddings
-
-echo "Done. Version: $(obsidian-mcp --version 2>/dev/null || echo 'unknown')"
+cargo install --locked --path . --features "$features"
