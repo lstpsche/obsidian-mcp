@@ -1,7 +1,7 @@
 //! Source-bound semantic ranking and result construction shared by both transports.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::ops::Range;
 #[cfg(test)]
@@ -33,13 +33,29 @@ pub(crate) type CapturedEntries = HashMap<OsString, Arc<NoteEmbeddingEntry>>;
 #[derive(Clone)]
 pub(crate) struct RankedNote {
     pub path: PathBuf,
-    pub score: f32,
-    pub evidence: SemanticEvidence,
-    pub entry: Arc<NoteEmbeddingEntry>,
+    pub(super) score: f32,
+    cosine_similarity: f32,
+    entry: Arc<NoteEmbeddingEntry>,
+    chunk_index: usize,
 }
 
-pub(crate) fn paths(entries: &CapturedEntries) -> HashSet<OsString> {
-    entries.keys().cloned().collect()
+impl RankedNote {
+    pub(crate) fn source_revision(&self) -> &str {
+        &self.entry.source_revision
+    }
+
+    pub(super) fn evidence(&self) -> SemanticEvidence {
+        // The index and its immutable entry come from the same observation.
+        // Copy heading text only when rendering a selected result.
+        let chunk = &self.entry.chunks[self.chunk_index];
+        SemanticEvidence {
+            scope: chunk.scope,
+            cosine_similarity: self.cosine_similarity,
+            range: chunk.range,
+            heading_path: chunk.heading_path.clone(),
+            section_range: chunk.section_range,
+        }
+    }
 }
 
 fn best_note(
@@ -48,7 +64,7 @@ fn best_note(
     query: &CosineQuery<'_>,
 ) -> VaultResult<RankedNote> {
     let mut winner = None;
-    for chunk in &entry.chunks {
+    for (index, chunk) in entry.chunks.iter().enumerate() {
         let score = query.similarity(&chunk.vector);
         if !score.is_finite() {
             return Err(VaultError::Embedding(format!(
@@ -56,34 +72,21 @@ fn best_note(
                 path.display()
             )));
         }
-        if winner.as_ref().is_none_or(|(previous, previous_start)| {
+        if winner.as_ref().is_none_or(|(previous, previous_start, _)| {
             score > *previous || (score == *previous && chunk.range.start_byte < *previous_start)
         }) {
-            winner = Some((score, chunk.range.start_byte));
+            winner = Some((score, chunk.range.start_byte, index));
         }
     }
-    let (score, start) = winner.ok_or_else(|| {
+    let (score, _, chunk_index) = winner.ok_or_else(|| {
         VaultError::Embedding(format!("no complete semantic input for {}", path.display()))
     })?;
-    let chunk = entry
-        .chunks
-        .iter()
-        .find(|chunk| chunk.range.start_byte == start)
-        .ok_or_else(|| {
-            VaultError::Embedding("semantic winner is absent from its observation".into())
-        })?;
-    let evidence = SemanticEvidence {
-        scope: chunk.scope,
-        cosine_similarity: score,
-        range: chunk.range,
-        heading_path: chunk.heading_path.clone(),
-        section_range: chunk.section_range,
-    };
     Ok(RankedNote {
         path,
         score,
-        evidence,
+        cosine_similarity: score,
         entry,
+        chunk_index,
     })
 }
 
@@ -97,6 +100,7 @@ fn finish_ranking(mut hits: Vec<RankedNote>, top_k: usize) -> Vec<RankedNote> {
     if hits.len() > top_k {
         hits.select_nth_unstable_by(top_k, compare);
         hits.truncate(top_k);
+        hits.shrink_to_fit();
     }
     hits.sort_unstable_by(compare);
     hits
@@ -108,10 +112,10 @@ pub(crate) fn rank_semantic(
     top_k: usize,
 ) -> VaultResult<Vec<RankedNote>> {
     let query = CosineQuery::new(query);
-    let hits = entries
-        .into_iter()
-        .map(|(path, entry)| best_note(PathBuf::from(path), entry, &query))
-        .collect::<VaultResult<Vec<_>>>()?;
+    let mut hits = Vec::with_capacity(entries.len());
+    for (path, entry) in entries {
+        hits.push(best_note(PathBuf::from(path), entry, &query)?);
+    }
     Ok(finish_ranking(hits, top_k))
 }
 
@@ -122,6 +126,9 @@ pub(crate) fn rank_hybrid(
     alpha: f32,
     top_k: usize,
 ) -> VaultResult<Vec<RankedNote>> {
+    if !alpha.is_finite() {
+        return Err(VaultError::Embedding("hybrid weight must be finite".into()));
+    }
     let query = CosineQuery::new(query);
     let mut hits = Vec::with_capacity(lexical.len());
     for (path, lexical_score) in normalize_bm25_scores(lexical) {
@@ -132,7 +139,7 @@ pub(crate) fn rank_hybrid(
             ))
         })?;
         let mut hit = best_note(path, Arc::clone(entry), &query)?;
-        hit.score = alpha * lexical_score + (1.0 - alpha) * hit.evidence.cosine_similarity;
+        hit.score = alpha * lexical_score + (1.0 - alpha) * hit.cosine_similarity;
         hits.push(hit);
     }
     Ok(finish_ranking(hits, top_k))
@@ -443,7 +450,8 @@ pub(crate) fn render_snapshot(
     include_content: bool,
 ) -> SemanticNoteResult {
     let mut result = SemanticNoteResult {
-        path: hit.path.clone(),
+        evidence: hit.evidence(),
+        path: hit.path,
         title: hit.entry.title.clone(),
         score: hit.score,
         tags: hit.entry.tags.clone(),
@@ -452,7 +460,6 @@ pub(crate) fn render_snapshot(
         source_revision: hit.entry.source_revision.clone(),
         source_bytes: hit.entry.source_bytes,
         source_status: SourceStatus::Current,
-        evidence: hit.evidence,
         preview: None,
         context_error: None,
     };
@@ -732,13 +739,13 @@ mod tests {
 
     fn capture(notes: Vec<(&str, NoteEmbeddingEntry)>) -> CapturedEntries {
         let mut store = EmbeddingStore::new(2);
-        let mut allowed = HashSet::new();
+        let mut allowed = Vec::new();
         for (name, entry) in notes {
             let path = PathBuf::from(name);
-            allowed.insert(path.as_os_str().to_owned());
+            allowed.push(path.as_os_str().to_owned());
             store.insert_note(path, entry).unwrap();
         }
-        store.capture_entries(&allowed)
+        store.capture_entries(allowed)
     }
 
     #[test]
@@ -759,9 +766,28 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, Path::new("long.md"));
         assert_eq!(hits[1].path, Path::new("short.md"));
-        assert_eq!(hits[0].evidence.range.start_byte, 0);
-        assert_eq!(hits[0].evidence.cosine_similarity, 1.0);
+        let evidence = hits[0].evidence();
+        assert_eq!(evidence.range.start_byte, 0);
+        assert_eq!(evidence.cosine_similarity, 1.0);
         assert!(rank_semantic(captured, &[1.0, 0.0], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn small_semantic_pages_release_space_for_discarded_notes() {
+        let entry = Arc::new(note_entry("ab", &[1, 2], &[[0.0, 1.0], [1.0, 0.0]]));
+        const NOTES: usize = 4096;
+        let captured = (0..NOTES)
+            .map(|n| (OsString::from(format!("{n:04}.md")), Arc::clone(&entry)))
+            .collect();
+        let hits = rank_semantic(captured, &[1.0, 0.0], 3).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].path, Path::new("0002.md"));
+        assert_eq!(hits[2].evidence().range.start_byte, 1);
+        assert!(
+            hits.capacity() < NOTES,
+            "retained {} slots",
+            hits.capacity()
+        );
     }
 
     #[test]
@@ -775,7 +801,7 @@ mod tests {
             let hits = rank_semantic(captured.clone(), &[1.0, 0.0], 2).unwrap();
             assert_eq!(hits[0].path, Path::new("a.md"));
             assert_eq!(hits[1].path, Path::new("m.md"));
-            assert!(hits.iter().all(|hit| hit.evidence.range.start_byte == 0));
+            assert!(hits.iter().all(|hit| hit.evidence().range.start_byte == 0));
         }
     }
 
@@ -1225,9 +1251,10 @@ mod tests {
         ];
         let hits = rank_hybrid(&captured, &lexical, &[1.0, 0.0], 0.25, 2).unwrap();
         assert_eq!(hits[0].path, Path::new("semantic.md"));
-        assert_eq!(hits[0].evidence.cosine_similarity, 1.0);
+        assert_eq!(hits[0].evidence().cosine_similarity, 1.0);
         assert_eq!(hits[0].score, 0.75);
         assert_eq!(hits[1].score, 0.25);
+        assert!(rank_hybrid(&captured, &lexical, &[1.0, 0.0], f32::NAN, 2).is_err());
         let missing = vec![(PathBuf::from("pending.md"), 1.0)];
         assert!(rank_hybrid(&captured, &missing, &[1.0, 0.0], 0.25, 1).is_err());
     }

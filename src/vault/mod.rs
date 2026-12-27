@@ -2753,15 +2753,14 @@ impl Vault {
             }
             return Ok(Vec::new());
         }
-        let allowed = semantic_results::paths(&entries);
         let prefetch = prefetch_count.max(top_k);
         let bm25_hits = match audience {
             Some(view) => view.audience_lexical_index(|| Ok(()))?.search_for_paths(
                 query,
                 prefetch,
-                Some(&allowed),
+                Some(entries.keys()),
             )?,
-            None => tv.search_for_paths(query, prefetch, Some(&allowed))?,
+            None => tv.search_for_paths(query, prefetch, Some(entries.keys()))?,
         };
         if bm25_hits.is_empty() {
             self.require_semantic_catalog()?;
@@ -3342,7 +3341,7 @@ impl Vault {
         Option<Box<VaultIndex>>,
     ) {
         let index = self.read_index();
-        let paths = index.notes().keys().cloned().collect();
+        let paths = index.notes().keys().cloned().collect::<Vec<_>>();
         // Release shared metadata before accessing the semantic store. Only a
         // private view owns freshly checked bytes for hybrid lexical ranking.
         let audience = match index {
@@ -3352,13 +3351,14 @@ impl Vault {
                 None
             }
         };
-        let mut entries = snapshot.capture_entries(&paths);
+        let has_notes = !paths.is_empty();
+        let mut entries = snapshot.capture_entries(paths);
         if let Some(view) = &audience {
             entries.retain(|path, entry| {
                 view.source_revision(Path::new(path)) == Some(entry.source_revision.as_str())
             });
         }
-        (!paths.is_empty(), entries, audience)
+        (has_notes, entries, audience)
     }
 
     fn write_index(&self) -> std::sync::RwLockWriteGuard<'_, VaultIndex> {
@@ -3974,7 +3974,7 @@ mod tests {
                 .unwrap()
                 .query_snapshot()
                 .unwrap()
-                .capture_entries(&HashSet::from([path.as_os_str().to_owned()]))
+                .capture_entries(vec![path.as_os_str().to_owned()])
                 .remove(path.as_os_str())
                 .unwrap()
         };
@@ -6357,12 +6357,11 @@ mod tests {
 
         async fn wait_for_revision(vault: &Vault, expected: &str) {
             let runtime = vault.inner.embedding_runtime.get().unwrap();
-            let paths = std::collections::HashSet::from([OsString::from("policy.md")]);
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     if let Ok(snapshot) = runtime.query_snapshot()
                         && snapshot
-                            .capture_entries(&paths)
+                            .capture_entries(vec!["policy.md".into()])
                             .get(Path::new("policy.md").as_os_str())
                             .is_some_and(|entry| entry.source_revision == expected)
                     {
@@ -6417,10 +6416,11 @@ mod tests {
         let mut hits = query.await.unwrap().unwrap();
         assert_eq!(hits.len(), 1);
         let hit = hits.remove(0);
-        assert_eq!(hit.entry.source_revision, old_revision);
-        assert_eq!(hit.evidence.scope, crate::models::EvidenceScope::Note);
+        assert_eq!(hit.source_revision(), old_revision);
+        let evidence = hit.evidence();
+        assert_eq!(evidence.scope, crate::models::EvidenceScope::Note);
         assert_eq!(
-            hit.evidence.range,
+            evidence.range,
             crate::models::SourceRange {
                 start_byte: 0,
                 end_byte: old_source.len(),

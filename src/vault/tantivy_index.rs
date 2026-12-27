@@ -1,7 +1,7 @@
 //! Tantivy BM25 full-text index: schema, indexing, and search.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -488,14 +488,14 @@ impl TantivyIndex {
     /// Returns `(path, score)` pairs by descending BM25 relevance, then
     /// ascending path spelling for equal scores.
     pub fn search(&self, query: &str, top_k: usize) -> VaultResult<Vec<(PathBuf, f32)>> {
-        self.search_for_paths(query, top_k, None)
+        self.search_for_paths(query, top_k, None::<&[OsString]>)
     }
 
-    pub(crate) fn search_for_paths(
+    pub(crate) fn search_for_paths<'a>(
         &self,
         query: &str,
         top_k: usize,
-        allowed_paths: Option<&HashSet<OsString>>,
+        allowed_paths: Option<impl IntoIterator<Item = &'a OsString>>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if query.is_empty() {
             return Ok(Vec::new());
@@ -505,12 +505,12 @@ impl TantivyIndex {
         self.ranked_paths(&self.reader.searcher(), parsed, top_k, allowed_paths)
     }
 
-    fn ranked_paths(
+    fn ranked_paths<'a>(
         &self,
         searcher: &Searcher,
         query: Box<dyn Query>,
         top_k: usize,
-        allowed_paths: Option<&HashSet<OsString>>,
+        allowed_paths: Option<impl IntoIterator<Item = &'a OsString>>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if top_k == 0 {
             return Ok(Vec::new());
@@ -518,7 +518,7 @@ impl TantivyIndex {
 
         let query: Box<dyn Query> = if let Some(paths) = allowed_paths {
             let terms = paths
-                .iter()
+                .into_iter()
                 .map(|path| Term::from_field_text(self.ts.f_path, &path.to_string_lossy()));
             Box::new(BooleanQuery::intersection(vec![
                 query,
@@ -612,16 +612,16 @@ impl TantivyIndex {
         fuzzy: bool,
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
-        self.search_with_options_for_paths(query, top_k, fuzzy, fields, None)
+        self.search_with_options_for_paths(query, top_k, fuzzy, fields, None::<&[OsString]>)
     }
 
-    pub(crate) fn search_with_options_for_paths(
+    pub(crate) fn search_with_options_for_paths<'a>(
         &self,
         query: &str,
         top_k: usize,
         fuzzy: bool,
         fields: Option<&[SearchField]>,
-        allowed_paths: Option<&HashSet<OsString>>,
+        allowed_paths: Option<impl IntoIterator<Item = &'a OsString>>,
     ) -> VaultResult<Vec<(PathBuf, f32)>> {
         if query.is_empty() || top_k == 0 {
             return Ok(Vec::new());
@@ -778,6 +778,7 @@ fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use crate::models::{FileStat, Heading};
+    use std::collections::HashSet;
     use tantivy::collector::TopDocs;
 
     // ── schema tests ────────────────────────────────────────────────
@@ -977,7 +978,8 @@ mod tests {
                 .step_by(2)
                 .map(OsString::from)
                 .collect::<HashSet<_>>();
-            for scope in [None, Some(&allowed)] {
+            let empty = HashSet::new();
+            for scope in [None, Some(&allowed), Some(&empty)] {
                 let expected = paths
                     .iter()
                     .filter(|path| scope.is_none_or(|set| set.contains(std::ffi::OsStr::new(path))))

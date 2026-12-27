@@ -3002,9 +3002,9 @@ mod tests {
     #[tokio::test]
     #[cfg(has_embeddings)]
     async fn semantic_context_cancellation_and_deadline_leave_launched_reads_healthy() {
-        use crate::models::{EvidenceScope, SemanticEvidence, SourceRange, SourceStatus};
+        use crate::models::{EvidenceScope, SourceRange, SourceStatus};
         use crate::vault::embeddings::{ChunkEmbedding, NoteEmbeddingEntry, prepared_text_hash};
-        use crate::vault::semantic_results::{RankedNote, render_many_source};
+        use crate::vault::semantic_results::{rank_semantic, render_many_source};
 
         for cancel_caller in [false, true] {
             let (mut storage, files, server) = fake_storage(Fault::HeldRead).await;
@@ -3033,18 +3033,10 @@ mod tests {
                     block_kind: None,
                 }],
             });
-            let hit = RankedNote {
-                path: PathBuf::from("note.md"),
-                score: 1.0,
-                entry,
-                evidence: SemanticEvidence {
-                    scope: EvidenceScope::Note,
-                    cosine_similarity: 1.0,
-                    range,
-                    heading_path: Vec::new(),
-                    section_range: None,
-                },
-            };
+            let hit = rank_semantic([("note.md".into(), entry)].into(), &[1.0], 1)
+                .unwrap()
+                .pop()
+                .unwrap();
             if cancel_caller {
                 let owned_storage = storage.clone();
                 let request = tokio::spawn(async move {

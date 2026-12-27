@@ -64,6 +64,21 @@ impl EmbeddingProvider {
     }
 }
 
+fn hybrid_alpha_from_env() -> Result<f32, String> {
+    for name in ["OBSIDIAN_SEMANTIC_ALPHA", "OBSIDIAN_HYBRID_ALPHA"] {
+        if let Some(raw) = optional_env(name)? {
+            return raw
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 1.0))
+                .ok_or_else(|| format!("invalid {name}: expected a finite number"));
+        }
+    }
+    Ok(DEFAULT_HYBRID_ALPHA)
+}
+
 /// Maximum number of notes submitted in one embedding reconciliation batch.
 pub fn embedding_batch_size_from_env() -> Result<usize, String> {
     let raw = optional_env("OBSIDIAN_EMBEDDING_BATCH_SIZE")?;
@@ -180,7 +195,7 @@ pub struct Config {
     pub embeddings: bool,
     /// HuggingFace model name for embeddings (`OBSIDIAN_EMBEDDINGS_MODEL`).
     pub embeddings_model: String,
-    /// Hybrid search alpha: `alpha * BM25 + (1-alpha) * semantic` (`OBSIDIAN_HYBRID_ALPHA`, default `0.25`).
+    /// Hybrid search alpha: `alpha * BM25 + (1-alpha) * semantic` (`OBSIDIAN_SEMANTIC_ALPHA`, default `0.25`).
     /// Clamped to `[0.0, 1.0]`. Lower values give more weight to semantic similarity.
     pub hybrid_alpha: f32,
     /// Embedding backend selection (`OBSIDIAN_EMBEDDING_PROVIDER`).
@@ -526,12 +541,7 @@ impl Config {
             embeddings && cfg!(has_embeddings) && mode != SemanticMode::Daemon,
         )?;
 
-        let hybrid_alpha = std::env::var("OBSIDIAN_SEMANTIC_ALPHA")
-            .ok()
-            .or_else(|| std::env::var("OBSIDIAN_HYBRID_ALPHA").ok())
-            .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(DEFAULT_HYBRID_ALPHA)
-            .clamp(0.0, 1.0);
+        let hybrid_alpha = hybrid_alpha_from_env()?;
 
         let embedding_provider = EmbeddingProvider::from_env()?;
 

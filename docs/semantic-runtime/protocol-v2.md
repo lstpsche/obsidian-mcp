@@ -229,10 +229,9 @@ Response result:
 }
 ```
 
-Send exactly one selector. `index_scope` looks up an already active matching view, while `attachment_id` inspects that live holder. The response may include `last_error`. `ready` means a compatible snapshot is
-queryable; `phase` independently describes reconciliation as `warming`, `ready`,
-or `degraded`. Existing vectors may still need refresh, so `indexed_notes` is not
-a completed-work counter.
+Send exactly one selector. `index_scope` looks up an already active matching view, while `attachment_id` inspects that live holder. The response may include `last_error`.
+
+In both `ensure_vault` and `vault_status`, `ready` means a compatible snapshot can serve queries. The independent `phase` describes reconciliation and checkpoint publication as `warming`, `ready` or `degraded`. It can remain `warming` with `ready: true` and `pending_notes: 0` while a cache save completes. Existing vectors may still need refresh, so `indexed_notes` is not a completed-work counter.
 
 Counters remain note-based: `indexed_notes` counts complete committed note collections, and `pending_notes` counts distinct note paths. A note whose next revision has only some chunks computed remains pending; partial per-note collections are never published. Transient provider failures use the managed queue's backoff. Permanent input/configuration/resource failures remain visibly degraded until a new source generation or corrected owner configuration.
 

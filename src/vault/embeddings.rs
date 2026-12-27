@@ -426,13 +426,15 @@ impl EmbeddingStore {
 
     pub(crate) fn capture_entries(
         &self,
-        allowed: &HashSet<OsString>,
+        allowed: Vec<OsString>,
     ) -> HashMap<OsString, NoteArc<NoteEmbeddingEntry>> {
-        self.embeddings
-            .iter()
-            .filter(|(path, _)| allowed.contains(*path))
-            .map(|(path, entry)| (path.clone(), NoteArc::clone(entry)))
-            .collect()
+        let mut captured = HashMap::with_capacity(allowed.len().min(self.embeddings.len()));
+        for path in allowed {
+            if let Some(entry) = self.embeddings.get(&path) {
+                captured.insert(path, NoteArc::clone(entry));
+            }
+        }
+        captured
     }
 
     #[cfg(test)]
@@ -1995,12 +1997,13 @@ fn embed_batch_api(
 }
 
 // A blocking HTTP client can queue work internally after our provider worker
-// dequeues it. Admit the document again when the transport takes its first bytes.
+// dequeues it. Admit the request again when the transport takes its first bytes.
 #[cfg(feature = "embeddings-api")]
 struct ScopedRequestBody {
     bytes: std::io::Cursor<Vec<u8>>,
     live: Option<Arc<AtomicBool>>,
     authorization: Option<EmbeddingAuthorization>,
+    retry_deadline: Option<std::time::Instant>,
 }
 
 #[cfg(feature = "embeddings-api")]
@@ -2011,6 +2014,12 @@ impl Read for ScopedRequestBody {
         }
         let _permit = document_admission(self.live.as_deref(), self.authorization.as_ref())
             .map_err(std::io::Error::other)?;
+        if self
+            .retry_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         self.bytes.read(buf)
     }
 }
@@ -2105,6 +2114,7 @@ fn embed_batch_api_with_policy(
                 bytes: std::io::Cursor::new(bytes),
                 live: owner_live.cloned(),
                 authorization: authorization.cloned(),
+                retry_deadline,
             };
             request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -2112,6 +2122,11 @@ fn embed_batch_api_with_policy(
         } else {
             request.json(&body)
         };
+        // A policy update can block admission until the caller has timed out.
+        drop(document_admission(
+            owner_live.map(Arc::as_ref),
+            authorization,
+        )?);
         if let Some(deadline) = retry_deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -2122,10 +2137,6 @@ fn embed_batch_api_with_policy(
             // The blocking reader has a per-read timeout. Bound the full document request too.
             request = request.timeout(timeout);
         }
-        drop(document_admission(
-            owner_live.map(Arc::as_ref),
-            authorization,
-        )?);
         attempts += 1;
         let (mut message, retryable, retry_after) = match request.send() {
             Ok(response) => {
@@ -3386,7 +3397,7 @@ mod tests {
     fn captured_entries_survive_complete_generation_replacement() {
         let mut store = EmbeddingStore::new_with_identity(test_identity(3));
         store.insert_note("long.md".into(), passage_note()).unwrap();
-        let captured = store.capture_entries(&HashSet::from([OsString::from("long.md")]));
+        let captured = store.capture_entries(vec!["long.md".into()]);
         let old_revision = captured[std::ffi::OsStr::new("long.md")]
             .source_revision
             .clone();
@@ -4099,6 +4110,63 @@ mod tests {
         }
 
         #[test]
+        fn api_query_expiring_during_authorization_never_reaches_the_provider() {
+            use std::sync::{Mutex, atomic::AtomicUsize};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let model =
+                api_fixture_model(&base, Some(2), std::time::Duration::from_millis(500)).unwrap();
+            let admissions = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Mutex::new(()));
+            let authority = EmbeddingAuthorization::new({
+                let admissions = Arc::clone(&admissions);
+                let gate = Arc::clone(&gate);
+                move |_| {
+                    // Hold the final pre-send check until the caller times out.
+                    if admissions.fetch_add(1, AtomicOrdering::SeqCst) == 1 {
+                        drop(gate.lock().unwrap());
+                    }
+                    Ok(Box::new(()))
+                }
+            });
+            let held = gate.lock().unwrap();
+            let result = model.embed_authorized_query("query body", Some(&authority));
+            drop(held);
+            drop(model); // Join both workers before inspecting the listener.
+
+            assert_eq!(admissions.load(AtomicOrdering::SeqCst), 2);
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+
+        #[test]
+        fn api_query_body_checks_the_deadline_after_first_byte_authorization() {
+            use std::time::{Duration, Instant};
+
+            let deadline = Instant::now() + Duration::from_millis(10);
+            let mut body = ScopedRequestBody {
+                bytes: std::io::Cursor::new(b"query body".to_vec()),
+                live: None,
+                authorization: Some(EmbeddingAuthorization::new(move |_| {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    Ok(Box::new(()))
+                })),
+                retry_deadline: Some(deadline),
+            };
+            let mut received = Vec::new();
+            assert_eq!(
+                body.read_to_end(&mut received).unwrap_err().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+            assert!(received.is_empty());
+        }
+
+        #[test]
         fn api_response_budget_scales_with_the_actual_batch_and_dimension() {
             assert_eq!(
                 api_response_limit(1, None),
@@ -4715,6 +4783,7 @@ mod tests {
                 bytes: std::io::Cursor::new(b"private".to_vec()),
                 live: Some(live),
                 authorization: None,
+                retry_deadline: None,
             };
             let mut received = Vec::new();
             assert!(body.read_to_end(&mut received).is_err());
@@ -4723,6 +4792,7 @@ mod tests {
                 bytes: std::io::Cursor::new(b"private".to_vec()),
                 live: Some(Arc::new(AtomicBool::new(true))),
                 authorization: Some(authority),
+                retry_deadline: None,
             };
             assert!(body.read_to_end(&mut received).is_err());
             assert!(received.is_empty());

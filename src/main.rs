@@ -700,10 +700,11 @@ fn print_help() {
              OBSIDIAN_LOG_LEVEL      Tracing log level              [default: info]\n    \
              OBSIDIAN_TANTIVY        Enable BM25 full-text index    [default: true]\n    \
              OBSIDIAN_SEMANTIC_MODE  Owner: auto | daemon | local   [default: auto]\n    \
+             OBSIDIAN_SEMANTIC_CONNECT_TIMEOUT_MS Whole daemon call in ms [default: 2000]\n    \
              OBSIDIAN_SEMANTIC_MODEL    Daemon model               [default: BAAI/bge-small-en-v1.5]\n    \
              OBSIDIAN_EMBEDDINGS     Enable in-process embeddings   [default: false]\n    \
              OBSIDIAN_EMBEDDINGS_MODEL  In-process model           [default: BAAI/bge-small-en-v1.5]\n    \
-             OBSIDIAN_HYBRID_ALPHA   BM25/semantic blend weight     [default: 0.25]\n    \
+             OBSIDIAN_SEMANTIC_ALPHA BM25/semantic blend weight     [default: 0.25]\n    \
              OBSIDIAN_EMBEDDING_PROVIDER  Backend: local | api      [default: infer from features]\n    \
              OBSIDIAN_EMBEDDING_API_KEY   API auth key              (or OPENAI_API_KEY)\n    \
              OBSIDIAN_EMBEDDING_API_BASE  API base URL              [default: https://api.openai.com/v1]\n    \

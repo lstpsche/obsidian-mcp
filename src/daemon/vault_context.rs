@@ -182,7 +182,7 @@ impl VaultContext {
         let allowed = allowed_paths.map(|paths| {
             paths
                 .iter()
-                .map(std::ffi::OsString::from)
+                .map(std::ffi::OsStr::new)
                 .collect::<std::collections::HashSet<_>>()
         });
         let current_paths = self
@@ -194,12 +194,12 @@ impl VaultContext {
             .filter(|path| {
                 allowed
                     .as_ref()
-                    .is_none_or(|allowed| allowed.contains(*path))
+                    .is_none_or(|allowed| allowed.contains(path.as_os_str()))
             })
             .cloned()
             .collect();
         let snapshot = self.embedding_runtime.query_snapshot()?;
-        let entries = snapshot.capture_entries(&current_paths);
+        let entries = snapshot.capture_entries(current_paths);
         Ok((snapshot, entries))
     }
 
@@ -252,10 +252,9 @@ impl VaultContext {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let allowed = crate::vault::semantic_results::paths(&entries);
-        let lexical = self
-            .tantivy
-            .search_for_paths(query, prefetch.max(top_k), Some(&allowed))?;
+        let lexical =
+            self.tantivy
+                .search_for_paths(query, prefetch.max(top_k), Some(entries.keys()))?;
         if lexical.is_empty() {
             return Ok(Vec::new());
         }

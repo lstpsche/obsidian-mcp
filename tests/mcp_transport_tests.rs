@@ -211,6 +211,11 @@ async fn invalid_settings_refuse_startup_without_echoing_values() {
             OsStr::new("test-secret,!note_write"),
             "tool list",
         ),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("NaN"), "finite"),
+        ("OBSIDIAN_SEMANTIC_ALPHA", OsStr::new("1e40"), "finite"),
+        ("OBSIDIAN_HYBRID_ALPHA", OsStr::new("test-secret"), "finite"),
+        #[cfg(unix)]
+        ("OBSIDIAN_SEMANTIC_ALPHA", invalid_text, "UTF-8"),
         #[cfg(unix)]
         ("OBSIDIAN_TOOLS", invalid_text, "UTF-8"),
         #[cfg(unix)]
@@ -238,6 +243,17 @@ async fn invalid_settings_refuse_startup_without_echoing_values() {
         assert!(!stderr.contains("test-secret"));
         assert!(!vault.path().join(".obsidian-mcp").exists());
     }
+}
+
+#[tokio::test]
+async fn semantic_alpha_takes_precedence_over_a_malformed_legacy_value() {
+    let vault = temporary_vault();
+    let mut command = server_command(&vault);
+    command
+        .env("OBSIDIAN_SEMANTIC_ALPHA", "0.5")
+        .env("OBSIDIAN_HYBRID_ALPHA", "invalid");
+    let responses = exchange_stdio(command, &legacy_stdio_messages(), false).await;
+    assert_legacy_stdio_results(&responses);
 }
 
 #[tokio::test]
