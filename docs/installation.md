@@ -83,7 +83,9 @@ Install the current checkout from the repository root.
 cargo install --locked --path .
 ```
 
-Use the [same feature flags](#from-cratesio) as for a registry install. On Unix, `./bin/install-edge` first pulls `origin/main` into the current branch with `--ff-only`, then installs from the working tree with `embeddings` (`embeddings-api` on Intel macOS). A failed pull stops the install.
+Use the [same feature flags](#from-cratesio) as for a registry install. On Unix, `./bin/install-edge` first pulls `origin/main` into the current branch with `--ff-only`, then installs from the working tree. A failed pull stops the install.
+
+The script selects `embeddings-api` for Intel macOS and `embeddings` for other targets. It uses `CARGO_BUILD_TARGET` or the Rust compiler's host platform. If a Cargo configuration file sets a different target, set `CARGO_BUILD_TARGET` explicitly or use the Cargo command above with your chosen features.
 
 ## Next steps
 

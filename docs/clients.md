@@ -33,42 +33,37 @@ If the search misses a known note, check the selected root and [index exclusions
 
 ### Cursor and Claude Desktop
 
+For a first test, create a folder with a file named `Decision.md` containing the word `quartzmaple`. Replace the path in `args` with that folder's absolute path. This example enables three read tools and file watching. It creates [`.obsidian-mcp/`](configuration.md#machine-data) in the sample folder and starts no daemon or model.
+
 ```json
 {
   "mcpServers": {
     "obsidian": {
       "command": "obsidian-mcp",
-      "args": ["/path/to/your/notes"]
+      "args": ["/path/to/your/notes"],
+      "env": {
+        "OBSIDIAN_SEMANTIC_MODE": "local",
+        "OBSIDIAN_EMBEDDINGS": "false",
+        "OBSIDIAN_TOOLS": "vault_info,search_text,note_read"
+      }
     }
   }
 }
 ```
 
-Config file locations:
+Save the configuration in your client's file.
 
 - Cursor: `~/.cursor/mcp.json`
 - Claude Desktop on macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Claude Desktop on Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
-After changing Claude Desktop's configuration, quit the app completely and reopen it. If a desktop client cannot find the executable, use its absolute path for `command`.
+Reconnect and [check the search result](#stdio). You should see `Decision.md`. In Claude Desktop, quit the app completely and reopen it after each change. If a desktop client cannot find the executable, use its absolute path for `command`.
 
-For a first test, create a folder with a file named `Decision.md` containing the word `quartzmaple`. Point `args` at that folder. No editor setup is needed.
+To try a [local model](semantic-search.md#local-model), use a build with `embeddings`. In the same `env` block, keep `local` mode and make these changes.
 
-To try keyword search with file watching and no daemon or model startup, add the following `env` field alongside `command` and `args`.
-
-```json
-{
-  "env": {
-    "OBSIDIAN_SEMANTIC_MODE": "local",
-    "OBSIDIAN_EMBEDDINGS": "false",
-    "OBSIDIAN_TOOLS": "vault_info,search_text,note_read"
-  }
-}
-```
-
-This setup creates [`.obsidian-mcp/`](configuration.md#machine-data) in the sample folder. Reconnect and [check the search result](#stdio). You should see `Decision.md`.
-
-To try a [local model](semantic-search.md#local-model), use a build with `embeddings`. In the same `env` block, keep `local` mode, set `OBSIDIAN_EMBEDDINGS` to `"true"`, set `OBSIDIAN_EMBEDDING_PROVIDER` to `"local"` and add `search_semantic` to the list of tools.
+- Set `OBSIDIAN_EMBEDDINGS` to `"true"` and `OBSIDIAN_EMBEDDING_PROVIDER` to `"local"`.
+- Set `FASTEMBED_CACHE_DIR` to an absolute path to a writable folder outside your notes. If `HF_HOME` is set, [it takes precedence](configuration.md#embeddings) and must also be writable.
+- Add `search_semantic` to the list of tools.
 
 Reconnect. Once `vault_info` reports `embeddings.status.queryable` as true, call `search_semantic` with `{"query":"quartzmaple","top_k":1}` and check for `Decision.md`.
 

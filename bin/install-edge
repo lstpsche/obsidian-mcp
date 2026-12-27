@@ -6,8 +6,13 @@ cd "$(dirname "$0")/.."
 echo "Pulling latest main..."
 git pull --ff-only origin main
 
+target=${CARGO_BUILD_TARGET:-host-tuple}
+if [[ "$target" == host-tuple ]]; then
+  target=$("${RUSTC:-rustc}" --print host-tuple)
+fi
+
 features=embeddings
-if [[ "$(uname -sm)" == "Darwin x86_64" ]]; then
+if [[ "$target" == x86_64-apple-darwin ]]; then
   # ONNX Runtime has no prebuilt Intel macOS library.
   features=embeddings-api
 fi

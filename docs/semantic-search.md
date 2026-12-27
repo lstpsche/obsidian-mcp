@@ -26,13 +26,17 @@ OBSIDIAN_EMBEDDING_PROVIDER=local \
 obsidian-mcp /path/to/your/notes
 ```
 
-Model files download on first use. If different clients start the server in different working directories, set an absolute [model cache path](configuration.md#embeddings) to reuse the download. Check [indexing progress](#indexing-progress) with `vault_info`.
+Model files download on first use. For desktop clients, set the [model cache path](configuration.md#embeddings) to an absolute path to a writable folder. A client can start the server in a [working directory](https://modelcontextprotocol.io/docs/tools/debugging#working-directory) where it cannot save files. Use the same path across clients to reuse the download. Check [indexing progress](#indexing-progress) with `vault_info`.
 
 For notes and questions in different languages, try `intfloat/multilingual-e5-small`.
 Set `OBSIDIAN_SEMANTIC_MODEL` for the shared daemon or `OBSIDIAN_EMBEDDINGS_MODEL`
 for in-process indexing. Restart the process that owns the index and allow time to
 rebuild it. Use `search_semantic` for cross-language queries. Hybrid search first
 requires a keyword match, which a translation can miss.
+
+The local backend passes text to E5 without the `query: ` and `passage: ` prefixes
+recommended in the [model guide](https://huggingface.co/intfloat/multilingual-e5-small#faq).
+Check a few known results before switching models.
 
 ### API endpoint
 
