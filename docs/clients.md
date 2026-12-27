@@ -19,6 +19,16 @@ obsidian-mcp /path/to/vault
 
 The vault can also be supplied through `OBSIDIAN_VAULT_PATH`. A positional argument takes precedence.
 
+After connecting, ask your client to call `vault_info`. Check `vault_path`, `total_notes` and `excluded_notes`. Restricted clients can omit the path.
+
+Choose a distinctive, non-sensitive word in an indexed note. Ask the client to call `search_text` with that word and check the returned path. This works without embeddings.
+
+```json
+{"query":"quartzmaple","context_length":0,"max_results":1}
+```
+
+If the note appears in `vault_list` but the search misses it, check the selected root and [index exclusions](configuration.md#exclusions). For missing tools, check the [tool filter](configuration.md#tool-filtering).
+
 ### Cursor and Claude Desktop
 
 ```json

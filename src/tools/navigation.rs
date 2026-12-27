@@ -14,6 +14,7 @@ use crate::vault::Vault;
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct VaultListParams {
     /// Directory path relative to vault root. Omit or leave empty for vault root.
+    #[serde(alias = "dir")]
     pub path: Option<String>,
     /// List files recursively through subdirectories. Defaults to false. Only used in list mode.
     pub recursive: Option<bool>,

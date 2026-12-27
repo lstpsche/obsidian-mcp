@@ -136,6 +136,8 @@ async fn read_search_matches(
     mut snippets: SnippetBudget,
     reservation: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> VaultResult<Vec<SearchMatch>> {
+    // Admission may have waited for buffers. Once sent, finish the whole read.
+    snippets.check_cancelled()?;
     let read = match max_bytes {
         Some(max_bytes) => batch.read_exact_bounded(path, max_bytes).await,
         None => batch.read_observed(path).await,
@@ -2365,7 +2367,7 @@ impl Vault {
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
         self.search_with_reconciliation(|| {
-            self.search_text_once(query, snippets, max_results, fuzzy, fields)
+            self.search_text_once(query, snippets.clone(), max_results, fuzzy, fields)
         })
         .await
     }
@@ -2378,6 +2380,7 @@ impl Vault {
         fuzzy: bool,
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if let Some(tv) = self.selected_tantivy() {
             return self
@@ -2420,7 +2423,7 @@ impl Vault {
         snippets: SnippetBudget,
         limit: Option<usize>,
     ) -> VaultResult<Vec<SearchResult>> {
-        self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets, limit))
+        self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets.clone(), limit))
             .await
     }
 
@@ -2430,6 +2433,7 @@ impl Vault {
         snippets: SnippetBudget,
         limit: Option<usize>,
     ) -> VaultResult<Vec<SearchResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if pattern.len() > 1000 {
             return Err(VaultError::InvalidRegex {
@@ -3025,6 +3029,7 @@ impl Vault {
             return source_work(move || {
                 hits.into_iter()
                     .map(|(path, score)| {
+                        snippets.check_cancelled()?;
                         let source = sources
                             .get(path.as_os_str())
                             .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
@@ -3084,6 +3089,7 @@ impl Vault {
                 let mut results = Vec::new();
                 let mut matched = 0usize;
                 for path in paths {
+                    snippets.check_cancelled()?;
                     let content = match if vault.is_authenticated() {
                         vault.read_access_indexed_native(&path)
                     } else {
@@ -3108,6 +3114,7 @@ impl Vault {
             })
             .await;
         }
+        snippets.check_cancelled()?;
         let batch = source.observe_batch(&paths).await?;
         let remote = source.is_remote();
         let candidates = {
@@ -3141,9 +3148,11 @@ impl Vault {
         };
         let (first, rest) = candidates.split_at(initial);
         for chunk in std::iter::once(first).chain(rest.chunks(width)) {
+            snippets.check_cancelled()?;
             let reads = stream::iter(chunk.iter().cloned().map(|(path, bytes)| {
                 let budget = Arc::clone(&self.inner.source_buffers);
                 let regex = regex.clone();
+                let snippets = snippets.clone();
                 let batch = &batch;
                 async move {
                     let reservation = if remote {
@@ -3173,10 +3182,11 @@ impl Vault {
                 }
             }))
             .buffered(width);
-            // Finish every launched read before returning for an ordinary limit.
+            // Drain every launched read even on cancellation or an ordinary limit.
             // Dropping dispatched protocol requests would invalidate the session.
             let reads = reads.collect::<Vec<_>>().await;
             for ((path, _), result) in chunk.iter().zip(reads) {
+                snippets.check_cancelled()?;
                 let matches = if listing_bound_exceeded(&result) {
                     let reservation = Arc::clone(&self.inner.source_buffers)
                         .acquire_many_owned((storage::sftp::MAX_READ_BYTES / 1024) as u32)
@@ -3192,7 +3202,7 @@ impl Vault {
                         path,
                         Some(storage::sftp::MAX_READ_BYTES),
                         regex.clone(),
-                        snippets,
+                        snippets.clone(),
                         Some(reservation),
                     )
                     .await?

@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::process::Stdio;
 
 use rmcp::model::CallToolResult;
 use schemars::JsonSchema;
@@ -305,7 +306,7 @@ pub async fn vault_info(
 pub struct OpenInObsidianParams {
     /// Note path relative to vault root.
     pub path: String,
-    /// Open in a new split pane (requires Obsidian Advanced URI plugin).
+    /// Ask Obsidian to open the note in a new tab group.
     #[serde(default)]
     pub new_leaf: bool,
 }
@@ -331,14 +332,16 @@ pub async fn open_in_obsidian(
     }
     let requested_path = Path::new(&params.path);
     let uri_path = match vault.canonical_existing_relative_path(requested_path).await {
-        Ok(path) => path.to_string_lossy().into_owned(),
+        Ok(path) => path,
         Err(VaultError::NoteNotFound(_)) => {
             vault.validate_path(requested_path).await?;
-            params.path.clone()
+            requested_path.to_owned()
         }
         Err(err) => return Err(err.into()),
     };
 
+    let uri_path = crate::vault::path::logical_separators(&uri_path);
+    let uri_path = uri_path.to_string_lossy();
     let vault_name = vault
         .root()
         .file_name()
@@ -352,19 +355,19 @@ pub async fn open_in_obsidian(
     );
 
     if params.new_leaf {
-        uri.push_str("&openmode=split");
+        uri.push_str("&paneType=split");
     }
 
     launch_uri(&uri)?;
 
-    super::output::message(format!("Opened {} in Obsidian", uri_path))
+    super::output::message(format!("Requested that Obsidian open {uri_path}"))
 }
 
 /// Percent-encode a string for use in URI query parameters.
 fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
@@ -375,21 +378,34 @@ fn percent_encode(input: &str) -> String {
 
 /// Launch a URI using the platform's default handler.
 fn launch_uri(uri: &str) -> Result<(), VaultError> {
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(uri).spawn()
+    let launcher = if cfg!(target_os = "macos") {
+        "open"
     } else if cfg!(target_os = "linux") {
-        std::process::Command::new("xdg-open").arg(uri).spawn()
+        "xdg-open"
     } else if cfg!(target_os = "windows") {
-        std::process::Command::new("explorer").arg(uri).spawn()
+        "explorer"
     } else {
         return Err(VaultError::Other(
             "unsupported platform for opening URIs".into(),
         ));
     };
 
-    result
-        .map(|_| ())
-        .map_err(|e| VaultError::Other(format!("failed to launch Obsidian URI: {e}")))
+    let mut child = tokio::process::Command::new(launcher)
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| VaultError::Other(format!("failed to launch Obsidian URI: {e}")))?;
+    // xdg-open can stay alive for the lifetime of the desktop application.
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!(%status, "Obsidian URI launcher exited unsuccessfully"),
+            Err(error) => tracing::warn!(%error, "failed to wait for Obsidian URI launcher"),
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -710,12 +726,12 @@ mod tests {
     #[test]
     fn percent_encode_preserves_safe_chars() {
         assert_eq!(percent_encode("hello"), "hello");
-        assert_eq!(percent_encode("path/to/note"), "path/to/note");
         assert_eq!(percent_encode("my-note_v2.md"), "my-note_v2.md");
     }
 
     #[test]
     fn percent_encode_encodes_special_chars() {
+        assert_eq!(percent_encode("path/to/note"), "path%2Fto%2Fnote");
         assert_eq!(percent_encode("hello world"), "hello%20world");
         assert_eq!(percent_encode("a&b=c"), "a%26b%3Dc");
         assert_eq!(percent_encode("100%"), "100%25");

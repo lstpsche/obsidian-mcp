@@ -1,14 +1,14 @@
 //! Text, regex, tag, and frontmatter search tools across vault notes.
 
-use rmcp::model::{CallToolResult, ErrorCode};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorCode};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 #[cfg(all(test, any(unix, has_embeddings)))]
 use crate::config::SemanticMode;
 use crate::daemon::protocol;
-use crate::error::VaultError;
-use crate::models::SearchField;
+use crate::error::{VaultError, VaultResult};
+use crate::models::{SearchField, SearchResult};
 use crate::vault::Vault;
 use crate::vault::search_utils::SnippetBudget;
 
@@ -44,12 +44,31 @@ fn snippet_budget(
     ))
 }
 
+fn lexical_result(
+    snippets: &SnippetBudget,
+    result: VaultResult<Vec<SearchResult>>,
+) -> Result<CallToolResult, rmcp::ErrorData> {
+    // RMCP suppresses a cancelled reply. Report a failed invocation without
+    // serializing partial results or logging a protocol error.
+    if snippets.is_cancelled() {
+        return Ok(CallToolResult::error(vec![ContentBlock::text(
+            "Search cancelled",
+        )]));
+    }
+    let hits = result.map_err(|error| match error.lexical_input_hint() {
+        Some(hint) => rmcp::ErrorData::invalid_params(hint, None),
+        None => error.into(),
+    })?;
+    super::output::results(hits)
+}
+
 // ── search_text ─────────────────────────────────────────────────────
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct SearchTextParams {
-    /// Natural-language search query. Supports stemming (e.g. "program"
-    /// matches "programming"). Results are ranked by BM25 relevance.
+    /// Use a few keywords or an indexed expression such as `cache AND expiry`.
+    /// Apostrophes, parentheses and colons can change or invalidate the expression.
+    /// Without the index, the whole query is a literal substring.
     pub query: String,
     /// Characters of context around each match (default: 100).
     #[serde(default)]
@@ -57,10 +76,10 @@ pub struct SearchTextParams {
     /// Maximum number of file results to return (default: 20).
     #[serde(default)]
     pub max_results: Option<usize>,
-    /// Enable fuzzy matching with edit distance 1 (tolerates typos). Default: false.
+    /// Allow one edit in indexed text terms. Ignored for literal search. Default: false.
     #[serde(default)]
     pub fuzzy: Option<bool>,
-    /// Restrict search to specific note fields. Default: all fields.
+    /// Default fields for unqualified indexed terms. Ignored for literal search.
     /// Allowed values: `title`, `headings`, `tags`, `body`, `frontmatter`.
     #[serde(default)]
     pub fields: Option<Vec<SearchField>>,
@@ -70,27 +89,25 @@ pub async fn search_text(
     vault: &Vault,
     params: SearchTextParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    search_text_with_snippets(vault, params, None).await
+    search_text_with_snippets(vault, params, None, || false).await
 }
 
 pub(super) async fn search_text_with_snippets(
     vault: &Vault,
     params: SearchTextParams,
     max_matches_per_file: Option<usize>,
+    is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let snippets = snippet_budget(params.context_length, max_matches_per_file)?;
+    let snippets =
+        snippet_budget(params.context_length, max_matches_per_file)?.cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
     let fuzzy = params.fuzzy.unwrap_or(false);
 
     let fields = params.fields.as_deref();
     let results = vault
-        .search_text_with_limit(&params.query, snippets, max_results, fuzzy, fields)
-        .await
-        .map_err(|error| match error.lexical_input_hint() {
-            Some(hint) => rmcp::ErrorData::invalid_params(hint, None),
-            None => error.into(),
-        })?;
-    super::output::results(results)
+        .search_text_with_limit(&params.query, snippets.clone(), max_results, fuzzy, fields)
+        .await;
+    lexical_result(&snippets, results)
 }
 
 // ── search_regex ────────────────────────────────────────────────────
@@ -111,21 +128,23 @@ pub async fn search_regex(
     vault: &Vault,
     params: SearchRegexParams,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    search_regex_with_snippets(vault, params, None).await
+    search_regex_with_snippets(vault, params, None, || false).await
 }
 
 pub(super) async fn search_regex_with_snippets(
     vault: &Vault,
     params: SearchRegexParams,
     max_matches_per_file: Option<usize>,
+    is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let snippets = snippet_budget(params.context_length, max_matches_per_file)?;
+    let snippets =
+        snippet_budget(params.context_length, max_matches_per_file)?.cancel_if(is_cancelled);
     let max_results = params.max_results.unwrap_or(20).min(MAX_RESULTS_CAP);
 
     let results = vault
-        .search_regex_with_limit(&params.pattern, snippets, max_results)
-        .await?;
-    super::output::results(results)
+        .search_regex_with_limit(&params.pattern, snippets.clone(), max_results)
+        .await;
+    lexical_result(&snippets, results)
 }
 
 // ── search_metadata ─────────────────────────────────────────────────
@@ -274,8 +293,8 @@ pub struct SearchSemanticParams {
     /// Natural-language query for semantic search. Does not require exact
     /// keyword matches — conceptually similar notes are returned.
     pub query: String,
-    /// Number of results to return (default: 10).
-    #[serde(default)]
+    /// Number of notes to return (default: 10). Use top_k or max_results, never both.
+    #[serde(default, alias = "max_results")]
     pub top_k: Option<usize>,
     /// If true, include the full note content in each result. Default: false.
     #[serde(default)]
@@ -1130,6 +1149,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_search_stops_between_files_even_without_a_match() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, test_config};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["first.md", "second.md"] {
+            std::fs::write(dir.path().join(name), "needle").unwrap();
+        }
+        let cancelled = || EXACT_FILE_OPENS.get() > 0;
+        for ranked in [false, true] {
+            let mut config = test_config(dir.path());
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            for regex in [false, true] {
+                EXACT_FILE_OPENS.set(0);
+                let result = if regex {
+                    let params = SearchRegexParams {
+                        pattern: "absent".into(),
+                        ..Default::default()
+                    };
+                    search_regex_with_snippets(&vault, params, None, cancelled).await
+                } else {
+                    let params = SearchTextParams {
+                        query: "needle".into(),
+                        ..Default::default()
+                    };
+                    search_text_with_snippets(&vault, params, None, cancelled).await
+                }
+                .unwrap();
+                assert_eq!(EXACT_FILE_OPENS.get(), 1);
+                assert_eq!(result.is_error, Some(true));
+                assert!(result.structured_content.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn file_limits_bound_search_reads_and_preserve_matches() {
         use crate::test_helpers::{EXACT_FILE_OPENS, test_config};
         let dir = tempfile::tempdir().unwrap();
@@ -1193,7 +1247,7 @@ mod tests {
             let snippets = SnippetBudget::bounded(10, None);
             EXACT_FILE_OPENS.set(0);
             let hits = vault
-                .search_text_with_limit("needle", no_context, 1, false, None)
+                .search_text_with_limit("needle", no_context.clone(), 1, false, None)
                 .await
                 .unwrap();
             assert_eq!(hits.len(), 1);
@@ -1202,14 +1256,14 @@ mod tests {
             EXACT_FILE_OPENS.set(0);
             assert!(
                 vault
-                    .search_regex_with_limit("[", snippets, 0)
+                    .search_regex_with_limit("[", snippets.clone(), 0)
                     .await
                     .is_err()
             );
             if ranked {
                 assert!(
                     vault
-                        .search_text_with_limit("\"", snippets, 0, false, None)
+                        .search_text_with_limit("\"", snippets.clone(), 0, false, None)
                         .await
                         .is_err()
                 );
@@ -1720,6 +1774,21 @@ mod tests {
         assert!(params.alpha.is_none());
         assert!(params.lexical_prefetch.is_none());
         assert!(params.top_k.is_none());
+    }
+
+    #[test]
+    fn semantic_search_accepts_one_result_limit() {
+        for field in ["top_k", "max_results"] {
+            let params: SearchSemanticParams =
+                serde_json::from_value(serde_json::json!({"query":"test", (field):5})).unwrap();
+            assert_eq!(params.top_k, Some(5));
+        }
+        for args in [
+            serde_json::json!({"query":"test","top_k":5,"max_results":3}),
+            serde_json::json!({"query":"test","max_results":-1}),
+        ] {
+            assert!(serde_json::from_value::<SearchSemanticParams>(args).is_err());
+        }
     }
 
     #[test]

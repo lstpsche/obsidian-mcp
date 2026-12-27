@@ -2032,6 +2032,15 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
             .unwrap()
             .contains("delegated-response-marker")
     );
+    let response = captured
+        .server
+        .call(
+            "editor",
+            "note_write",
+            json!({"path":"Shared/visible-path-marker.md","content":"invalid-edit-body","dry_run":true}),
+        )
+        .await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
     let session = captured.server.initialize("reader").await;
     let notification = captured.server.client
         .post(format!("{}/mcp", captured.server.url))
@@ -2088,6 +2097,11 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
     }
     let stderr = captured.finish().await;
     assert!(stderr.contains("authenticated invocation finished"));
+    assert!(stderr.lines().any(|line| {
+        line.contains("authenticated invocation finished")
+            && line.contains("note_write")
+            && line.contains("failed")
+    }));
     assert!(stderr.contains("protected index build"));
     #[cfg(unix)]
     assert!(stderr.contains("protected vault traversal"));
@@ -2095,6 +2109,7 @@ async fn authenticated_trace_logging_omits_tokens_note_bodies_and_denied_parse_d
         token.as_str(),
         "visible-path-marker",
         "delegated-response-marker",
+        "invalid-edit-body",
         "denied-path-marker",
         "unterminated-yaml-marker",
         "denied-parse-source-marker",

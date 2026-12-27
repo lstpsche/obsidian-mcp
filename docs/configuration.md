@@ -94,7 +94,7 @@ Invalid explicit `OBSIDIAN_EMBEDDING_API_TIMEOUT_SECS` or `OBSIDIAN_EMBEDDING_BA
 | `core` | 15 tools: drops `search_semantic`, `wikilinks`, `periodic`, `open_in_obsidian` |
 | `read` | 10 read-only tools, excluding every mutation tool including `frontmatter` |
 | `minimal` | 6 tools: `vault_list`, `vault_info`, `note_read`, `note_create`, `note_write`, `search_text` |
-| `note_read,search_text` | Allow-list permits only the named tools |
+| `note_read,search_text,search_regex` | Read-only allow-list for note reads, keyword search and regex search |
 | `!note_delete,!note_move` or `!note_delete,note_move` | Deny-list excludes the named tools |
 
 For a deny-list, prefix every name or only the first name with `!`. Remove empty items, including trailing commas, and mixed lists such as `note_read,!note_write` before upgrading. Both stop server startup in the environment or return HTTP 400 in a header. Tool names are case-sensitive and use 1 to 128 ASCII letters, digits, underscores, hyphens or dots. Profile names are case-insensitive. Unknown names in lists have no effect. Use an allow-list to keep new tools disabled by default.
@@ -107,12 +107,13 @@ Tool filtering is separate from [authenticated client permissions](access-contro
 
 ## Exclusions
 
-Excluded paths are left out of indexing, search, graph and stats. Rules come from two sources, which are merged:
+The server combines the following rules to exclude paths from indexing, search, the graph and note counts.
 
-- `.obsidian-mcp/ignore` in the vault, one glob per line; blank lines and `#` comments are ignored. Use it for restrictions every client of the vault must honor.
+- `.obsidian-mcp/ignore` in the vault, with one glob per line. Blank lines and lines starting with `#` are ignored.
+- The optional `ignore` file in the vault's [machine data directory](#machine-data) when it is separate from the vault.
 - `OBSIDIAN_EXCLUDE_PATHS`, comma-separated globs for this server only.
 
-Restart after changing an ignore file. Unreadable or invalid exclusions produce an error before indexing. Explicitly addressed note operations keep their ordinary access rules.
+Restart after changing an ignore file. Unreadable or invalid exclusions produce an error before indexing. Excluded files can still appear in `vault_list` and clients with permission can read them by path. Use [client permissions](access-control.md) to restrict access.
 
 ## Machine data
 

@@ -19,6 +19,7 @@ fn parse_date(date_str: &str) -> Result<NaiveDate, rmcp::ErrorData> {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PeriodicParams {
     /// Action to perform: `"get"` (read note content), `"create"` (create from template or custom content), or `"list"` (list recent notes).
     pub action: String,
