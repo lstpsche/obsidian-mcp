@@ -136,6 +136,8 @@ async fn read_search_matches(
     mut snippets: SnippetBudget,
     reservation: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> VaultResult<Vec<SearchMatch>> {
+    // Admission may have waited for buffers. Once sent, finish the whole read.
+    snippets.check_cancelled()?;
     let read = match max_bytes {
         Some(max_bytes) => batch.read_exact_bounded(path, max_bytes).await,
         None => batch.read_observed(path).await,
@@ -1901,7 +1903,8 @@ impl Vault {
         recursive: bool,
         glob: Option<&str>,
     ) -> VaultResult<Vec<PathBuf>> {
-        self.list_entries(dir, recursive, glob, false).await
+        self.list_entries(dir, recursive, glob, false, || Ok(()))
+            .await
     }
 
     /// Join listed paths to their exact indexed keys. For a private audience,
@@ -1942,8 +1945,9 @@ impl Vault {
         dir: &Path,
         recursive: bool,
         glob: Option<&str>,
+        check: impl Fn() -> VaultResult<()> + Send + 'static,
     ) -> VaultResult<Vec<PathBuf>> {
-        self.list_entries(dir, recursive, glob, true).await
+        self.list_entries(dir, recursive, glob, true, check).await
     }
 
     async fn list_entries(
@@ -1952,6 +1956,7 @@ impl Vault {
         recursive: bool,
         glob: Option<&str>,
         regular_only: bool,
+        check: impl Fn() -> VaultResult<()> + Send + 'static,
     ) -> VaultResult<Vec<PathBuf>> {
         if self.is_authenticated() {
             return self
@@ -1962,8 +1967,14 @@ impl Vault {
             let dir = path::normalize_relative(dir)?;
             let matcher = fs::listing_glob(glob)?;
             return self
-                .with_catalog_index(move |index| {
-                    index.visible_entries(&dir, recursive, matcher.as_ref(), regular_only)
+                .catalog_work(move |vault| {
+                    vault.require_catalog()?;
+                    vault.try_read_index(check)?.visible_entries(
+                        &dir,
+                        recursive,
+                        matcher.as_ref(),
+                        regular_only,
+                    )
                 })
                 .await;
         }
@@ -2365,7 +2376,7 @@ impl Vault {
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
         self.search_with_reconciliation(|| {
-            self.search_text_once(query, snippets, max_results, fuzzy, fields)
+            self.search_text_once(query, snippets.clone(), max_results, fuzzy, fields)
         })
         .await
     }
@@ -2378,6 +2389,7 @@ impl Vault {
         fuzzy: bool,
         fields: Option<&[SearchField]>,
     ) -> VaultResult<Vec<SearchResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if let Some(tv) = self.selected_tantivy() {
             return self
@@ -2420,7 +2432,7 @@ impl Vault {
         snippets: SnippetBudget,
         limit: Option<usize>,
     ) -> VaultResult<Vec<SearchResult>> {
-        self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets, limit))
+        self.search_with_reconciliation(|| self.scan_regex_once(pattern, snippets.clone(), limit))
             .await
     }
 
@@ -2430,6 +2442,7 @@ impl Vault {
         snippets: SnippetBudget,
         limit: Option<usize>,
     ) -> VaultResult<Vec<SearchResult>> {
+        snippets.check_cancelled()?;
         self.require_catalog_async().await?;
         if pattern.len() > 1000 {
             return Err(VaultError::InvalidRegex {
@@ -2458,10 +2471,11 @@ impl Vault {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
+        let control = snippets.clone();
         let mut paths = self
-            .catalog_work(|vault| {
+            .catalog_work(move |vault| {
                 Ok(vault
-                    .read_index()
+                    .try_read_index(|| control.check_cancelled())?
                     .notes()
                     .keys()
                     .map(PathBuf::from)
@@ -2712,10 +2726,11 @@ impl Vault {
         let allowed = semantic_results::paths(&entries);
         let prefetch = prefetch_count.max(top_k);
         let bm25_hits = match audience {
-            Some(view) => {
-                view.audience_lexical_index()?
-                    .search_for_paths(query, prefetch, Some(&allowed))?
-            }
+            Some(view) => view.audience_lexical_index(|| Ok(()))?.search_for_paths(
+                query,
+                prefetch,
+                Some(&allowed),
+            )?,
             None => tv.search_for_paths(query, prefetch, Some(&allowed))?,
         };
         if bm25_hits.is_empty() {
@@ -2980,12 +2995,18 @@ impl Vault {
         let search_query = query.to_owned();
         let fields = fields.map(<[SearchField]>::to_vec);
         let vault = self.clone();
+        let control = snippets.clone();
         let (hits, sources, word_re) = source_work(move || {
-            let index = vault.is_scoped().then(|| vault.read_index());
+            let check = || control.check_cancelled();
+            let index = vault
+                .is_scoped()
+                .then(|| vault.try_read_index(check))
+                .transpose()?;
             let audience = match &index {
-                Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index()?),
+                Some(IndexRead::Scoped(view)) => Some(view.audience_lexical_index(check)?),
                 _ => None,
             };
+            check()?;
             let tv = audience.as_ref().unwrap_or(&tv);
             let hits = if fuzzy || fields.is_some() {
                 tv.search_with_options(&search_query, max_results, fuzzy, fields.as_deref())
@@ -3025,6 +3046,7 @@ impl Vault {
             return source_work(move || {
                 hits.into_iter()
                     .map(|(path, score)| {
+                        snippets.check_cancelled()?;
                         let source = sources
                             .get(path.as_os_str())
                             .ok_or_else(|| VaultError::NoteNotFound(path.clone()))?;
@@ -3084,6 +3106,7 @@ impl Vault {
                 let mut results = Vec::new();
                 let mut matched = 0usize;
                 for path in paths {
+                    snippets.check_cancelled()?;
                     let content = match if vault.is_authenticated() {
                         vault.read_access_indexed_native(&path)
                     } else {
@@ -3108,6 +3131,7 @@ impl Vault {
             })
             .await;
         }
+        snippets.check_cancelled()?;
         let batch = source.observe_batch(&paths).await?;
         let remote = source.is_remote();
         let candidates = {
@@ -3141,9 +3165,11 @@ impl Vault {
         };
         let (first, rest) = candidates.split_at(initial);
         for chunk in std::iter::once(first).chain(rest.chunks(width)) {
+            snippets.check_cancelled()?;
             let reads = stream::iter(chunk.iter().cloned().map(|(path, bytes)| {
                 let budget = Arc::clone(&self.inner.source_buffers);
                 let regex = regex.clone();
+                let snippets = snippets.clone();
                 let batch = &batch;
                 async move {
                     let reservation = if remote {
@@ -3173,10 +3199,11 @@ impl Vault {
                 }
             }))
             .buffered(width);
-            // Finish every launched read before returning for an ordinary limit.
+            // Drain every launched read even on cancellation or an ordinary limit.
             // Dropping dispatched protocol requests would invalidate the session.
             let reads = reads.collect::<Vec<_>>().await;
             for ((path, _), result) in chunk.iter().zip(reads) {
+                snippets.check_cancelled()?;
                 let matches = if listing_bound_exceeded(&result) {
                     let reservation = Arc::clone(&self.inner.source_buffers)
                         .acquire_many_owned((storage::sftp::MAX_READ_BYTES / 1024) as u32)
@@ -3192,7 +3219,7 @@ impl Vault {
                         path,
                         Some(storage::sftp::MAX_READ_BYTES),
                         regex.clone(),
-                        snippets,
+                        snippets.clone(),
                         Some(reservation),
                     )
                     .await?
@@ -3228,13 +3255,19 @@ impl Vault {
     }
 
     fn read_index(&self) -> IndexRead<'_> {
+        let Ok(index) = self.try_read_index(|| Ok::<_, std::convert::Infallible>(()));
+        index
+    }
+
+    fn try_read_index<E>(&self, check: impl Fn() -> Result<(), E>) -> Result<IndexRead<'_>, E> {
+        check()?;
         if let Some(projection) = &self.projection {
-            return IndexRead::Shared(
+            return Ok(IndexRead::Shared(
                 projection
                     .index
                     .read()
                     .unwrap_or_else(|error| error.into_inner()),
-            );
+            ));
         }
         let index = self.inner.index.read().unwrap_or_else(|e| e.into_inner());
         if let Some(scope) = &self.read_scope {
@@ -3251,16 +3284,22 @@ impl Vault {
             // Membership requires positive origin checks on current bytes.
             // Unreadable sources have no authority to enter this audience.
             let observations = paths.into_iter().filter_map(|path| {
-                let (content, stat) = self.read_private_observed(Path::new(&path), None).ok()?;
-                Some((path, content, stat))
+                if let Err(error) = check() {
+                    return Some(Err(error));
+                }
+                let observed = self.read_private_observed(Path::new(&path), None);
+                let (content, stat) = observed.ok()?;
+                Some(Ok((path, content, stat)))
             });
-            IndexRead::Scoped(Box::new(VaultIndex::read_view(
+            let view = VaultIndex::read_view(
                 self.inner.filesystem.clone(),
                 Arc::clone(&self.inner.initial_exclude),
                 observations,
-            )))
+            )?;
+            check()?;
+            Ok(IndexRead::Scoped(Box::new(view)))
         } else {
-            IndexRead::Shared(index)
+            Ok(IndexRead::Shared(index))
         }
     }
 
@@ -3546,7 +3585,7 @@ mod tests {
             .with_read_scope(private_scope(scope_id, &granted))
             .unwrap();
         let paths = scoped
-            .list_regular_files(Path::new(""), true, None)
+            .list_regular_files(Path::new(""), true, None, || Ok(()))
             .await
             .unwrap();
         assert_eq!(paths, std::slice::from_ref(&file));
@@ -4411,7 +4450,7 @@ mod tests {
         symlink("folder", directory.path().join("directory-alias")).unwrap();
         let vault = Vault::open(&test_config(directory.path())).await.unwrap();
         let files = vault
-            .list_regular_files(Path::new(""), true, None)
+            .list_regular_files(Path::new(""), true, None, || Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -4432,12 +4471,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            vault.list_regular_files(Path::new(""), false, None).await,
+            vault
+                .list_regular_files(Path::new(""), false, None, || Ok(()))
+                .await,
             Err(VaultError::OutsideVault(_))
         ));
         assert_eq!(
             vault
-                .list_regular_files(Path::new(""), false, Some("alias.md"))
+                .list_regular_files(Path::new(""), false, Some("alias.md"), || Ok(()))
                 .await
                 .unwrap(),
             [PathBuf::from("alias.md")]

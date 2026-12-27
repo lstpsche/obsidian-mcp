@@ -4,12 +4,21 @@ Local vaults expose 19 tools. [SFTP vaults](remote-vaults.md) expose the same se
 
 All paths are relative to the vault root and use `/` separators.
 
+Check `tools/list` before using an edit option. Tools that can change files reject
+unknown top-level arguments, including on the read actions of `frontmatter` and
+`periodic`. Custom keys inside frontmatter are allowed. Older versions can ignore
+an unsupported option and still perform the edit.
+
 ## Navigation
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `vault_list` | `path?`, `recursive?`, `glob?`, `format?`, `max_depth?`, `include_metadata?` | List files (`format: "list"`) or a tree view (`format: "tree"`) |
 | `vault_info` | — | Vault statistics and passive [semantic indexing status](semantic-search.md#indexing-progress) |
+
+Use `{"path":"Projects/Atlas","recursive":true}` to list a folder and its descendants. `vault_list` also accepts `dir` as an alias for `path` and rejects calls that supply both. Prefer `path` across versions. Older servers can ignore `dir` and list the vault root.
+
+Globs match the full vault-relative path, even when you select a folder. To find `Plan.md` at any depth, use `"recursive":true` with `"glob":"**/Plan.md"`. A single `*` can match folder separators too.
 
 `vault_list` returns a JSON string array by default. With `include_metadata: true` in list mode, each indexed Markdown note instead includes `path`, filename-stem `title`, `tags`, `size` and available filesystem timestamps from the index, without loading note bodies. Directories, non-Markdown files and unindexed or excluded notes remain path-only objects. Metadata is not supported in tree mode.
 
@@ -20,10 +29,10 @@ All paths are relative to the vault root and use `/` separators.
 | `note_read` | `path`, `expected_revision?`, `range?`, `max_bytes?` | Read a full note, or a revision-checked page of it |
 | `note_read_many` | exactly one of `paths` or `dir`; `recursive?`, `glob?`, `max_files?`, `max_bytes?` | Read a bounded batch with per-path skip reasons |
 | `note_create` | `path`, `content?`, `frontmatter?` | Create a new note |
-| `note_write` | `path`, `content` | Overwrite note content |
-| `note_insert` | `path`, `content`, `position?` | Insert at the end (`"end"`, default) or beginning (`"beginning"`) |
+| `note_write` | `path`, `content` | Replace the entire note or create it if missing |
+| `note_insert` | `path`, `content`, `position?` | Append (`"end"`, default) or insert after frontmatter (`"beginning"`). Only appending can create a missing note |
 | `note_patch` | `path`, `operation`, `target_type`, `target`, `content` | Patch a heading section, block reference or frontmatter field |
-| `note_delete` | `path`, `confirm` | Delete a note (requires `confirm: true`) |
+| `note_delete` | `path`, `confirm` | Permanently delete a file, symlink or empty folder (requires `confirm: true`) |
 | `note_move` | `from`, `to` | Move or rename a note |
 
 `note_read_many` preserves explicit path order, or uses sorted directory order. Directory reads are non-recursive by default. It inspects 20 files and returns up to 65,536 content bytes by default, with hard caps of 100 files and 262,144 content bytes. `max_bytes` counts only the UTF-8 bytes of returned note content. The response includes `notes`, bounded `skipped` details (at most 100), the total `skipped_count`, and `content_bytes`. Oversized notes are skipped, even when first, and can be read individually with `note_read`. The typed result is emitted as both `structuredContent` and compatibility JSON text.
@@ -43,13 +52,17 @@ Inspection includes headings inside lists, block quotes and callouts. Patching o
 | `search_regex` | `pattern`, `context_length?`, `max_results?`, `max_matches_per_file?` | Regex pattern search |
 | `search_metadata` | `type`, `tag?`, `include_nested?`, `field?`, `value?`, `operator?` | Find by tag (`type: "tag"`) or frontmatter (`type: "frontmatter"`) |
 
-`search_text` uses an in-memory [Tantivy](https://github.com/quickwit-oss/tantivy) index, built at startup and kept current as files change:
+For a question such as “Why doesn't my cache expire?”, try `{"query":"cache expire","context_length":0,"max_results":5}` and read the best matches. Indexed search interprets punctuation such as apostrophes, parentheses and colons as part of the query syntax. For an exact string, escape regex characters and use `search_regex`.
+
+`search_text` uses an in-memory [Tantivy](https://github.com/quickwit-oss/tantivy) index, built at startup and kept current as files change.
 
 - **Stemming:** "deploy" matches "deployment", "deployed" and "deploying".
 - **Field boosts:** title 5x, tags 4x, headings 3x, frontmatter 2x, body 1x.
-- **Fuzzy matching:** `fuzzy: true` tolerates single-character typos (edit distance 1).
-- **Field filtering:** `fields: ["title", "tags"]` restricts the search.
+- `fuzzy: true` allows one edit in indexed text terms. Stemming can turn a single typo into a larger difference.
+- `fields: ["title"]` searches titles for plain terms. An explicit qualifier such as `body:handover` still searches the body.
 - Results include scores, snippets and character offsets for literal matches in the raw note. Stemming or fuzzy matching can return a score without a snippet.
+
+With the [full-text index](configuration.md#environment-variables) disabled, `search_text` looks for the literal query in raw note content, ignoring case. It ignores `fields` and `fuzzy`.
 
 In text fields, ranked snippets highlight positive terms case-insensitively. For example, `red AND blue` highlights `red` and `blue`. Operators and excluded terms produce no matches of their own. A quoted phrase such as `"red, blue"` must occur with the same punctuation and spacing to produce a snippet.
 
@@ -74,6 +87,18 @@ By default, both tools include all available snippets. A call can return up to 1
 | Structural pattern (URLs, IDs) | `search_regex` |
 | Tag or frontmatter value | `search_metadata` |
 
+Indexed search uses words and omits tokens of 40 UTF-8 bytes or more. For text inside a longer word, a long identifier or punctuation such as `C++`, use `search_regex`. Supply a Rust regex without surrounding slashes and escape any special characters. These examples limit each note to one match.
+
+```json
+{"pattern":"資料室","max_results":3,"max_matches_per_file":1}
+```
+
+```json
+{"pattern":"(?i:C\\+\\+)","max_results":3,"max_matches_per_file":1}
+```
+
+Regex search scans note content and can require remote reads on SFTP. Accents and different Unicode spellings can affect both searches.
+
 ## Inspection and frontmatter
 
 | Tool | Parameters | Description |
@@ -94,6 +119,8 @@ In nested mappings, quote keys that YAML would treat as numbers, Booleans or nul
 | `wikilinks` | `query`, `path?` | Backlinks, outgoing, broken or orphans (`query: "backlinks"/"outgoing"/"broken"/"orphans"`) |
 | `periodic` | `action`, `period`, `date?`, `content?`, `limit?` | Get, create or list daily, weekly, monthly, quarterly or yearly notes (`action: "get"/"create"/"list"`) |
 
+`wikilinks` resolves targets against the indexed Markdown notes visible to the caller. A `broken` result means the target did not resolve to one such note. An ambiguous name, a skipped note or an existing attachment can all appear here. For example, check `![[Diagram.canvas]]` with `vault_list` and `{"glob":"*.canvas","recursive":true}` before suggesting a repair. A resolved note can still lack the linked heading or block.
+
 `periodic` reads Obsidian's daily-notes and Periodic Notes plugin configuration, including date formats, folders and templates.
 
 For example, set the daily note format to `YYYY/[Q]Q/YYYY-MM-DD` to group notes by year and quarter. With the folder `Journal`, `2026-04-03` goes to `Journal/2026/Q2/2026-04-03.md`. The list uses the dates in the configured paths and returns the newest first.
@@ -108,7 +135,7 @@ The server supports a subset of Moment.js formats. Use `GGGG-[W]WW` for ISO week
 |------|-----------|-------------|
 | `open_in_obsidian` | `path`, `new_leaf?` | Open a note in Obsidian through an `obsidian://` URI |
 
-`open_in_obsidian` is unavailable for SFTP sources. A remote folder does not identify a local Obsidian vault, and the server does not guess a matching vault name.
+`open_in_obsidian` starts the system handler for an [Obsidian URI](https://obsidian.md/help/uri) on the server's desktop. The reply confirms that the launcher started. Obsidian must recognize the local vault name. Set `new_leaf: true` to request a split tab group. SFTP sources and authenticated clients cannot launch the app.
 
 ## Expanding search results
 
@@ -143,4 +170,5 @@ Tools advertise read-only, destructive, idempotent and open-world annotations. M
 - Listings and indexes expose paths that MCP clients can address. On Unix, discovery skips a filename containing a literal backslash and logs its path. A real note at the corresponding directory path keeps its own identity.
 - `note_move` checks that the source is a regular file before creating destination directories, and refuses to overwrite an existing destination. On macOS and Linux the check and the atomic rename are separate kernel operations: if an external editor replaces the file with a directory in between, the move can rename that directory within the vault.
 - Moving a note symlink moves the link itself. A relative link can be renamed within its directory; moving it to another directory would change where its target resolves, so that returns an error. Absolute links to notes inside the vault can move across directories.
-- `note_delete` can remove a symlink whose target is missing. Links to existing targets outside the vault return a path error.
+- `note_delete` removes the entry directly. It does not use Obsidian's trash settings. To keep a note for review, move it with `note_move` and record its original path. A move can break links or change which note they resolve to.
+- Deleting a note symlink removes the link, even when its target is missing. Links to existing targets outside the vault return a path error.

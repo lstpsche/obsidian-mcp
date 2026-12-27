@@ -392,19 +392,12 @@ pub(super) async fn native<T: Send + 'static>(
 ) -> VaultResult<T> {
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        let before = io_counts();
+        // A reused worker must start at zero for checks inside the operation.
+        take_io_counts();
         let result = operation();
         #[cfg(test)]
         {
-            let after = io_counts();
-            (
-                result,
-                [
-                    after[0] - before[0],
-                    after[1] - before[1],
-                    after[2] - before[2],
-                ],
-            )
+            (result, take_io_counts())
         }
         #[cfg(not(test))]
         {
@@ -432,11 +425,11 @@ pub(super) async fn native<T: Send + 'static>(
 }
 
 #[cfg(test)]
-fn io_counts() -> [usize; 3] {
+fn take_io_counts() -> [usize; 3] {
     use crate::test_helpers::{EXACT_FILE_OPENS, INDEX_DIRECTORY_VISITS, NAME_LOOKUP_SCANS};
     [
-        EXACT_FILE_OPENS.get(),
-        NAME_LOOKUP_SCANS.get(),
-        INDEX_DIRECTORY_VISITS.get(),
+        EXACT_FILE_OPENS.take(),
+        NAME_LOOKUP_SCANS.take(),
+        INDEX_DIRECTORY_VISITS.take(),
     ]
 }

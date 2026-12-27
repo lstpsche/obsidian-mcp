@@ -2,17 +2,19 @@
 
 #[cfg(any(has_embeddings, test))]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::error::{VaultError, VaultResult};
 use crate::models::{SearchField, SearchMatch};
 
-/// A query owns a fresh budget for each ranking and extraction attempt.
-#[derive(Clone, Copy)]
+/// Each attempt owns its counters and shares the request's cancellation check.
+#[derive(Clone)]
 pub(crate) struct SnippetBudget {
     pub(super) context_len: usize,
     max_matches_per_file: usize,
     matches_left: usize,
     bytes_left: usize,
+    cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl SnippetBudget {
@@ -22,6 +24,7 @@ impl SnippetBudget {
             max_matches_per_file: max_matches_per_file.unwrap_or(usize::MAX),
             matches_left: 16_384,
             bytes_left: 4 * 1024 * 1024,
+            cancelled: None,
         }
     }
 
@@ -31,7 +34,24 @@ impl SnippetBudget {
             max_matches_per_file: usize::MAX,
             matches_left: usize::MAX,
             bytes_left: usize::MAX,
+            cancelled: None,
         }
+    }
+
+    pub(crate) fn cancel_if(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.cancelled = Some(Arc::new(check));
+        self
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.as_ref().is_some_and(|check| check())
+    }
+
+    pub(super) fn check_cancelled(&self) -> VaultResult<()> {
+        if self.is_cancelled() {
+            return Err(VaultError::Other("search cancelled".into()));
+        }
+        Ok(())
     }
 
     fn charge(&mut self, matches: usize, bytes: usize) -> VaultResult<()> {
@@ -65,6 +85,7 @@ impl SnippetBudget {
         content: &str,
         regex: &regex::Regex,
     ) -> VaultResult<Vec<SearchMatch>> {
+        self.check_cancelled()?;
         let mut lines = super::parser::LineCursor::new(content);
         regex
             .find_iter(content)

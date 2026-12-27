@@ -45,7 +45,7 @@ pub struct OutgoingLink {
     pub raw: String,
     /// Link target (note name or path).
     pub target: String,
-    /// Resolved vault-relative path, or `null` if the link is broken.
+    /// Path of the resolved note, or `null` if no unique indexed note matches.
     pub resolved_path: Option<PathBuf>,
     /// Heading fragment, if present.
     pub heading: Option<String>,
@@ -57,7 +57,7 @@ pub struct OutgoingLink {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct BrokenLink {
-    /// Path of the note containing the broken link.
+    /// Path of the note containing the unresolved link.
     pub source_path: PathBuf,
     /// Raw wikilink text.
     pub link_raw: String,
@@ -71,7 +71,7 @@ pub enum OrphanStatus {
     /// Note has no inbound links and no outbound wikilinks at all.
     NoLinks,
     /// Note has no inbound links and no resolvable outbound links,
-    /// but it does contain outgoing wikilinks that are broken.
+    /// but it does contain unresolved outgoing wikilinks.
     BrokenOutgoingOnly,
 }
 
@@ -81,7 +81,7 @@ pub struct OrphanNoteEntry {
     pub path: PathBuf,
     /// Why this note is disconnected from the resolvable graph.
     pub status: OrphanStatus,
-    /// Broken outgoing targets found in this note (empty for `no_links`).
+    /// Unresolved outgoing targets in this note (empty for `no_links`).
     pub broken_targets: Vec<String>,
 }
 

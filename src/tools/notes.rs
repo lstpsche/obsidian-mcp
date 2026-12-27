@@ -99,6 +99,7 @@ pub struct NoteReadManyOutput {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteCreateParams {
     /// Path for the new note, relative to vault root. Parent dirs are created automatically.
     pub path: String,
@@ -115,6 +116,7 @@ pub struct NoteCreateParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteWriteParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -123,6 +125,7 @@ pub struct NoteWriteParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteInsertParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -134,6 +137,7 @@ pub struct NoteInsertParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NotePatchParams {
     /// Path to the note, relative to vault root.
     pub path: String,
@@ -160,14 +164,16 @@ impl Default for NotePatchParams {
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteDeleteParams {
-    /// Path to the note, relative to vault root.
+    /// Path to a file, symlink or empty folder, relative to the vault root.
     pub path: String,
-    /// Must be `true` to confirm deletion — a safety check to prevent accidental data loss.
+    /// Set to `true` only after confirming the path and permanent deletion.
     pub confirm: bool,
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NoteMoveParams {
     /// Current path of the note, relative to vault root.
     pub from: String,
@@ -232,6 +238,37 @@ pub async fn note_read_many(
     vault: &Vault,
     params: NoteReadManyParams,
 ) -> Result<Json<NoteReadManyOutput>, ErrorData> {
+    read_many_checked(vault, params, || Ok(())).await.map(Json)
+}
+
+/// Return None on cancellation, never a partial success. Stop between operations
+/// so an admitted read can finish, including closing its SFTP handle.
+pub(super) async fn read_many(
+    vault: &Vault,
+    params: NoteReadManyParams,
+    is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Option<NoteReadManyOutput>, ErrorData> {
+    let cancelled = is_cancelled.clone();
+    let result = read_many_checked(vault, params, move || {
+        if cancelled() {
+            Err(VaultError::Other("batch read cancelled".into()))
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    // Cancellation during the last read must also suppress a success or error.
+    if is_cancelled() {
+        return Ok(None);
+    }
+    result.map(Some)
+}
+
+async fn read_many_checked(
+    vault: &Vault,
+    params: NoteReadManyParams,
+    check: impl Fn() -> Result<(), VaultError> + Clone + Send + 'static,
+) -> Result<NoteReadManyOutput, ErrorData> {
     let max_files = validated_limit(
         params.max_files,
         DEFAULT_MAX_FILES,
@@ -271,11 +308,13 @@ pub async fn note_read_many(
             paths.into_iter().map(PathBuf::from).collect()
         }
         (None, Some(dir)) => {
+            check()?;
             let mut paths = vault
                 .list_regular_files(
                     Path::new(&dir),
                     params.recursive.unwrap_or(false),
                     params.glob.as_deref(),
+                    check.clone(),
                 )
                 .await?;
             paths.retain(|path| {
@@ -292,10 +331,13 @@ pub async fn note_read_many(
     let mut skipped = Vec::new();
     let mut skipped_count = 0;
     let mut content_bytes = 0;
+    check()?;
     let storage = vault.storage().await?;
+    check()?;
     let mut batch = storage.read_batch().await?;
     if explicit_paths {
         for candidate in &candidates {
+            check()?;
             if vault.is_scoped() {
                 vault.validate_path(candidate).await?;
             } else {
@@ -305,6 +347,7 @@ pub async fn note_read_many(
     }
 
     for candidate in candidates.iter().take(inspected_count) {
+        check()?;
         let remaining_bytes = max_bytes - content_bytes;
         let item = if vault.is_scoped() {
             vault
@@ -352,12 +395,12 @@ pub async fn note_read_many(
             }),
     );
 
-    Ok(Json(NoteReadManyOutput {
+    Ok(NoteReadManyOutput {
         notes,
         skipped,
         skipped_count,
         content_bytes,
-    }))
+    })
 }
 
 fn validated_limit(
@@ -620,6 +663,49 @@ mod tests {
     }
 
     // ── note_read_many ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cancelled_read_many_stops_before_the_next_path_or_file() {
+        use crate::test_helpers::{EXACT_FILE_OPENS, NAME_LOOKUP_SCANS};
+
+        let dir = tempfile::tempdir().unwrap();
+        create_test_vault(dir.path());
+        std::fs::write(dir.path().join("first.md"), "one").unwrap();
+        std::fs::write(dir.path().join("second.md"), "two").unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+
+        let explicit = || NoteReadManyParams {
+            paths: Some(vec!["first.md".into(), "second.md".into()]),
+            ..Default::default()
+        };
+        NAME_LOOKUP_SCANS.set(0);
+        EXACT_FILE_OPENS.set(0);
+        let result = read_many(&vault, explicit(), || NAME_LOOKUP_SCANS.get() > 0)
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(NAME_LOOKUP_SCANS.get(), 1);
+        assert_eq!(EXACT_FILE_OPENS.get(), 0);
+
+        for params in [
+            explicit(),
+            NoteReadManyParams {
+                max_files: Some(1),
+                ..explicit()
+            },
+            NoteReadManyParams {
+                dir: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            EXACT_FILE_OPENS.set(0);
+            let result = read_many(&vault, params, || EXACT_FILE_OPENS.get() > 0)
+                .await
+                .unwrap();
+            assert!(result.is_none(), "must not return a partial batch");
+            assert_eq!(EXACT_FILE_OPENS.get(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn read_many_validates_selectors_limits_and_paths() {

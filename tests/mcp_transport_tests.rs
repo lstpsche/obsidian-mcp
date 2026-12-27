@@ -723,6 +723,62 @@ async fn exchange_stdio(mut command: Command, messages: &[Value], pipelined: boo
     responses
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn obsidian_launcher_gets_an_encoded_split_uri_and_no_mcp_streams() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let vault = temporary_vault();
+    let path = "Notes & plans/Stage #1.md";
+    std::fs::create_dir(vault.path().join("Notes & plans")).unwrap();
+    std::fs::write(vault.path().join(path), NOTE).unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let launcher = bin.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    std::fs::write(
+        &launcher,
+        r#"#!/bin/sh
+uri="$1"
+for stream in /dev/stdin /dev/stdout /dev/stderr; do
+    [ "$stream" -ef /dev/null ] || uri="inherited $stream"
+done
+printf '%s' "$uri" > "$RECEIPT"
+: > "$RECEIPT.done"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = server_command(&vault);
+    command
+        .env("PATH", bin.path())
+        .env("RECEIPT", bin.path().join("uri"))
+        .stderr(Stdio::piped());
+    let request = modern_stdio_request(
+        1,
+        "tools/call",
+        json!({"name":"open_in_obsidian", "arguments":{"path":path, "new_leaf":true}}),
+    );
+    let responses = exchange_stdio(command, &[request], false).await;
+    assert!(stdio_response(&responses, 1)["result"]["structuredContent"]["message"].is_string());
+    timeout(Duration::from_secs(5), async {
+        while !bin.path().join("uri.done").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let name = vault.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("uri")).unwrap(),
+        format!(
+            "obsidian://open?vault={name}&file=Notes%20%26%20plans%2FStage%20%231.md&paneType=split"
+        ),
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn file_size_limit_rejects_writes_before_the_destination_changes() {

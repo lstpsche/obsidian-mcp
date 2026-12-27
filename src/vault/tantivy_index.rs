@@ -596,11 +596,12 @@ impl TantivyIndex {
         Ok(parse_text_query(&query_parser, query)?)
     }
 
-    /// BM25-ranked search with optional fuzzy matching and field filtering.
+    /// BM25-ranked search with optional fuzzy matching and default fields.
     ///
-    /// - `fuzzy`: when true, enables edit-distance-1 fuzzy matching on all text fields
+    /// - `fuzzy`: when true, enables edit-distance-1 fuzzy matching on selected text fields
     ///   via `QueryParser::set_field_fuzzy`.
-    /// - `fields`: when `Some`, restricts the search to the specified fields.
+    /// - `fields`: selects default text fields for unqualified terms.
+    ///   Explicit query field qualifiers still select their own fields.
     ///   `Tags` field creates exact facet term queries (not stemmed).
     ///
     /// Delegates to `search()` when neither option is active.

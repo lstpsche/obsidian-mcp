@@ -202,6 +202,7 @@ async fn note_inspect_targets(
 
 /// Parameters for the `frontmatter` tool.
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FrontmatterParams {
     /// Action to perform: `"get"` (return all frontmatter), `"set"` (upsert a field), or `"remove"` (delete a field).
     pub action: String,

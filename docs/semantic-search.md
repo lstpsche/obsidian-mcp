@@ -172,7 +172,8 @@ Supported resource ceilings, cache reuse and retry behavior are specified in [Se
 
 ## Reading results
 
-`top_k` counts distinct notes. Each result includes:
+`top_k` counts distinct notes. You can also use `max_results` as in text and regex search.
+Supply only one of these names. The table describes the fields in each result.
 
 | Field | Meaning |
 |-------|---------|

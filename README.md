@@ -43,7 +43,7 @@ obsidian-mcp reads and writes vault files directly and understands the Obsidian 
    claude mcp add obsidian -- obsidian-mcp /path/to/your/vault
    ```
 
-3. Reconnect the client and ask it to list your vault.
+3. Reconnect the client and [verify the vault and a keyword search](docs/clients.md#stdio).
 
 ## What it can do
 
