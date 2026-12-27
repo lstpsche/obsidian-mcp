@@ -12,13 +12,15 @@ pub(crate) use windows::{dir_entries, reopen_directory};
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::{Dir, OpenOptions};
 use globset::Glob;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
-use crate::error::{VaultError, VaultResult};
+use crate::error::{StorageErrorKind, VaultError, VaultResult};
 use crate::models::FileStat;
 use crate::vault::path as vault_path;
 
@@ -33,6 +35,44 @@ enum WriteMode {
     Replace,
     Append,
     Create,
+}
+
+fn note_busy() -> VaultError {
+    // The resolved path may disclose the target of an alias.
+    VaultError::storage(
+        "write",
+        "",
+        StorageErrorKind::Conflict,
+        "Note is busy. Read it again before editing.",
+    )
+}
+
+#[cfg(unix)]
+struct NoteWriteLock<'a>(&'a File);
+
+#[cfg(unix)]
+impl<'a> NoteWriteLock<'a> {
+    fn acquire(file: &'a File) -> VaultResult<Self> {
+        fs2::FileExt::try_lock_exclusive(file).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                note_busy()
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NoteWriteLock<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Closing just
+        // our handle would leave the next editor seeing a spurious conflict.
+        if let Err(error) = fs2::FileExt::unlock(self.0) {
+            tracing::warn!(kind = ?error.kind(), "failed to release note write lock");
+        }
+    }
 }
 
 /// A write past RLIMIT_FSIZE can terminate the process with SIGXFSZ.
@@ -52,7 +92,7 @@ fn check_file_size_limit(path: &Path, bytes: usize, append_to: Option<&File>) ->
             return Err(VaultError::storage(
                 "write",
                 path.to_string_lossy(),
-                crate::error::StorageErrorKind::ResourceLimit,
+                StorageErrorKind::ResourceLimit,
                 "write would exceed the process file size limit",
             ));
         }
@@ -73,7 +113,7 @@ pub(super) fn is_missing_entry(error: &VaultError) -> bool {
 }
 
 /// Only for no-follow opens or stats of a previously validated native name.
-/// An invalid physical path means a component became a symlink or reparse point;
+/// An invalid physical path means a component changed type or became a link;
 /// restricted roots conceal that native failure as a hidden denial. Do not use
 /// this classifier for errors from client policy or credential checks.
 pub(super) fn skip_changed_entry(error: &VaultError) -> bool {
@@ -225,13 +265,27 @@ impl VaultRoot {
         self.write_exact(path, content, WriteMode::Create)
     }
 
-    pub(crate) fn append_file_exact(&self, path: &Path, content: &str) -> VaultResult<PathBuf> {
-        self.write_exact(path, content, WriteMode::Append)
+    /// Validate and update the same open file under writer exclusion.
+    pub(crate) fn update_existing_exact(
+        &self,
+        path: &Path,
+        content: &str,
+        append: bool,
+        check: impl Fn(String) -> VaultResult<()>,
+    ) -> VaultResult<PathBuf> {
+        vault_path::portable_native(path)?;
+        let mode = if append {
+            WriteMode::Append
+        } else {
+            WriteMode::Replace
+        };
+        self.content_result(path, self.write_resolved(path, content, mode, Some(&check)))?;
+        Ok(path.to_owned())
     }
 
     fn write_exact(&self, path: &Path, content: &str, mode: WriteMode) -> VaultResult<PathBuf> {
         vault_path::portable_native(path)?;
-        self.content_result(path, self.write_resolved(path, content, mode))?;
+        self.content_result(path, self.write_resolved(path, content, mode, None))?;
         Ok(path.to_owned())
     }
 
@@ -241,15 +295,21 @@ impl VaultRoot {
         }
         let result = (|| {
             let actual = self.resolve_for_write(path)?.relative;
-            self.write_resolved(&actual, content, mode)?;
+            self.write_resolved(&actual, content, mode, None)?;
             Ok(actual)
         })();
         self.content_result(path, result)
     }
 
-    fn write_resolved(&self, path: &Path, content: &str, mode: WriteMode) -> VaultResult<()> {
+    fn write_resolved(
+        &self,
+        path: &Path,
+        content: &str,
+        mode: WriteMode,
+        guard: Option<&dyn Fn(String) -> VaultResult<()>>,
+    ) -> VaultResult<()> {
         let (parent, name) = match self.parent(path, false) {
-            Err(VaultError::NoteNotFound(_)) => {
+            Err(VaultError::NoteNotFound(_)) if guard.is_none() => {
                 #[cfg(unix)]
                 check_file_size_limit(path, content.len(), None)?;
                 self.parent(path, true)?
@@ -257,8 +317,11 @@ impl VaultRoot {
             result => result?,
         };
         let mut options = OpenOptions::new();
-        options.write(true).append(mode == WriteMode::Append);
-        let creating = match parent.symlink_metadata(name) {
+        options
+            .read(guard.is_some())
+            .write(true)
+            .append(mode == WriteMode::Append);
+        let existing = match parent.symlink_metadata(name) {
             Ok(metadata)
                 if self.content_is_restricted() && (is_link(&metadata) || !metadata.is_file()) =>
             {
@@ -278,35 +341,75 @@ impl VaultRoot {
                     path.display()
                 )));
             }
-            Ok(_) => false,
+            Ok(_) => true,
+            Err(e) if guard.is_some() => return Err(map_not_found(path)(e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 #[cfg(unix)]
                 check_file_size_limit(path, content.len(), None)?;
-                true
+                options.create_new(true);
+                false
             }
             Err(e) => return Err(e.into()),
         };
-        options.create_new(creating);
-        let mut file =
-            root::open_regular(&parent, name, path, options).map_err(|err| match err {
-                VaultError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    VaultError::AlreadyExists(path.to_owned())
+        // Keep writer exclusion on the handle used for the final check and
+        // write. Creation already has create_new and must not fail a lock
+        // attempt after publishing an empty file.
+        #[cfg(windows)]
+        if existing {
+            use cap_std::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            // A whole-file LockFileEx also blocks readers and cannot be
+            // relied on with an append-only handle.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let file = match root::open_regular(&parent, name, path, options) {
+            Ok(file) => file,
+            Err(VaultError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(VaultError::AlreadyExists(path.to_owned()));
+            }
+            #[cfg(windows)]
+            Err(VaultError::Io(e))
+                if existing && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+            {
+                // Sharing conflicts precede the normal handle-based hard
+                // link check. Do not reveal a concealed entry as busy.
+                if self.content_is_restricted() {
+                    self.open_exact(path)?;
                 }
-                error => error,
-            })?;
+                return Err(note_busy());
+            }
+            Err(error) => return Err(error),
+        };
         self.check_content_file(&file, path)?;
         #[cfg(unix)]
-        if !creating {
+        let _lock = existing
+            .then(|| NoteWriteLock::acquire(&file))
+            .transpose()?;
+        let mut writer = &file;
+        if let Some(check) = guard {
+            self.verify_observed(path, &file)?;
+            // Read/append handles may initially be positioned at EOF.
+            writer.rewind()?;
+            let checked = check(read_text(&mut writer)?);
+            self.check_content_file(&file, path)?;
+            self.verify_observed(path, &file)?;
+            checked?;
+            if mode == WriteMode::Replace {
+                writer.rewind()?;
+            }
+        }
+        #[cfg(unix)]
+        if existing {
             check_file_size_limit(
                 path,
                 content.len(),
                 (mode == WriteMode::Append).then_some(&file),
             )?;
         }
-        if !creating && mode == WriteMode::Replace {
+        if existing && mode == WriteMode::Replace {
             file.set_len(0)?;
         }
-        file.write_all(content.as_bytes()).map_err(|error| {
+        writer.write_all(content.as_bytes()).map_err(|error| {
             VaultError::storage(
                 "write",
                 path.to_string_lossy(),
@@ -691,7 +794,7 @@ pub(crate) fn remove_temp_file(dir: &Dir, name: &OsStr) -> io::Result<()> {
     remove_entry(dir, name, false)
 }
 
-fn read_text(file: &mut File) -> VaultResult<String> {
+fn read_text(file: &mut impl Read) -> VaultResult<String> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     Ok(text)
@@ -970,6 +1073,117 @@ mod tests {
         let vault = setup_vault();
         let err = read_file(vault.path(), Path::new("nope.md")).unwrap_err();
         assert!(matches!(err, VaultError::NoteNotFound(_)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn inherited_writer_descriptors_cannot_extend_a_finished_edit() {
+        let dir = setup_vault();
+        let note = Path::new("note1.md");
+        let peer = VaultRoot::open(dir.path()).unwrap();
+        let _inherited = {
+            let file = File::options()
+                .write(true)
+                .open(dir.path().join(note))
+                .unwrap();
+            let lock = NoteWriteLock::acquire(&file).unwrap();
+            lock.0.try_clone().unwrap()
+        };
+        peer.append_file(note, "!").unwrap();
+        assert_eq!(peer.read_file(note).unwrap(), "# Note 1\nHello!");
+    }
+
+    #[test]
+    fn existing_note_writers_exclude_other_handles_until_the_update_finishes() {
+        let dir = setup_vault();
+        let writer = VaultRoot::open(dir.path()).unwrap();
+        let peer = VaultRoot::open(dir.path()).unwrap();
+        let note = Path::new("note1.md");
+        let alias = Path::new("alias.md");
+        fs::hard_link(dir.path().join(note), dir.path().join(alias)).unwrap();
+        let assert_busy = |result: VaultResult<PathBuf>| {
+            assert!(
+                matches!(
+                    &result,
+                    Err(VaultError::Storage {
+                        kind: StorageErrorKind::Conflict,
+                        outcome: crate::error::MutationOutcome::NotDispatched,
+                        path,
+                        ..
+                    }) if path.is_empty()
+                ),
+                "{result:?}"
+            );
+        };
+        for append in [true, false] {
+            peer.write_file(note, "old").unwrap();
+            writer
+                .update_existing_exact(note, "edit", append, |current| {
+                    assert_eq!(current, "old");
+                    for target in [note, alias] {
+                        for append in [true, false] {
+                            assert_busy(peer.update_existing_exact(
+                                target,
+                                "other",
+                                append,
+                                |_| panic!("conflicting edit"),
+                            ));
+                        }
+                        assert_busy(peer.write_file(target, "other"));
+                        assert_busy(peer.append_file(target, "other"));
+                        assert!(matches!(
+                            peer.create_file(target, "other"),
+                            Err(VaultError::AlreadyExists(_))
+                        ));
+                        assert_eq!(peer.read_file(target)?, "old");
+                    }
+                    // Restricted roots must not disclose a hard link as busy.
+                    assert!(matches!(
+                        peer.restricted_content().write_file_exact(note, "other"),
+                        Err(VaultError::AccessDenied { visible: false, .. })
+                    ));
+                    peer.write_file(Path::new("note2.md"), "unrelated")?;
+                    Ok(())
+                })
+                .unwrap();
+            let expected = if append { "oldedit" } else { "edit" };
+            assert_eq!(peer.read_file(note).unwrap(), expected);
+            peer.append_file(alias, "!").unwrap();
+            assert_eq!(writer.read_file(note).unwrap(), format!("{expected}!"));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checked_edits_cannot_recreate_or_overwrite_a_replaced_note() {
+        let dir = TempDir::new().unwrap();
+        let root = VaultRoot::open(dir.path()).unwrap();
+        let relative = Path::new("log.md");
+        let source = dir.path().join(relative);
+        let moved = dir.path().join("moved.md");
+        for append in [true, false] {
+            for replace in [true, false] {
+                fs::write(&source, "old").unwrap();
+                let result = root.update_existing_exact(relative, "edit", append, |current| {
+                    assert_eq!(current, "old");
+                    fs::rename(&source, &moved)?;
+                    if replace {
+                        fs::write(&source, "new")?;
+                    }
+                    Ok(())
+                });
+                assert!(
+                    matches!(result, Err(VaultError::NoteNotFound(_))),
+                    "{result:?}"
+                );
+                assert_eq!(fs::read_to_string(&moved).unwrap(), "old");
+                if replace {
+                    assert_eq!(fs::read_to_string(&source).unwrap(), "new");
+                } else {
+                    assert!(!source.exists());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1426,7 +1640,7 @@ mod confinement_tests {
                     let target = root.resolve_for_write(&relative).unwrap();
                     barrier.wait();
                     barrier.wait();
-                    root.write_resolved(&target.relative, "replacement", WriteMode::Replace)
+                    root.write_resolved(&target.relative, "replacement", WriteMode::Replace, None)
                 });
                 barrier.wait();
                 if replace_parent {

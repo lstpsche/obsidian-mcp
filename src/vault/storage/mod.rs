@@ -339,16 +339,11 @@ impl Storage {
                 let content = content.to_owned();
                 let expected_revision = expected_revision.to_owned();
                 native(move || {
-                    let observed = root.read_file(&path)?;
-                    let current_revision = super::source::source_revision(&observed);
-                    if current_revision != expected_revision {
-                        return Err(VaultError::SourceChanged {
-                            path,
-                            expected_revision,
-                            current_revision,
-                        });
-                    }
-                    root.write_file(&path, &content)
+                    let actual = root.resolve_existing(&path)?.relative;
+                    root.update_existing_exact(&actual, &content, false, |raw| {
+                        super::source::SourceSnapshot::new(raw)
+                            .check_revision(&path, Some(&expected_revision))
+                    })
                 })
                 .await
             }

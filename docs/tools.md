@@ -61,6 +61,8 @@ With `tags` in `fields`, the tag search treats each word as an alternative tag, 
 
 `context_length` adds characters on each side of the match (default 100, maximum 2,000). At zero, ranked text search returns scores with empty `matches` arrays. Regex and unranked text searches retain the matched text.
 
+In local vaults without reader restrictions, regex and unranked text searches skip notes deleted after indexing. Ranked search can still return their scores without snippets. If a required read encounters a permission error or invalid UTF-8, the call fails with `error.data.code` set to `storage_error` and the vault-relative path in `error.data.path`.
+
 By default, both tools include all available snippets. A call can return up to 16,384 snippets and 4 MiB of UTF-8 context across all selected files. Each snippet counts its full text, including the match and any overlap with other snippets. Exceeding either limit fails the whole call with `INVALID_PARAMS` and `error.data.code` set to `search_result_limit`. Narrow the query or reduce the number or size of snippets.
 
 | Need | Tool |
@@ -136,6 +138,7 @@ Tools advertise read-only, destructive, idempotent and open-world annotations. M
 
 ## Behavior details
 
+- Cooperating servers use native writer locks for existing local notes. On Unix, updating these notes requires a filesystem that supports advisory locks. A busy file returns `storage_error` with `kind: "conflict"` and `outcome: "not_dispatched"`. A note that changed during an edit can return `source_changed`. Read it again before editing. Concurrent creation, moves, deletion, external editors and sync tools can still interfere. A later `note_write` can replace the whole note.
 - Local edits write to the opened file in place. Unix file size limits are checked before creation or truncation. Other I/O failures can leave a partial note. When `error.data.outcome` is `unknown`, inspect the destination before retrying. When it is `committed`, the change reached the filesystem but the index update failed. Do not repeat the edit.
 - Listings and indexes expose paths that MCP clients can address. On Unix, discovery skips a filename containing a literal backslash and logs its path. A real note at the corresponding directory path keeps its own identity.
 - `note_move` checks that the source is a regular file before creating destination directories, and refuses to overwrite an existing destination. On macOS and Linux the check and the atomic rename are separate kernel operations: if an external editor replaces the file with a directory in between, the move can rename that directory within the vault.

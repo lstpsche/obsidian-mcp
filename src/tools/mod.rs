@@ -28,6 +28,19 @@ use crate::daemon::protocol;
 use crate::error::{VaultError, VaultResult};
 use crate::vault::Vault;
 
+fn edit_error(error: VaultError) -> ErrorData {
+    if matches!(error, VaultError::SourceChanged { .. }) {
+        // A client may have only edit tools. Server-side checks also observe
+        // revisions and may resolve aliases that the caller did not name.
+        return ErrorData::new(
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "Note changed. Read it again with note_read and max_bytes before editing.",
+            Some(serde_json::json!({"code": "source_changed"})),
+        );
+    }
+    error.into()
+}
+
 /// JSON Schema for a value that may be any JSON type.
 ///
 /// `serde_json::Value` deliberately emits an unconstrained schema in Schemars,
@@ -924,6 +937,23 @@ mod tests {
     use crate::vault::Vault;
     use rmcp::ServiceExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn edit_conflicts_hide_internally_observed_revisions_and_alias_targets() {
+        let error = edit_error(VaultError::SourceChanged {
+            path: "target.md".into(),
+            expected_revision: "a".repeat(64),
+            current_revision: "b".repeat(64),
+        });
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"code":"source_changed"}))
+        );
+        assert!(!error.message.contains("target.md"));
+        assert!(!error.message.contains(&"a".repeat(64)));
+        assert!(!error.message.contains(&"b".repeat(64)));
+    }
 
     fn test_runtime() -> SemanticRuntime {
         SemanticRuntime {

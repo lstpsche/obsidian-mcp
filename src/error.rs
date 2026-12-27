@@ -38,7 +38,10 @@ pub enum VaultError {
     #[error("Authorization failed: {0}")]
     Authorization(String),
 
-    #[error("Storage {operation} failed for {path}: {message} (outcome: {outcome:?})")]
+    #[error(
+        "Storage {operation} failed{at}{path}: {message} (outcome: {outcome:?})",
+        at = if .path.is_empty() { "" } else { " for " }
+    )]
     Storage {
         operation: String,
         path: String,
@@ -398,6 +401,11 @@ mod tests {
         assert_eq!(data["outcome"], "unknown");
         assert_eq!(data["operation"], "replace");
         assert_eq!(data["kind"], "unavailable");
+        assert!(
+            error
+                .message
+                .starts_with("Storage replace failed for note.md:")
+        );
         assert!(error.message.contains("before acknowledgment"));
     }
 }

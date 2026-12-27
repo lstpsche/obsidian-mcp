@@ -246,7 +246,10 @@ pub async fn frontmatter(
                 None::<serde_json::Value>,
             )
         })?;
-        vault.set_frontmatter_field(path, key, value).await?;
+        vault
+            .set_frontmatter_field(path, key, value)
+            .await
+            .map_err(super::edit_error)?;
         let message = format!("Set frontmatter field '{key}' on '{}'", params.path);
         super::output::with_text(
             &FrontmatterOutput::Set {
@@ -262,7 +265,10 @@ pub async fn frontmatter(
                 None::<serde_json::Value>,
             )
         })?;
-        vault.remove_frontmatter_field(path, key).await?;
+        vault
+            .remove_frontmatter_field(path, key)
+            .await
+            .map_err(super::edit_error)?;
         let message = format!("Removed frontmatter field '{key}' from '{}'", params.path);
         super::output::with_text(
             &FrontmatterOutput::Remove {

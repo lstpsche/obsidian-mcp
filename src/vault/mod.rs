@@ -97,6 +97,37 @@ fn private_read_error(path: &Path, error: VaultError) -> VaultError {
     }
 }
 
+/// Only skip an indexed native key when it vanished or changed type. A read
+/// failure on a selected note would otherwise look like a successful search.
+fn skip_changed_search_candidate(path: &Path, error: VaultError) -> VaultResult<()> {
+    use crate::error::StorageErrorKind;
+    use std::io::ErrorKind;
+
+    if fs::skip_changed_entry(&error) {
+        return Ok(());
+    }
+    let VaultError::Io(source) = error else {
+        return Err(error);
+    };
+    let kind = match source.kind() {
+        ErrorKind::InvalidData => StorageErrorKind::InvalidSource,
+        ErrorKind::PermissionDenied => StorageErrorKind::PermissionDenied,
+        _ => StorageErrorKind::Unavailable,
+    };
+    // Preserve native diagnostics, but never echo arbitrary decoder text.
+    let message = match source.kind() {
+        ErrorKind::InvalidData => "note is not valid UTF-8".to_owned(),
+        _ if source.raw_os_error().is_some() => source.to_string(),
+        kind => kind.to_string(),
+    };
+    Err(VaultError::storage(
+        "read",
+        path.to_string_lossy(),
+        kind,
+        message,
+    ))
+}
+
 async fn read_search_matches(
     batch: &storage::ObservedBatch<'_>,
     path: &Path,
@@ -111,9 +142,11 @@ async fn read_search_matches(
     };
     let content = match read {
         Ok(content) => content,
-        Err(error) if error.is_not_found() || matches!(batch, storage::ObservedBatch::Local(_)) => {
+        Err(error) if matches!(batch, storage::ObservedBatch::Local(_)) => {
+            skip_changed_search_candidate(path, error)?;
             return Ok(Vec::new());
         }
+        Err(error) if error.is_not_found() => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     source_work(move || {
@@ -2072,37 +2105,33 @@ impl Vault {
     }
 
     async fn append_note_inner(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let storage = self.storage().await?;
-        let existing = match self.read_note(path).await {
-            Ok(existing) => Some(existing),
-            Err(VaultError::NoteNotFound(_)) => None,
+        let actual = if self.is_remote() {
+            self.append_remote(path, content).await?
+        } else {
+            self.append_source(path, content).await?
+        };
+        self.reindex(&actual)
+            .await
+            .map_err(|error| self.committed_error(&actual, error))
+    }
+
+    async fn append_remote(&self, path: &Path, content: &str) -> VaultResult<PathBuf> {
+        let raw = match self.read_note(path).await {
+            Ok(raw) => raw,
+            Err(VaultError::NoteNotFound(_)) => {
+                let content = validate_source(content.to_owned()).await?;
+                return self.create_source(path, &content).await;
+            }
             Err(error) => return Err(error),
         };
         let append = content.to_owned();
-        let (combined, expected) = source_work(move || {
-            let expected = existing.as_ref().map(|raw| source::source_revision(raw));
-            let combined = frontmatter::checked_append(existing.unwrap_or_default(), &append)?;
-            Ok((combined, expected))
+        let (combined, revision) = source_work(move || {
+            let revision = source::source_revision(&raw);
+            let combined = frontmatter::checked_append(raw, &append)?;
+            Ok((combined, revision))
         })
         .await?;
-        let actual_path = if self.is_authenticated() {
-            self.append_source(path, content).await?
-        } else if let Some(root) = storage.local_root() {
-            let root = root.clone();
-            let path = path.to_owned();
-            let content = content.to_owned();
-            source_work(move || root.append_file(&path, &content)).await?
-        } else if let Some(expected) = expected {
-            storage
-                .write_file_if_revision(path, &combined, &expected)
-                .await?
-        } else {
-            storage.create_file(path, &combined).await?
-        };
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        self.replace_source(path, &combined, &revision).await
     }
 
     /// Create a new note. Returns `AlreadyExists` if the path is occupied.
@@ -2155,31 +2184,38 @@ impl Vault {
 
     /// Prepend content after frontmatter (or at the start if none exists).
     pub async fn prepend_note(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let path = path.to_owned();
         let content = content.to_owned();
-        self.run_mutation(
-            move |vault| async move { vault.prepend_note_inner(&path, &content).await },
-        )
+        self.transform_note(path, move |_, mut existing| {
+            let start = frontmatter::checked_body_start(&existing, &content)?;
+            existing.insert_str(start, &content);
+            Ok(existing)
+        })
         .await
     }
 
-    async fn prepend_note_inner(&self, path: &Path, content: &str) -> VaultResult<()> {
-        let existing = self.read_note(path).await?;
-        let content = content.to_owned();
-        let (new_content, expected) = source_work(move || {
-            let expected = source::source_revision(&existing);
-            let mut new_content = existing;
-            let start = frontmatter::checked_body_start(&new_content, &content)?;
-            new_content.insert_str(start, &content);
-            frontmatter::parse_frontmatter(&new_content)?;
-            Ok((new_content, expected))
+    /// Publish only if the raw note still matches the revision used to compute the edit.
+    async fn transform_note(
+        &self,
+        path: &Path,
+        transform: impl FnOnce(&Path, String) -> VaultResult<String> + Send + 'static,
+    ) -> VaultResult<()> {
+        let path = path.to_owned();
+        self.run_mutation(move |vault| async move {
+            let raw = vault.read_for_update(&path).await?;
+            let (path, updated, revision) = source_work(move || {
+                let snapshot = source::SourceSnapshot::new(raw);
+                let updated = transform(&path, snapshot.content)?;
+                frontmatter::parse_frontmatter(&updated)?;
+                Ok((path, updated, snapshot.source_revision))
+            })
+            .await?;
+            let actual = vault.replace_source(&path, &updated, &revision).await?;
+            vault
+                .reindex(&actual)
+                .await
+                .map_err(|error| vault.committed_error(&actual, error))
         })
-        .await?;
-        let actual_path = self.replace_source(path, &new_content, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        .await
     }
 
     pub async fn delete_note(&self, path: &Path) -> VaultResult<()> {
@@ -2215,28 +2251,11 @@ impl Vault {
     // ── patch delegation ───────────────────────────────────────────────
 
     pub async fn patch_note(&self, path: &Path, request: &PatchRequest) -> VaultResult<()> {
-        let path = path.to_owned();
         let request = request.clone();
-        self.run_mutation(move |vault| async move { vault.patch_note_inner(&path, &request).await })
-            .await
-    }
-
-    async fn patch_note_inner(&self, path: &Path, request: &PatchRequest) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let request = request.clone();
-        let source_path = path.to_owned();
-        let (patched, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let patched = patch::apply_patch(&content, &request, &source_path)?;
-            frontmatter::parse_frontmatter(&patched)?;
-            Ok((patched, expected))
+        self.transform_note(path, move |path, content| {
+            patch::apply_patch(&content, &request, path)
         })
-        .await?;
-        let actual_path = self.replace_source(path, &patched, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
+        .await
     }
 
     // ── frontmatter delegation ─────────────────────────────────────────
@@ -2252,60 +2271,19 @@ impl Vault {
         key: &str,
         value: serde_json::Value,
     ) -> VaultResult<()> {
-        let path = path.to_owned();
         let key = key.to_owned();
-        self.run_mutation(move |vault| async move {
-            vault.set_frontmatter_field_inner(&path, &key, value).await
+        self.transform_note(path, move |_, content| {
+            frontmatter::set_frontmatter_field(&content, &key, value)
         })
         .await
-    }
-
-    async fn set_frontmatter_field_inner(
-        &self,
-        path: &Path,
-        key: &str,
-        value: serde_json::Value,
-    ) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let key = key.to_owned();
-        let (updated, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let updated = frontmatter::set_frontmatter_field(&content, &key, value)?;
-            frontmatter::parse_frontmatter(&updated)?;
-            Ok((updated, expected))
-        })
-        .await?;
-        let actual_path = self.replace_source(path, &updated, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
     }
 
     pub async fn remove_frontmatter_field(&self, path: &Path, key: &str) -> VaultResult<()> {
-        let path = path.to_owned();
         let key = key.to_owned();
-        self.run_mutation(move |vault| async move {
-            vault.remove_frontmatter_field_inner(&path, &key).await
+        self.transform_note(path, move |_, content| {
+            frontmatter::remove_frontmatter_field(&content, &key)
         })
         .await
-    }
-
-    async fn remove_frontmatter_field_inner(&self, path: &Path, key: &str) -> VaultResult<()> {
-        let content = self.read_note(path).await?;
-        let key = key.to_owned();
-        let (updated, expected) = source_work(move || {
-            let expected = source::source_revision(&content);
-            let updated = frontmatter::remove_frontmatter_field(&content, &key)?;
-            frontmatter::parse_frontmatter(&updated)?;
-            Ok((updated, expected))
-        })
-        .await?;
-        let actual_path = self.replace_source(path, &updated, &expected).await?;
-        self.reindex(&actual_path)
-            .await
-            .map_err(|error| self.committed_error(&actual_path, error))?;
-        Ok(())
     }
 
     // ── index delegation (read-lock) ───────────────────────────────────
@@ -3150,7 +3128,19 @@ impl Vault {
         let width = if remote { 16 } else { 1 };
         let mut results = Vec::new();
         let mut matched = 0usize;
-        for chunk in candidates.chunks(width) {
+        // Avoid another batch on a miss if the speculative bodies together
+        // fit in one SFTP read chunk. Keep large files out of the first batch
+        // once it could already satisfy the requested result count.
+        let full = width.min(candidates.len());
+        let needed = limit.unwrap_or(full).min(full);
+        let extra: usize = candidates[needed..full].iter().map(|(_, size)| size).sum();
+        let initial = if extra <= storage::sftp::CHUNK_BYTES as usize {
+            full
+        } else {
+            needed
+        };
+        let (first, rest) = candidates.split_at(initial);
+        for chunk in std::iter::once(first).chain(rest.chunks(width)) {
             let reads = stream::iter(chunk.iter().cloned().map(|(path, bytes)| {
                 let budget = Arc::clone(&self.inner.source_buffers);
                 let regex = regex.clone();
@@ -3185,9 +3175,9 @@ impl Vault {
             .buffered(width);
             // Finish every launched read before returning for an ordinary limit.
             // Dropping dispatched protocol requests would invalidate the session.
-            let mut reads = reads.collect::<Vec<_>>().await;
-            for ((path, _), result) in chunk.iter().zip(&mut reads) {
-                if listing_bound_exceeded(result) {
+            let reads = reads.collect::<Vec<_>>().await;
+            for ((path, _), result) in chunk.iter().zip(reads) {
+                let matches = if listing_bound_exceeded(&result) {
                     let reservation = Arc::clone(&self.inner.source_buffers)
                         .acquire_many_owned((storage::sftp::MAX_READ_BYTES / 1024) as u32)
                         .await
@@ -3197,7 +3187,7 @@ impl Vault {
                                 "source content admission closed",
                             )
                         })?;
-                    *result = read_search_matches(
+                    read_search_matches(
                         &batch,
                         path,
                         Some(storage::sftp::MAX_READ_BYTES),
@@ -3205,11 +3195,10 @@ impl Vault {
                         snippets,
                         Some(reservation),
                     )
-                    .await;
-                }
-            }
-            for ((path, _), result) in chunk.iter().zip(reads) {
-                let matches = result?;
+                    .await?
+                } else {
+                    result?
+                };
                 snippets.include(&matches)?;
                 matched += usize::from(!matches.is_empty());
                 results.push((path.clone(), matches));
@@ -4154,8 +4143,76 @@ mod tests {
         assert_eq!(all[0].matches.len(), 16_385);
     }
 
+    #[test]
+    fn native_search_errors_report_the_cause_without_custom_io_payloads() {
+        use crate::error::StorageErrorKind;
+        use std::io::ErrorKind;
+
+        for (cause, expected) in [
+            (ErrorKind::InvalidData, StorageErrorKind::InvalidSource),
+            (
+                ErrorKind::PermissionDenied,
+                StorageErrorKind::PermissionDenied,
+            ),
+            (ErrorKind::Other, StorageErrorKind::Unavailable),
+        ] {
+            let error = std::io::Error::new(cause, "sensitive input");
+            let failure =
+                skip_changed_search_candidate(Path::new("note.md"), error.into()).unwrap_err();
+            assert!(!failure.to_string().contains("sensitive input"));
+            assert!(matches!(failure, VaultError::Storage { kind, .. } if kind == expected));
+        }
+    }
+
     #[tokio::test]
-    async fn ordinary_regex_scans_skip_vanished_candidates_without_watching() {
+    async fn native_search_fails_when_a_selected_note_is_no_longer_utf8() {
+        for ranked in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            std::fs::write(root.join("a.md"), "needle healthy").unwrap();
+            let path = root.join("z.md");
+            std::fs::write(&path, "needle damaged").unwrap();
+            let mut config = test_config(root);
+            config.watch = false;
+            config.tantivy = ranked;
+            let vault = Vault::open(&config).await.unwrap();
+            std::fs::write(&path, [0xff]).unwrap();
+
+            let assert_invalid = |result: VaultResult<Vec<SearchResult>>| {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    VaultError::Storage {
+                        operation,
+                        path,
+                        kind: crate::error::StorageErrorKind::InvalidSource,
+                        ..
+                    } if operation == "read" && path == "z.md"
+                ));
+            };
+            assert_invalid(vault.search_regex("needle", 0).await);
+            assert_invalid(vault.search_text("needle", 20).await);
+            assert_invalid(vault.read_index().search_regex(root, "needle", 0, 0));
+            assert_invalid(vault.read_index().search_text(root, "needle", 0));
+
+            // A satisfied scan limit and a score-only ranked query require
+            // no source bytes from the damaged note.
+            let first = vault
+                .search_text_with_options("healthy", 20, 1, false, None)
+                .await
+                .unwrap();
+            assert_eq!(first[0].path, Path::new("a.md"));
+            if ranked {
+                let hits = vault.search_text("damaged", 0).await.unwrap();
+                assert_eq!(hits[0].path, Path::new("z.md"));
+                assert!(hits[0].matches.is_empty());
+            }
+            std::fs::write(&path, "needle repaired").unwrap();
+            assert_eq!(vault.search_regex("needle", 0).await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_search_skips_missing_or_nonregular_candidates() {
         for ranked in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             std::fs::write(directory.path().join("a.md"), "needle vanished").unwrap();
@@ -4167,22 +4224,40 @@ mod tests {
             assert!(!vault.is_scoped());
             std::fs::remove_file(directory.path().join("a.md")).unwrap();
 
-            for hits in [
-                vault.search_regex("needle", 40).await.unwrap(),
-                vault
-                    .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
-                    .await
-                    .unwrap(),
-            ] {
+            let assert_skipped = async || {
+                for hits in [
+                    vault.search_regex("needle", 40).await.unwrap(),
+                    vault
+                        .search_regex_with_limit("needle", SnippetBudget::bounded(40, None), 1)
+                        .await
+                        .unwrap(),
+                ] {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                if ranked {
+                    let hits = vault.search_text("vanished", 40).await.unwrap();
+                    assert_eq!(hits[0].path, Path::new("a.md"));
+                    assert!(hits[0].score.is_some());
+                    assert!(hits[0].matches.is_empty());
+                } else {
+                    let hits = vault.search_text("needle", 40).await.unwrap();
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].path, Path::new("z.md"));
+                }
+                let index = vault.read_index();
+                assert!(index.get_note(Path::new("a.md")).is_some());
+                let hits = index.search_text(directory.path(), "needle", 40).unwrap();
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].path, Path::new("z.md"));
+            };
+            assert_skipped().await;
+            #[cfg(unix)]
+            {
+                let _socket =
+                    std::os::unix::net::UnixListener::bind(directory.path().join("a.md")).unwrap();
+                assert_skipped().await;
             }
-            if !ranked {
-                let hits = vault.search_text("needle", 40).await.unwrap();
-                assert_eq!(hits.len(), 1);
-                assert_eq!(hits[0].path, Path::new("z.md"));
-            }
-            assert!(vault.read_index().get_note(Path::new("a.md")).is_some());
         }
     }
 
@@ -4858,6 +4933,44 @@ mod tests {
             vault.append_note(path, "raw").await.unwrap();
             assert_eq!(vault.read_note(path).await.unwrap(), format!("{note}raw"));
         }
+    }
+
+    #[tokio::test]
+    async fn append_validates_the_whole_note_before_creation_or_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(&test_config(dir.path())).await.unwrap();
+        let path = Path::new("new/draft.md");
+        let destination = dir.path().join(path);
+
+        assert!(vault.append_note(path, "---\nDraft\n---\n").await.is_err());
+        assert!(!destination.exists());
+        vault.append_note(path, "---\n").await.unwrap();
+
+        #[cfg(unix)]
+        {
+            let other = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)
+                .unwrap();
+            fs2::FileExt::try_lock_exclusive(&other).unwrap();
+            assert!(matches!(
+                vault.append_note(path, "Draft\n").await,
+                Err(VaultError::Storage {
+                    kind: crate::error::StorageErrorKind::Conflict,
+                    outcome: crate::error::MutationOutcome::NotDispatched,
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read_to_string(&destination).unwrap(), "---\n");
+        }
+
+        vault.append_note(path, "Draft\n").await.unwrap();
+        // Closing the frontmatter now would turn plain text into a scalar.
+        assert!(vault.append_note(path, "---\n").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "---\nDraft\n"
+        );
     }
 
     #[tokio::test]
