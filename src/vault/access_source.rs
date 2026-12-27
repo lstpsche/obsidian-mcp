@@ -1553,8 +1553,8 @@ mod tests {
             .unwrap();
         assert!(f.vault.inner.index.read().unwrap().generation() > generation);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].matches.len(), 8193);
-        assert_eq!(hits[1].matches.len(), 1);
+        assert_eq!(hits[0].matches.windows.len(), 8193);
+        assert_eq!(hits[1].matches.windows.len(), 1);
     }
 
     #[tokio::test]

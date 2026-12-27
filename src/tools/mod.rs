@@ -574,7 +574,7 @@ impl ObsidianMcp {
     #[tool(
         name = "search_text",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        output_schema = schema_for_output::<output::Results<Vec<crate::models::SearchResult>>>(),
+        output_schema = schema_for_output::<output::Results<Vec<search::LexicalResult>>>(),
         description = "Find notes and snippets with BM25 ranking, stemming, optional fuzzy matching and field selection. Without the index, search raw note text literally, ignoring case."
     )]
     async fn search_text(
@@ -582,19 +582,14 @@ impl ObsidianMcp {
         Parameters(input): Parameters<search::SearchInput<search::SearchTextParams>>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_text_with_snippets(
-            &self.vault,
-            input.params,
-            input.max_matches_per_file,
-            move || context.ct.is_cancelled(),
-        )
-        .await
+        search::search_text_with_snippets(&self.vault, input, move || context.ct.is_cancelled())
+            .await
     }
 
     #[tool(
         name = "search_regex",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        output_schema = schema_for_output::<output::Results<Vec<crate::models::SearchResult>>>(),
+        output_schema = schema_for_output::<output::Results<Vec<search::LexicalResult>>>(),
         description = "Scan note contents with a Rust regex without surrounding slashes. Escape regex characters for literal substrings, code symbols and long IDs. Returns context snippets. Can require remote reads on SFTP."
     )]
     async fn search_regex(
@@ -602,13 +597,8 @@ impl ObsidianMcp {
         Parameters(input): Parameters<search::SearchInput<search::SearchRegexParams>>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        search::search_regex_with_snippets(
-            &self.vault,
-            input.params,
-            input.max_matches_per_file,
-            move || context.ct.is_cancelled(),
-        )
-        .await
+        search::search_regex_with_snippets(&self.vault, input, move || context.ct.is_cancelled())
+            .await
     }
 
     #[tool(
@@ -1776,7 +1766,7 @@ mod tests {
                 query: "needle".into(),
                 ..Default::default()
             };
-            let result = search::search_text_with_snippets(&vault, text, None, cancelled)
+            let result = search::search_text_with_snippets(&vault, text.into(), cancelled)
                 .await
                 .unwrap();
             assert_eq!(result.is_error, Some(true));
@@ -1786,7 +1776,7 @@ mod tests {
                 pattern: "needle".into(),
                 ..Default::default()
             };
-            let result = search::search_regex_with_snippets(&vault, regex, None, cancelled)
+            let result = search::search_regex_with_snippets(&vault, regex.into(), cancelled)
                 .await
                 .unwrap();
             assert_eq!(result.is_error, Some(true));

@@ -49,9 +49,9 @@ Inspection includes headings inside lists, block quotes and callouts. Patching o
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
-| `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?`, `max_matches_per_file?` | BM25 full-text search with stemming |
+| `search_text` | `query`, `fuzzy?`, `fields?`, `context_length?`, `max_results?`, `max_matches_per_file?`, `group_matches?` | BM25 full-text search with stemming |
 | `search_semantic` | `query`, `top_k?`, `include_content?`, `lexical_prefetch?`, `alpha?` | Search by meaning. Check [coverage](semantic-search.md#reading-results) for notes missing from the semantic index. |
-| `search_regex` | `pattern`, `context_length?`, `max_results?`, `max_matches_per_file?` | Regex pattern search |
+| `search_regex` | `pattern`, `context_length?`, `max_results?`, `max_matches_per_file?`, `group_matches?` | Regex pattern search |
 | `search_metadata` | `type`, `tag?`, `include_nested?`, `field?`, `value?`, `operator?` | Find by tag (`type: "tag"`) or frontmatter (`type: "frontmatter"`) |
 
 For a question such as “Why doesn't my cache expire?”, try `{"query":"cache expire","context_length":0,"max_results":5}` and read the best matches. Indexed search interprets punctuation such as apostrophes, parentheses and colons as part of the query syntax. For an exact string, escape regex characters and use `search_regex`.
@@ -73,13 +73,21 @@ Scores and ordering can change when the index is rebuilt. For exclusions, prefer
 
 With `tags` in `fields`, the tag search treats each word as an alternative tag, including `AND` or `NOT`. For example, `red AND blue` can also find `#and`. For an exact tag, call `search_metadata` with `{"type":"tag","tag":"red","include_nested":false}`.
 
-`search_text` and `search_regex` return up to `max_results` files (default 20, maximum 200). Set `max_matches_per_file` to a positive integer to select the first N snippets in source order in each file. For example, `{"query":"deploy","max_matches_per_file":2}` keeps the first two literal matches per file without changing the ranking.
+`search_text` and `search_regex` return up to `max_results` files (default 20, maximum 200). Set `max_matches_per_file` to a positive integer to select the first N matches in source order in each file. For example, `{"query":"deploy","max_matches_per_file":2}` keeps the first two literal matches per file without changing the ranking.
 
 `context_length` adds characters on each side of the match (default 100, maximum 2,000). At zero, ranked text search returns scores with empty `matches` arrays. Regex and unranked text searches retain the matched text.
 
+Set `group_matches: true` to share context when consecutive snippets overlap or touch in the source. The first match keeps its usual fields. Each later match appears in `also`, in source order. Each `line` is zero-based in the original note. Both `match_start` and `match_end` count Unicode scalar values from the start of the shared context, with the end excluded. Single matches omit `also`. Grouping is off by default and has no effect at zero context. When at least one context is shared, the text response uses compact JSON. Other responses keep their usual indentation.
+
+For example, `{"pattern":"red","group_matches":true}` on a note containing `red and red` returns one entry in `matches`.
+
+```json
+{"line":0,"context":"red and red","match_start":0,"match_end":3,"also":[{"line":0,"match_start":8,"match_end":11}]}
+```
+
 In local vaults without reader restrictions, regex and unranked text searches skip notes deleted after indexing. Ranked search can still return their scores without snippets. If a required read encounters a permission error or invalid UTF-8, the call fails with `error.data.code` set to `storage_error` and the vault-relative path in `error.data.path`.
 
-By default, both tools include all available snippets. A call can return up to 16,384 snippets and 4 MiB of UTF-8 context across all selected files. Each snippet counts its full text, including the match and any overlap with other snippets. Exceeding either limit fails the whole call with `INVALID_PARAMS` and `error.data.code` set to `search_result_limit`. Narrow the query or reduce the number or size of snippets.
+Both tools apply `max_matches_per_file` and the response limits before grouping. A call can return up to 16,384 matches and 4 MiB of UTF-8 context across all selected files. Each snippet counts its full text, including the match and any overlap with other snippets. Exceeding either limit fails the whole call with `INVALID_PARAMS` and `error.data.code` set to `search_result_limit`. Narrow the query or reduce the number or size of snippets.
 
 | Need | Tool |
 |------|------|

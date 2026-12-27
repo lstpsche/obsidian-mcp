@@ -637,6 +637,20 @@ async fn private_search_charges_only_visible_snippets() {
         let rejected = reader.call("bob", name, args.clone()).await;
         assert_eq!(rejected["error"]["data"]["code"], "search_result_limit");
         assert!(!rejected.to_string().contains("dense.md"));
+        let mut grouped_args = args.clone();
+        grouped_args["group_matches"] = json!(true);
+        let grouped = reader.call("bob", name, grouped_args.clone()).await;
+        assert_eq!(grouped["error"], rejected["error"]);
+        grouped_args["context_length"] = json!(100);
+        let grouped = reader.call("alice", name, grouped_args).await;
+        let selected = &grouped["result"]["structuredContent"]["results"];
+        assert_eq!(selected.as_array().unwrap().len(), 1);
+        assert_eq!(selected[0]["path"], hits[0]["path"]);
+        assert_eq!(selected[0]["score"], hits[0]["score"]);
+        assert_eq!(
+            selected[0]["matches"][0]["also"].as_array().unwrap().len(),
+            1
+        );
         args["max_matches_per_file"] = json!(1);
         let selected = reader.call("bob", name, args).await;
         let matches = &selected["result"]["structuredContent"]["results"][0]["matches"];

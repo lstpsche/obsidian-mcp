@@ -1,17 +1,92 @@
 //! Shared search utility functions used by both MCP tools and the semantic daemon.
 
-#[cfg(any(has_embeddings, test))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use schemars::JsonSchema;
+use serde::Serialize;
+
 use crate::error::{VaultError, VaultResult};
-use crate::models::{SearchField, SearchMatch};
+use crate::models::{SearchField, SearchMatch, SearchResult};
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct LexicalResult {
+    pub(crate) path: PathBuf,
+    #[schemars(with = "Vec<SearchWindow<'static>>")]
+    pub(super) matches: Snippets,
+    pub(super) score: Option<f64>,
+}
+
+impl LexicalResult {
+    pub(crate) fn has_grouped_matches(&self) -> bool {
+        !self.matches.also.is_empty()
+    }
+}
+
+/// Public Rust searches always request separate matches.
+pub(super) fn separate_results(hits: Vec<LexicalResult>) -> Vec<SearchResult> {
+    hits.into_iter()
+        .map(|hit| SearchResult {
+            path: hit.path,
+            matches: hit.matches.windows,
+            score: hit.score,
+        })
+        .collect()
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SearchWindow<'a> {
+    #[serde(flatten)]
+    first: &'a SearchMatch,
+    /// Later matches in this context, in source order. Only present for grouped matches.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    #[schemars(length(min = 1))]
+    also: &'a [MatchPosition],
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+struct MatchPosition {
+    /// Zero-based line in the original note.
+    line: usize,
+    /// Zero-based Unicode scalar offset in the shared context.
+    match_start: usize,
+    /// Exclusive Unicode scalar offset in the shared context.
+    match_end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Snippets {
+    pub(super) windows: Vec<SearchMatch>,
+    // Indexed by window. Keep separate Rust searches free of per-match overhead.
+    also: Vec<Vec<MatchPosition>>,
+    // Original charges, including all repeated context.
+    count: usize,
+    bytes: usize,
+}
+
+impl Serialize for Snippets {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.also.is_empty() {
+            return self.windows.serialize(serializer);
+        }
+        serializer.collect_seq(
+            self.windows
+                .iter()
+                .enumerate()
+                .map(|(i, first)| SearchWindow {
+                    first,
+                    also: self.also.get(i).map_or(&[], Vec::as_slice),
+                }),
+        )
+    }
+}
 
 /// Each attempt owns its counters and shares the request's cancellation check.
 #[derive(Clone)]
 pub(crate) struct SnippetBudget {
     pub(super) context_len: usize,
     max_matches_per_file: usize,
+    group_matches: bool,
     matches_left: usize,
     bytes_left: usize,
     cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -22,6 +97,7 @@ impl SnippetBudget {
         Self {
             context_len,
             max_matches_per_file: max_matches_per_file.unwrap_or(usize::MAX),
+            group_matches: false,
             matches_left: 16_384,
             bytes_left: 4 * 1024 * 1024,
             cancelled: None,
@@ -32,10 +108,16 @@ impl SnippetBudget {
         Self {
             context_len,
             max_matches_per_file: usize::MAX,
+            group_matches: false,
             matches_left: usize::MAX,
             bytes_left: usize::MAX,
             cancelled: None,
         }
+    }
+
+    pub(crate) fn group_matches(mut self, enabled: bool) -> Self {
+        self.group_matches = enabled && self.context_len > 0;
+        self
     }
 
     pub(crate) fn cancel_if(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -74,8 +156,8 @@ impl SnippetBudget {
 
     /// Workers use copies of the remaining budget. Charge only selected files
     /// in result order, independent of when each worker finishes.
-    pub(super) fn include(&mut self, matches: &[SearchMatch]) -> VaultResult<()> {
-        self.charge(matches.len(), matches.iter().map(|m| m.context.len()).sum())
+    pub(super) fn include(&mut self, matches: &Snippets) -> VaultResult<()> {
+        self.charge(matches.count, matches.bytes)
     }
 
     /// Regex matches arrive in source order. Count each newline only once, including
@@ -84,33 +166,58 @@ impl SnippetBudget {
         &mut self,
         content: &str,
         regex: &regex::Regex,
-    ) -> VaultResult<Vec<SearchMatch>> {
+    ) -> VaultResult<Snippets> {
         self.check_cancelled()?;
         let mut lines = super::parser::LineCursor::new(content);
-        regex
-            .find_iter(content)
-            .take(self.max_matches_per_file)
-            .map(|matched| {
-                let start = matched.start();
-                let from = content[..start]
-                    .char_indices()
-                    .rev()
-                    .nth(self.context_len)
-                    .map_or(0, |(offset, ch)| offset + ch.len_utf8());
-                let to = content[matched.end()..]
-                    .char_indices()
-                    .nth(self.context_len)
-                    .map_or(content.len(), |(offset, _)| matched.end() + offset);
-                self.charge(1, to - from)?;
+        let mut hits = Snippets::default();
+        let mut window_end = 0;
+        let mut previous_match_end = 0;
+        let mut match_end = 0;
+        for matched in regex.find_iter(content).take(self.max_matches_per_file) {
+            let start = matched.start();
+            let from = content[..start]
+                .char_indices()
+                .rev()
+                .nth(self.context_len)
+                .map_or(0, |(offset, ch)| offset + ch.len_utf8());
+            let to = content[matched.end()..]
+                .char_indices()
+                .nth(self.context_len)
+                .map_or(content.len(), |(offset, _)| matched.end() + offset);
+            self.charge(1, to - from)?;
+            hits.count += 1;
+            hits.bytes += to - from;
+            let line = lines.line_at(start);
+            let length = matched.as_str().chars().count();
+            if self.group_matches
+                && from <= window_end
+                && let Some(window) = hits.windows.last_mut()
+            {
+                // Ordered, disjoint matches move both window boundaries forward.
+                // Count only the gap since the last match, never a growing prefix.
+                let match_start = match_end + content[previous_match_end..start].chars().count();
+                match_end = match_start + length;
+                window.context.push_str(&content[window_end..to]);
+                hits.also.resize_with(hits.windows.len(), Vec::new);
+                hits.also[hits.windows.len() - 1].push(MatchPosition {
+                    line,
+                    match_start,
+                    match_end,
+                });
+            } else {
                 let match_start = content[from..start].chars().count();
-                Ok(SearchMatch {
-                    line: lines.line_at(start),
+                match_end = match_start + length;
+                hits.windows.push(SearchMatch {
+                    line,
                     context: content[from..to].to_owned(),
                     match_start,
-                    match_end: match_start + matched.as_str().chars().count(),
-                })
-            })
-            .collect()
+                    match_end,
+                });
+            }
+            window_end = to;
+            previous_match_end = matched.end();
+        }
+        Ok(hits)
     }
 }
 
@@ -259,6 +366,7 @@ mod tests {
             SnippetBudget::unbounded(len)
                 .find_matches(content, &re)
                 .unwrap()
+                .windows
         };
         let hits = matches(2);
         assert_eq!(hits[0].context, "⚓安привет🌱Ω");
@@ -268,16 +376,108 @@ mod tests {
     }
 
     #[test]
+    fn grouped_matches_use_source_boundaries_and_original_lines() {
+        let find = |content: &str, pattern: &str, context| {
+            let hits = SnippetBudget::bounded(context, None)
+                .group_matches(true)
+                .find_matches(content, &regex::Regex::new(pattern).unwrap())
+                .unwrap();
+            serde_json::to_value(hits).unwrap()
+        };
+        // The first windows touch. The third overlaps. The last two have
+        // identical text but a one-character gap between their windows.
+        assert_eq!(
+            find("🌱a\r\nαβ石a...a...a.", "a|αβ", 1),
+            serde_json::json!([
+                {"line":0,"context":"🌱a\r\nαβ石a.","match_start":1,"match_end":2,"also":[
+                    {"line":1,"match_start":4,"match_end":6},
+                    {"line":1,"match_start":7,"match_end":8}
+                ]},
+                {"line":1,"context":".a.","match_start":1,"match_end":2},
+                {"line":1,"context":".a.","match_start":1,"match_end":2}
+            ])
+        );
+        assert_eq!(
+            find("🌱a", "", 1),
+            serde_json::json!([
+                {"line":0,"context":"🌱a","match_start":0,"match_end":0,"also":[
+                    {"line":0,"match_start":1,"match_end":1},
+                    {"line":0,"match_start":2,"match_end":2}
+                ]}
+            ])
+        );
+        assert_eq!(
+            find("🌱a", ".", 0),
+            serde_json::json!([
+                {"line":0,"context":"🌱","match_start":0,"match_end":1},
+                {"line":0,"context":"a","match_start":0,"match_end":1}
+            ])
+        );
+    }
+
+    #[test]
+    fn grouped_positions_reconstruct_each_original_snippet() {
+        let content = "α🌱a\r\nββa⚓...a.....aa\nββa";
+        for pattern in ["a|ββ", "", "a\r?\n|ββ"] {
+            let regex = regex::Regex::new(pattern).unwrap();
+            for context in [1, 2, 20] {
+                let budget = SnippetBudget::bounded(context, None);
+                let separate = budget.clone().find_matches(content, &regex).unwrap();
+                let grouped = budget
+                    .group_matches(true)
+                    .find_matches(content, &regex)
+                    .unwrap();
+                let mut originals = separate.windows.iter();
+                for (i, first) in grouped.windows.iter().enumerate() {
+                    let chars: Vec<_> = first.context.chars().collect();
+                    let positions =
+                        std::iter::once((first.line, first.match_start, first.match_end)).chain(
+                            grouped
+                                .also
+                                .get(i)
+                                .into_iter()
+                                .flatten()
+                                .map(|m| (m.line, m.match_start, m.match_end)),
+                        );
+                    for (line, start, end) in positions {
+                        let original = originals.next().unwrap();
+                        let from = start.saturating_sub(context);
+                        let to = (end + context).min(chars.len());
+                        assert_eq!(original.line, line);
+                        assert_eq!(original.match_start, start - from);
+                        assert_eq!(original.match_end, end - from);
+                        assert_eq!(original.context, chars[from..to].iter().collect::<String>());
+                    }
+                }
+                assert!(originals.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn snippet_budget_counts_repeated_context_in_utf8_bytes() {
         let regex = regex::Regex::new(".").unwrap();
         let mut budget = SnippetBudget::bounded(1024, None);
         // 1,024 overlapping snippets of 4,096 bytes each exactly fill the budget.
         let hits = budget.find_matches(&"🌱".repeat(1024), &regex).unwrap();
-        assert_eq!(hits.len(), 1024);
+        assert_eq!(hits.windows.len(), 1024);
         assert!(matches!(
             budget.find_matches("x", &regex),
             Err(error) if error.is_search_result_limit()
         ));
+    }
+
+    #[test]
+    fn grouped_workers_charge_original_counts_and_bytes_in_result_order() {
+        let regex = regex::Regex::new(".").unwrap();
+        for (context, content) in [(1, "x".repeat(16_384)), (1024, "🌱".repeat(1024))] {
+            let mut budget = SnippetBudget::bounded(context, None).group_matches(true);
+            let full = budget.clone().find_matches(&content, &regex).unwrap();
+            let extra = budget.clone().find_matches("x", &regex).unwrap();
+            assert_eq!(full.windows.len(), 1);
+            budget.include(&full).unwrap();
+            assert!(budget.include(&extra).unwrap_err().is_search_result_limit());
+        }
     }
 
     #[test]
@@ -287,7 +487,8 @@ mod tests {
             let regex = regex::Regex::new(pattern).unwrap();
             let hits = SnippetBudget::unbounded(3)
                 .find_matches(source, &regex)
-                .unwrap();
+                .unwrap()
+                .windows;
             let expected: Vec<_> = regex.find_iter(source).collect();
             assert_eq!(hits.len(), expected.len());
             for (hit, matched) in hits.iter().zip(expected) {

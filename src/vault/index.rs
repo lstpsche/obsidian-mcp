@@ -1366,7 +1366,8 @@ impl VaultIndex {
             };
 
             let matches = super::search_utils::SnippetBudget::unbounded(context_len)
-                .find_matches(&content, re)?;
+                .find_matches(&content, re)?
+                .windows;
 
             if !matches.is_empty() {
                 results.push(SearchResult {
