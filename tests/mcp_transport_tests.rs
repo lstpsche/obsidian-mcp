@@ -464,6 +464,34 @@ async fn discovery_and_stateless_tools_work_without_initialization() {
     server.stop().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_closes_legacy_event_stream_without_waiting_for_disconnect() {
+    let mut server = HttpServer::start("full").await;
+    let session = server.initialize("note_read").await;
+    let stream = server
+        .client
+        .get(format!("{}/mcp", server.url))
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Protocol-Version", LEGACY)
+        .header("Mcp-Session-Id", session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert_eq!(stream.headers()["content-type"], "text/event-stream");
+
+    let pid = server.child.id().unwrap() as libc::pid_t;
+    // SAFETY: this test owns the child and has not reaped it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let status = timeout(Duration::from_secs(5), server.child.wait())
+        .await
+        .expect("shutdown waited for the event stream client")
+        .unwrap();
+    assert!(status.success());
+    stream.bytes().await.expect("event stream must end cleanly");
+}
+
 #[tokio::test]
 async fn legacy_http_preserves_sessions_and_result_shape() {
     let server = HttpServer::start("full").await;

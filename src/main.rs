@@ -280,6 +280,12 @@ async fn serve_http(
             mcp_config,
         );
 
+    // Close long-lived GET streams on shutdown without cancelling in-flight POSTs.
+    let close_events = mcp_service.config.cancellation_token.child_token();
+    let mut events = mcp_service.clone();
+    events.config.cancellation_token = close_events.clone();
+    let mcp_service = axum::routing::any_service::<_, ()>(mcp_service).get_service(events);
+
     let mcp_router =
         Router::new()
             .nest_service("/mcp", mcp_service)
@@ -339,7 +345,10 @@ async fn serve_http(
     tracing::info!(%addr, "HTTP MCP server listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            close_events.cancel();
+        })
         .await?;
 
     Ok(())
