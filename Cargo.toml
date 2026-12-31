@@ -66,7 +66,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
